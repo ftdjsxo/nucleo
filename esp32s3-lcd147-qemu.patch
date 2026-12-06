@@ -919,10 +919,10 @@ index 36a9ace..c5b8591 100644
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: [files('mipi_dcs_panel.c'), pixman])
 diff --git a/hw/display/mipi_dcs_panel.c b/hw/display/mipi_dcs_panel.c
 new file mode 100644
-index 0000000..eacef40
+index 0000000..91d0b06
 --- /dev/null
 +++ b/hw/display/mipi_dcs_panel.c
-@@ -0,0 +1,873 @@
+@@ -0,0 +1,956 @@
 +/*
 + * MIPI DCS SPI TFT panel (ST7789 / JD9853 class controllers) emulation
 + *
@@ -1008,6 +1008,9 @@ index 0000000..eacef40
 +    return NANOSECONDS_PER_SECOND / (s->refresh_hz ? s->refresh_hz : 60);
 +}
 +
++static void panel_dump_schedule(MipiDcsPanelState *s);
++static inline uint32_t scale_rgb(uint32_t c, uint32_t k);
++
 +static void panel_scan_advance(MipiDcsPanelState *s)
 +{
 +    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -1022,6 +1025,7 @@ index 0000000..eacef40
 +        timer_mod(s->vsync_timer, now + period / 2);
 +        memcpy(s->scan, s->gram, W * H * sizeof(uint32_t));
 +        memcpy(s->shown, s->gram, W * H * sizeof(uint32_t));
++        panel_dump_schedule(s);
 +        return;
 +    }
 +    if (now <= s->scan_last) {
@@ -1086,6 +1090,80 @@ index 0000000..eacef40
 +            s->lap_nnew = s->lap_nold = 0;
 +        }
 +    }
++}
++
++/*
++ * Registrazione (ESP32S3_PANEL_DUMP=file): alla fine di ogni refresh, sul tempo virtuale, il
++ * fotogramma che il vetro mostra va in coda al file come RGB24 grezzo (larghezza x altezza della
++ * finestra visibile). Un fotogramma per refresh: a tempo esatto e' il video vero a 60 fps.
++ * I pixel vanno a piena luce come in uno screenshot; con ESP32S3_PANEL_DUMP_BACKLIGHT=1 anche la
++ * retroilluminazione (la luminosita' scelta nelle impostazioni).
++ *   ffmpeg -f rawvideo -pix_fmt rgb24 -s 172x320 -r 60 -i file ...
++ */
++static void panel_dump_schedule(MipiDcsPanelState *s)
++{
++    if (!s->dump) {
++        return;
++    }
++    const int64_t period = panel_period_ns(s), total = panel_total_lines(s);
++    const int64_t end = s->vs_lines + s->vbp_lines + s->ram_height;      /* linea dopo l'ultima riga */
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    int64_t t = s->scan_t0 + s->dump_lap * period + end * period / total + 1000;
++    while (t <= now) {
++        s->dump_lap++;
++        t = s->scan_t0 + s->dump_lap * period + end * period / total + 1000;
++    }
++    timer_mod(s->dump_timer, t);
++}
++
++static void panel_dump_tick(void *opaque)
++{
++    MipiDcsPanelState *s = opaque;
++    panel_scan_advance(s);
++    if (!s->dump_frames++) {
++        /* per allineare il video al log del firmware (che conta dall'avvio, come il tempo virtuale) */
++        fprintf(stderr, "panel dump: primo fotogramma a %.3f s\n",
++                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1e9);
++    }
++    double bl = s->hooks && s->hooks->backlight ? s->hooks->backlight(s->hooks->opaque) : 1.0;
++    bl = bl < 0 ? 0 : (bl > 1 ? 1 : bl);
++    if (!s->dump_backlight && bl > 0) {
++        bl = 1.0;           /* come uno screenshot: i pixel a piena luce, il nero solo a retroilluminazione spenta */
++    }
++    const uint32_t k = (uint32_t) (bl * 256.0 + 0.5);
++    const bool lit = !s->in_reset && !s->sleeping && s->display_on;
++    const bool flip = s->inverted != s->glass_invert;
++    uint8_t *row = g_malloc(s->width * 3);
++    for (uint32_t vy = 0; vy < s->height; vy++) {
++        uint32_t gr = s->row_offset + vy;
++        if (s->glass_mirror_y) {
++            gr = s->ram_height - 1 - gr;
++        }
++        for (uint32_t vx = 0; vx < s->width; vx++) {
++            uint32_t c = 0;
++            if (lit) {
++                uint32_t gc = s->col_offset + vx;
++                if (s->glass_mirror_x) {
++                    gc = s->ram_width - 1 - gc;
++                }
++                c = (gr < s->ram_height && gc < s->ram_width) ? s->shown[gr * s->ram_width + gc] : 0;
++                if (s->glass_bgr) {
++                    c = (c & 0x00ff00) | ((c >> 16) & 0xff) | ((c & 0xff) << 16);
++                }
++                if (flip) {
++                    c ^= 0xffffff;
++                }
++                c = scale_rgb(c, k);
++            }
++            row[vx * 3] = (c >> 16) & 0xff;
++            row[vx * 3 + 1] = (c >> 8) & 0xff;
++            row[vx * 3 + 2] = c & 0xff;
++        }
++        fwrite(row, 3, s->width, s->dump);
++    }
++    g_free(row);
++    s->dump_lap++;
++    panel_dump_schedule(s);
 +}
 +
 +void mipi_dcs_panel_set_bus_hz(MipiDcsPanelState *s, uint64_t hz)
@@ -1736,6 +1814,11 @@ index 0000000..eacef40
 +    qemu_input_handler_activate(s->input);
 +    s->ui_timer = timer_new_ms(QEMU_CLOCK_REALTIME, panel_ui_tick, s);
 +    s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, panel_vsync_tick, s);
++    if (getenv("ESP32S3_PANEL_DUMP")) {
++        s->dump = fopen(getenv("ESP32S3_PANEL_DUMP"), "wb");
++        s->dump_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, panel_dump_tick, s);
++        s->dump_backlight = getenv("ESP32S3_PANEL_DUMP_BACKLIGHT") != NULL;
++    }
 +    timer_mod(s->ui_timer, qemu_clock_get_ms(QEMU_CLOCK_REALTIME) + 100);
 +}
 +
@@ -6532,10 +6615,10 @@ index 0000000..474113b
 +} ESP32S3UsbSerialJtagState;
 diff --git a/include/hw/display/mipi_dcs_panel.h b/include/hw/display/mipi_dcs_panel.h
 new file mode 100644
-index 0000000..bdf9c02
+index 0000000..e024e51
 --- /dev/null
 +++ b/include/hw/display/mipi_dcs_panel.h
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,140 @@
 +/*
 + * MIPI DCS SPI TFT panel (ST7789 / JD9853 class controllers) emulation
 + *
@@ -6645,6 +6728,11 @@ index 0000000..bdf9c02
 +    bool rd_warned;
 +    QEMUTimer *ui_timer;      /* lento, per la striscia sotto il display quando il vetro e' fermo */
 +    QEMUTimer *vsync_timer;   /* fine di ogni refresh: la finestra si aggiorna con il pannello */
++    FILE *dump;               /* ESP32S3_PANEL_DUMP: un fotogramma RGB24 per refresh */
++    QEMUTimer *dump_timer;
++    int64_t dump_lap;
++    int64_t dump_frames;
++    bool dump_backlight;
 +    int64_t last_present_rt;
 +
 +    /* Pointer state for the touch screen */

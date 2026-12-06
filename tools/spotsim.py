@@ -29,8 +29,8 @@ DEVICES = [
 ]
 
 PLAYLISTS = [
-    {"id": "pl-calm", "name": "Calm Piano", "owner": "Sim User", "img": 0, "tracks": [0, 2]},
-    {"id": "pl-impr", "name": "Impressionisti per lo studio", "owner": "Sim User", "img": 1, "tracks": [1, 0]},
+    {"id": "pl-calm", "name": "Calm Piano", "owner": "Ada", "img": 0, "tracks": [0, 2]},
+    {"id": "pl-impr", "name": "Impressionisti per lo studio", "owner": "Ada", "img": 1, "tracks": [1, 0]},
     {"id": "pl-night", "name": "Night Run", "owner": "Spotify", "img": 2, "tracks": [2, 1, 0]},
 ]
 
@@ -124,7 +124,7 @@ class H(BaseHTTPRequestHandler):
                 if state["limit_me"] > 0:
                     state["limit_me"] -= 1
                     return self.send_429(2)
-                return self.send(200, {"id": "sim-user", "display_name": "Sim User", "product": "premium"})
+                return self.send(200, {"id": "sim-user", "display_name": "Ada", "product": "premium"})
             if u.path == "/v1/me/player":
                 return self.send(200, player_json(host))
             if u.path == "/v1/me/tracks":
@@ -138,7 +138,7 @@ class H(BaseHTTPRequestHandler):
                 # copertine vere di Spotify (300x300 4:4:4, 225x300...) servite come miniature, senza misura
                 for k, f in enumerate(state["thumbs"] * 6):
                     items.append({"id": "real%d" % k, "name": "Real cover %d" % (k + 1), "uri": "spotify:playlist:real%d" % k,
-                                  "owner": {"display_name": "Sim User"}, "tracks": {"total": 10 + k},
+                                  "owner": {"display_name": "Ada"}, "tracks": {"total": 10 + k},
                                   # indirizzi lunghi come quelli dei mosaici veri (quasi 200 caratteri)
                                   "images": [{"url": "http://%s/thumb/%d/%s" % (host, k % len(state["thumbs"]), "ab67616d0000b273" * 10),
                                               "width": None,

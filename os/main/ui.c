@@ -435,16 +435,25 @@ static void fmt_sw(char *b, size_t n, float t)
 #define SETTINGS_H      (SET_ROW_Y(SET_ROWS) + 12)
 
 static void draw_settings_list(float ox, float oy);
+static void app_window(frect_t *r, float *radius);
 
 static void draw_app_settings(float ox, float oy)
 {
     /* pagina Sync che entra da destra, la lista scivola un po' a sinistra e si scurisce */
     const float p = U.sync_p.x;
     if (p < 0.999f) {
+        /* la lista scorre e la barra di stato le sta sopra senza fondo: si taglia sotto la barra,
+           come nella home */
+        frect_t r;
+        float radius;
+        app_window(&r, &radius);
+        const float top = r.y > oy + 24 ? r.y : oy + 24;
+        gfx_clip(r.x, top, r.x + r.w, r.y + r.h);
         const float la = gfx_get_layer_alpha();
         gfx_layer_alpha(la * (1 - 0.7f * clampf(p, 0, 1)));
         draw_settings_list(ox - p * W * 0.3f, oy);
         gfx_layer_alpha(la);
+        gfx_clip(r.x, r.y, r.x + r.w, r.y + r.h);
     }
     if (p > 0.001f) {
         gfx_rect(ox + (1 - p) * W, oy, W, H, 0, C_BG, 1);
@@ -528,7 +537,7 @@ static void draw_settings_list(float ox, float oy)
         }
         case 7:
             gfx_text(tx, y + 20, &font_body, "Display", C_TEXT, 1, ALIGN_LEFT, 0);
-            gfx_text(tx, y + 38, &font_label, "JD9853  172X320  80MHZ", C_TEXT2, 1, ALIGN_LEFT, 0.8f);
+            gfx_text(tx, y + 38, &font_label, "JD9853  172X320", C_TEXT2, 1, ALIGN_LEFT, 0.8f);
             break;
         default: {
             char b[28];
@@ -1338,6 +1347,50 @@ void ui_switch_app(const app_t *app)
     }
 }
 
+void ui_fit(char *s, size_t cap, const font_t *f, float tracking, float max_w)
+{
+    size_t len = strlen(s);
+    if (gfx_text_width(f, s, tracking) <= max_w) {
+        return;
+    }
+    const float dots = gfx_text_width(f, "...", tracking) + tracking;
+    /* il prefisso piu' lungo che sta con i puntini, senza tagliare una lettera UTF-8 ne' finire con uno spazio */
+    size_t lo = 0, hi = len;
+    while (lo < hi) {
+        const size_t mid = (lo + hi + 1) / 2;
+        const char keep = s[mid];
+        s[mid] = 0;
+        const bool fits = gfx_text_width(f, s, tracking) + dots <= max_w;
+        s[mid] = keep;
+        if (fits) {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    while (lo > 0 && ((s[lo] & 0xC0) == 0x80 || s[lo - 1] == ' ')) {
+        lo--;
+    }
+    if (lo + 4 > cap) {
+        lo = cap > 4 ? cap - 4 : 0;
+    }
+    memcpy(s + lo, "...", 4);
+}
+
+float ui_row_text(float x, float y, const font_t *f, const char *s, uint16_t color, float alpha, float max_w)
+{
+    char buf[128], part[24];
+    snprintf(buf, sizeof(buf), "%s", s);
+    ui_fit(buf, sizeof(buf), f, 0, max_w);
+    float adv = 0;
+    const size_t n = strlen(buf);
+    for (size_t i = 0; i < n; i += sizeof(part) - 1) {
+        snprintf(part, sizeof(part), "%s", buf + i);
+        adv += gfx_text(x + adv, y, f, part, color, alpha, ALIGN_LEFT, 0);
+    }
+    return adv;
+}
+
 float ui_draw_back(float x, float y, const char *label, float scale, float alpha)
 {
     const float tw = gfx_text_width(&font_label, label, 1.0f);
@@ -1404,7 +1457,11 @@ void ui_init(void)
     spring_init(&U.cc, 0, 0.34f, 0.9f);
     spring_init(&U.accent_t, 1, 0.5f, 1.0f);
     U.accent_from = U.accent_to = ACCENTS[0];
+#ifdef NUCLEO_DEMO
+    U.brightness = 1.0f;            /* video e screenshot del prodotto a piena luminosita' */
+#else
     U.brightness = 0.8f;
+#endif
     spring_init(&U.bright_s, U.brightness, 0.3f, 1.0f);
     spring_init(&U.knob_s, 1, 0.3f, 0.7f);
     spring_init(&U.win_dx, 0, 0.34f, 0.9f);

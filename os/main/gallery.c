@@ -382,6 +382,8 @@ static bool work_once(void)
     return false;
 }
 
+static portMUX_TYPE s_task_lock = portMUX_INITIALIZER_UNLOCKED;
+
 static void gallery_task(void *arg)
 {
     (void) arg;
@@ -389,6 +391,18 @@ static void gallery_task(void *arg)
         xSemaphoreTake(G.wake, pdMS_TO_TICKS(250));
         while (G.active && media_library_ready() && work_once()) {
             /* un'immagine per giro: le priorita' si rivedono ogni volta */
+        }
+        /* app chiusa: il task finisce e rende la pila alla memoria interna (la cache delle miniature,
+           in PSRAM, resta per la prossima apertura) */
+        bool quit = false;
+        portENTER_CRITICAL(&s_task_lock);
+        if (!G.active) {
+            G.task = NULL;
+            quit = true;
+        }
+        portEXIT_CRITICAL(&s_task_lock);
+        if (quit) {
+            vTaskDelete(NULL);
         }
     }
 }
@@ -624,11 +638,20 @@ void photos_open_path(const char *path)
 
 static void gallery_open(void)
 {
-    if (!G.task) {
+    if (!G.wake) {
         G.wake = xSemaphoreCreateBinary();
-        xTaskCreatePinnedToCore(gallery_task, "foto", 6144, NULL, RL_PRIO_UTILITY, &G.task, 1);
     }
+    portENTER_CRITICAL(&s_task_lock);
     G.active = true;
+    const bool start = !G.task;
+    portEXIT_CRITICAL(&s_task_lock);
+    if (start) {
+        TaskHandle_t t = NULL;
+        xTaskCreatePinnedToCore(gallery_task, "foto", 6144, NULL, RL_PRIO_UTILITY, &t, 1);
+        portENTER_CRITICAL(&s_task_lock);
+        G.task = t;
+        portEXIT_CRITICAL(&s_task_lock);
+    }
     scroller_init(&G.grid, 0, grid_max());
     spring_init(&G.view, 0, 0.34f, 0.92f);
     spring_init(&G.pos, 0, 0.32f, 0.92f);

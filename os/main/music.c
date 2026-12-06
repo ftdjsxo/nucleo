@@ -277,7 +277,7 @@ static void draw_library(float ox, float oy)
         fmt_time(dur, sizeof(dur), t->duration, false);
         snprintf(sub, sizeof(sub), "%.26s%s%s", t->artist, t->artist[0] ? "  " : "", dur);
         gfx_clip(ox + M + 6, oy + 36, ox + W - M - (cur ? 30 : 8), oy + H);
-        long_text(ox + M + 12, y + 22, &font_body, t->title, cur ? acc : C_TEXT, 1);
+        ui_row_text(ox + M + 12, y + 22, &font_body, t->title, cur ? acc : C_TEXT, 1, (W - M - (cur ? 30 : 8)) - (M + 12) - 2);
         gfx_text(ox + M + 12, y + 39, &font_label, sub, C_TEXT2, 1, ALIGN_LEFT, 0);
         gfx_clip(ox, oy + 36, ox + W, oy + H);
         if (cur) {
@@ -303,7 +303,7 @@ static void draw_library(float ox, float oy)
         gfx_rect(ox + W / 2 - pw / 2, py + PILL_H / 2 - ph / 2, pw, ph, 22 * s, C_TILE2, 1);
         if (t) {
             gfx_clip(ox + M + 10, py, ox + W - M - 44, py + PILL_H);
-            long_text(ox + M + 16, py + 27, &font_label, t->title, C_TEXT, 1);
+            ui_row_text(ox + M + 16, py + 27, &font_label, t->title, C_TEXT, 1, (W - M - 44) - (M + 16) - 2);
             gfx_noclip();
         }
         const float cx = ox + W - M - 24, cy = py + PILL_H / 2;

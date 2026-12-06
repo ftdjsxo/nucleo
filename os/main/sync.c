@@ -909,7 +909,11 @@ bool sync_server_start(void)
     cfg.recv_wait_timeout = 15;
     cfg.send_wait_timeout = 15;
     cfg.max_open_sockets = 7;
-    if (httpd_start(&S.srv, &cfg) != ESP_OK) {
+    const esp_err_t err = httpd_start(&S.srv, &cfg);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "server non partito: %s (memoria interna libera %u, blocco massimo %u)", esp_err_to_name(err),
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
         S.srv = NULL;
         return false;
     }

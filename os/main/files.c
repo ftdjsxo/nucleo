@@ -317,13 +317,9 @@ static void files_draw(float ox, float oy)
         }
         gfx_clip(ox + shift + M + 30, oy + 40, ox + shift + W - M - 6, oy + H);
         /* i font coprono l'ASCII: le lettere accentate diventano quelle senza accento */
-        char folded[96], nm[24];
+        char folded[96];
         media_fold(e->name, false, folded, sizeof(folded));
-        snprintf(nm, sizeof(nm), "%.23s", folded);
-        gfx_text(ox + shift + M + 32, y + 19, &font_body, nm, C_TEXT, 1, ALIGN_LEFT, 0);
-        if (strlen(folded) > 23) {
-            gfx_text(ox + shift + W - M - 8, y + 19, &font_body, "...", C_TEXT2, 1, ALIGN_RIGHT, 0);
-        }
+        ui_row_text(ox + shift + M + 32, y + 19, &font_body, folded, C_TEXT, 1, (W - M - 6) - (M + 32) - 2);
         gfx_text(ox + shift + M + 32, y + 35, &font_label, sub, C_TEXT2, 1, ALIGN_LEFT, 0.6f);
         gfx_clip(ox, oy + 40, ox + W, oy + H);
         if (i == F.info && F.info_s.x > 0.01f) {

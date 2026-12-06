@@ -26,6 +26,7 @@ typedef struct {
 #define SWIPE_(t, x0, y0, x1, y1, d) { t, SWIPE, x0, y0, x1, y1, d, NULL }
 #define LOCK_(t)                     { t, LOCK, 0, 0, 0, 0, 0, NULL }  /* come il pulsante BOOT */
 
+#ifndef NUCLEO_DEMO
 static const step_t SCRIPT[] = {
     S_(0.0f, "avvio"),
     S_(2.5f, "home: lancio e rimbalzo"),
@@ -164,6 +165,93 @@ static const step_t SCRIPT[] = {
     S_(115.7f, "Lock: sblocco"),
     { 117.5f, END, 0, 0, 0, 0, 0, NULL },
 };
+
+#else
+/*
+ * Giro dimostrativo per il video del prodotto (build con -D NUCLEO_DEMO=1, tools/demo-video.sh):
+ * schermata di blocco, home, 3D, Musica, Video, Foto, Spotify (simulatore), File, Sync, blocco.
+ * Stessi tocchi della scheda, a tempo esatto: il video viene a 60 fps veri.
+ */
+static const step_t SCRIPT[] = {
+    S_(0.0f, "demo: blocco"),
+    SWIPE_(1.6f, 40, 200, 140, 205, 0.45f),     /* la nuvola gira come una trottola */
+    S_(3.6f, "demo: codice"),
+    SWIPE_(3.6f, 86, 300, 86, 120, 0.25f),
+    TAP_(4.5f, 38, 172, 0.08f),
+    TAP_(4.9f, 86, 172, 0.08f),
+    TAP_(5.3f, 134, 172, 0.08f),
+    TAP_(5.7f, 38, 210, 0.08f),
+    S_(6.0f, "demo: home"),
+    SWIPE_(8.2f, 86, 280, 86, 120, 0.30f),
+    SWIPE_(9.4f, 86, 120, 86, 300, 0.25f),
+
+    S_(10.6f, "demo: 3D"),
+    TAP_(10.6f, 45, 235, 0.08f),
+    SWIPE_(12.0f, 40, 200, 130, 230, 0.40f),
+    TAP_(13.6f, 86, 170, 0.08f),
+    SWIPE_(15.2f, 150, 200, 20, 205, 0.11f),
+    TAP_(16.6f, 86, 170, 0.08f),
+    SWIPE_(18.0f, 150, 200, 20, 205, 0.11f),
+    TAP_(19.2f, 60, 230, 0.08f),
+    TAP_(19.8f, 120, 150, 0.08f),
+    SWIPE_(21.4f, 86, 316, 86, 120, 0.26f),
+
+    /* Musica e Video: la home in fondo */
+    S_(22.8f, "demo: musica"),
+    SWIPE_(22.8f, 86, 300, 86, 60, 0.26f),
+    TAP_(24.4f, 45, 50, 0.08f),
+    TAP_(25.8f, 86, 71, 0.08f),
+    TAP_(31.0f, 136, 280, 0.08f),
+    SWIPE_(34.0f, 40, 160, 150, 160, 0.30f),
+    SWIPE_(35.6f, 86, 316, 86, 120, 0.26f),
+    S_(37.0f, "demo: video"),
+    TAP_(37.0f, 127, 50, 0.08f),
+    TAP_(38.4f, 86, 127, 0.08f),                /* il secondo video, quello con l'audio */
+    TAP_(43.0f, 120, 40, 0.08f),
+    TAP_(46.0f, 120, 40, 0.08f),
+    SWIPE_(47.2f, 4, 160, 150, 160, 0.30f),
+
+    /* Foto: la home in cima */
+    S_(48.6f, "demo: foto"),
+    SWIPE_(48.6f, 86, 120, 86, 300, 0.30f),
+    TAP_(50.0f, 127, 300, 0.08f),
+    TAP_(52.0f, 30, 75, 0.08f),
+    SWIPE_(53.6f, 150, 160, 20, 160, 0.25f),
+    SWIPE_(54.8f, 150, 160, 20, 160, 0.25f),
+    TAP_(56.2f, 86, 200, 0.06f),
+    TAP_(56.4f, 86, 200, 0.06f),
+    TAP_(58.4f, 86, 200, 0.06f),
+    TAP_(58.6f, 86, 200, 0.06f),
+    SWIPE_(60.2f, 86, 316, 86, 120, 0.26f),
+
+    /* Spotify e File: a meta' della home */
+    S_(61.6f, "demo: spotify"),
+    SWIPE_(61.6f, 86, 250, 86, 100, 2.5f),
+    TAP_(64.6f, 127, 205, 0.08f),
+    TAP_(69.0f, 50, 25, 0.08f),
+    TAP_(71.6f, 50, 26, 0.08f),
+    TAP_(72.6f, 149, 25, 0.08f),
+    TAP_(76.0f, 86, 130, 0.08f),
+    SWIPE_(79.0f, 86, 316, 86, 120, 0.26f),
+    S_(80.4f, "demo: file"),
+    TAP_(80.4f, 45, 205, 0.08f),
+    TAP_(82.2f, 86, 70, 0.08f),
+    TAP_(84.4f, 50, 26, 0.08f),
+    SWIPE_(85.6f, 86, 316, 86, 120, 0.26f),
+
+    /* Sync nelle impostazioni, poi il blocco */
+    S_(87.0f, "demo: sync"),
+    SWIPE_(87.0f, 86, 300, 86, 60, 0.26f),
+    TAP_(88.6f, 127, 195, 0.08f),
+    SWIPE_(89.8f, 86, 280, 86, 60, 0.40f),
+    TAP_(91.2f, 86, 46, 0.08f),
+    TAP_(96.0f, 50, 44, 0.08f),
+    SWIPE_(97.2f, 86, 316, 86, 120, 0.26f),
+    S_(98.6f, "demo: fine"),
+    LOCK_(98.6f),
+    { 102.0f, END, 0, 0, 0, 0, 0, NULL },
+};
+#endif
 
 #define NSTEPS (sizeof(SCRIPT) / sizeof(SCRIPT[0]))
 

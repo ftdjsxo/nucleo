@@ -202,20 +202,8 @@ static void draw_device_pill(float ox, float oy, const char *label)
     for (char *c = up; *c; c++) {
         *c = (char) (*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
     }
-    const float max_tw = LIB_BTN_X - 15 - 8 - M - 34;
-    size_t len = strlen(up);
-    if (gfx_text_width(&font_label, up, 1.0f) > max_tw) {
-        while (len > 1) {
-            up[--len] = 0;
-            char t[52];
-            snprintf(t, sizeof(t), "%s...", up);
-            if (gfx_text_width(&font_label, t, 1.0f) <= max_tw) {
-                snprintf(up + len, sizeof(up) - len, "...");
-                break;
-            }
-        }
-    }
     up[23] = 0;
+    ui_fit(up, sizeof(up), &font_label, 1.0f, LIB_BTN_X - 15 - 8 - M - 34);
     const float tw = gfx_text_width(&font_label, up, 1.0f);
     const float w = 34 + tw, h = 26, s = S.pill_s.x, x = ox + M, y = oy + 12;
     S.pill_w = w;
@@ -334,7 +322,8 @@ static void draw_sheet(float ox, float oy, float p)
         gfx_rect(ox + W / 2 - rw / 2, y + SHEET_ROW_H / 2 - rh / 2, rw, rh, 12 * sc, C_TILE, 1);
         char nm[40], ty[20];
         media_fold(d->name, false, nm, sizeof(nm));
-        nm[20] = 0;
+        /* il nome si ferma prima delle barre del dispositivo che suona */
+        ui_fit(nm, sizeof(nm), &font_body, 0, (d->active ? W - M - 26 - 6 : W - M - 12) - (M + 12));
         snprintf(ty, sizeof(ty), "%.15s", d->type);
         for (char *c = ty; *c; c++) {
             *c = (char) (*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
@@ -414,8 +403,9 @@ static void draw_list(float ox, float oy)
             }
         }
         char nm[64], sub[48];
+        const float max_w = (cur ? W - M - 22 - 6 : W - M - 8) - (M + 54);
         media_fold(p->name, false, nm, sizeof(nm));
-        nm[18] = 0;
+        ui_fit(nm, sizeof(nm), &font_body, 0, max_w);
         if (p->tracks >= 0) {
             char ow[24];
             media_fold(p->owner, false, ow, sizeof(ow));
@@ -426,6 +416,10 @@ static void draw_list(float ox, float oy)
         }
         for (char *c = sub; *c; c++) {
             *c = (char) (*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
+        }
+        if (p->tracks >= 0 && gfx_text_width(&font_label, sub, 0.4f) > max_w) {
+            /* il proprietario solo se c'e' posto, il numero dei brani sempre */
+            snprintf(sub, sizeof(sub), "%d %s", p->tracks, p->tracks == 1 ? "SONG" : "SONGS");
         }
         gfx_clip(ox + M + 50, oy + 44, ox + W - M - 6, oy + H);
         gfx_text(ox + M + 54, y + 23, &font_body, nm, cur ? SP_GREEN : C_TEXT, 1, ALIGN_LEFT, 0);

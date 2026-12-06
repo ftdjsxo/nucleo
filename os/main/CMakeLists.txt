@@ -41,6 +41,10 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -ffast-math -Wno-unused-func
 if(NUCLEO_AUTOPILOT)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_AUTOPILOT=1)
 endif()
+# Giro dimostrativo per il video del prodotto (con NUCLEO_AUTOPILOT): tools/demo-video.sh
+if(NUCLEO_DEMO)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_DEMO=1)
+endif()
 # Confronto: ritmo dal timer, senza sincronizzazione con la scansione
 if(NUCLEO_NO_VSYNC)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_NO_VSYNC=1)

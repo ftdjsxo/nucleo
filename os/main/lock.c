@@ -198,8 +198,13 @@ void lock_init(void)
         spring_init(&L.choice_s[i], 1, 0.3f, 0.6f);
     }
 #ifdef NUCLEO_AUTOPILOT
-    /* il copione parte dalla home e blocca piu' avanti, con un codice noto */
+    /* il copione parte dalla home e blocca piu' avanti, con un codice noto; il giro dimostrativo
+       parte dalla schermata di blocco */
+#ifdef NUCLEO_DEMO
+    L.state = L_LOCKED;
+#else
     L.state = L_UNLOCKED;
+#endif
     lock_set_test_pin("1234");
 #else
     L.state = L_LOCKED;

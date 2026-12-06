@@ -107,6 +107,8 @@ The UI task never blocks. `rl_async()` sends work to a background queue, and `rl
 
 Large buffers (frames, photos, covers, sample tables, JSON) live in PSRAM. DMA buffers and hot structures live in internal RAM. A full-screen PSRAM read costs about 2–3 ms on the chip (§3.2), so it **must** be counted in the frame budget.
 
+Internal RAM is the scarce resource: with the network on, a few tens of KB are left. Task stacks and HTTP client buffers come from it. An app's worker tasks and connections **must** end when the app closes (`close`), so that the next user (the Sync server needs an 8 KB stack) finds the memory. Caches in PSRAM may stay.
+
 ### 4.4 Storage, network, media
 
 - **Files** are written to a temporary name and renamed when complete.
@@ -195,6 +197,7 @@ Every animation is a spring with *response* (the period without damping, in seco
 | Sheet | full screen, slides up or in from the right over the page, with a back pill |
 | Keypad | 3 × 4 grid of 34 px circles with dot-matrix digits, "CANCEL" and a dot backspace |
 | Marquee | titles wider than their box scroll after 2.5 s at 28 px/s, with a 36 px gap |
+| Truncation | text in rows, pills and other fixed boxes that does not fit ends in "..." (`ui_row_text()`, `ui_fit()`), never cut mid-letter by the clip; it stops before the row's bars or chevron, and a subtitle drops its secondary part (the owner) before the main one (the count). Only player titles scroll (marquee) |
 | Thumbnail grid | 3 columns of 56 px squares, 2 px gaps, centre-cropped |
 | Media overlay | landscape; top and bottom shading applied during the frame copy; hides after 3 s |
 
@@ -228,5 +231,6 @@ An app is an `app_t`. It provides `prepare` (heavy one-time work, off the UI thr
 - [ ] Colors, fonts, springs and press scales come from §5.
 - [ ] A back pill on every page that is not the app's first.
 - [ ] Empty, loading and error states drawn as in §5.5.
+- [ ] Worker tasks and connections end on `close`; long text ends in "..." (§4.3, §5.5).
 - [ ] Benchmark scenes added to `autopilot.c`; 0 lost frames at 240 MHz, and F2 met at 125 MHz.
 - [ ] Measured on the real board with `tools/bench-board.sh` before release.

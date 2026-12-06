@@ -107,6 +107,8 @@ Il task della UI non si blocca mai. Con `rl_async()` il lavoro va su una coda di
 
 I buffer grandi (fotogrammi, foto, copertine, tabelle dei campioni, JSON) stanno in PSRAM. I buffer DMA e le strutture usate di continuo stanno in RAM interna. Una lettura dalla PSRAM grande quanto lo schermo costa circa 2–3 ms sul chip (§3.2) e **deve** essere contata nel budget del frame.
 
+La RAM interna è la risorsa scarsa: con la rete accesa ne restano poche decine di KB. Da lì vengono le pile dei task e i buffer dei client HTTP. I task di lavoro e le connessioni di un'app **devono** finire quando l'app si chiude (`close`), così chi viene dopo (il server di Sync vuole una pila di 8 KB) trova la memoria. Le cache in PSRAM possono restare.
+
 ### 4.4 Memoria di massa, rete, media
 
 - **I file** si scrivono con un nome temporaneo e si rinominano quando sono completi.
@@ -195,6 +197,7 @@ Ogni animazione è una molla con *response* (il periodo senza smorzamento, in se
 | Pannello | a schermo intero, entra dal basso o da destra sopra la pagina, con il pulsante indietro |
 | Tastierino | griglia 3 × 4 di cerchi di 34 px con cifre a punti, "CANCEL" e cancellazione a punti |
 | Titolo scorrevole | i titoli più larghi del loro spazio scorrono dopo 2,5 s a 28 px/s, con 36 px di spazio |
+| Testo troppo lungo | nelle righe, nelle pillole e negli altri spazi fissi il testo che non ci sta finisce con "..." (`ui_row_text()`, `ui_fit()`), mai tagliato a metà lettera dal ritaglio; si ferma prima delle barre o della freccia della riga, e il sottotitolo lascia la parte secondaria (il proprietario) prima di quella principale (il numero). Scorrono solo i titoli dei lettori |
 | Griglia di miniature | 3 colonne di quadrati di 56 px, 2 px di spazio, ritaglio al centro |
 | Comandi multimediali | in orizzontale; sfumature sopra e sotto applicate durante la copia del fotogramma; spariscono dopo 3 s |
 
@@ -228,5 +231,6 @@ Un'app è un `app_t`. Fornisce `prepare` (il lavoro pesante una tantum, fuori da
 - [ ] Colori, font, molle e scale della pressione presi dal §5.
 - [ ] Un pulsante indietro su ogni pagina che non sia la prima dell'app.
 - [ ] Stati vuoto, in caricamento ed errore disegnati come al §5.5.
+- [ ] Task di lavoro e connessioni finiscono con `close`; il testo lungo finisce con "..." (§4.3, §5.5).
 - [ ] Scene aggiunte al benchmark in `autopilot.c`; 0 frame persi a 240 MHz e F2 rispettato a 125 MHz.
 - [ ] Misurata sulla scheda vera con `tools/bench-board.sh` prima della pubblicazione.

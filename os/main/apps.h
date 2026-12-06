@@ -55,6 +55,10 @@ bool ui_silent(void);         /* "Silent" nel centro di controllo */
 /* Pulsante "indietro" (pillola con freccia a punti) in x, y (angolo in alto a sinistra): torna la larghezza */
 #define UI_BACK_H 28.0f
 float ui_draw_back(float x, float y, const char *label, float scale, float alpha);
+/* testo piu' largo del suo spazio (righe di lista, pillole): finisce con "..." (Standard 5.5).
+   ui_fit accorcia il buffer, ui_row_text disegna anche oltre il limite di un comando di testo */
+void ui_fit(char *s, size_t cap, const font_t *f, float tracking, float max_w);
+float ui_row_text(float x, float y, const font_t *f, const char *s, uint16_t color, float alpha, float max_w);
 /* Ora e data della home (per la schermata di blocco) */
 void ui_clock_hm(int *hh, int *mm);
 void ui_date_text(char *b, size_t n);

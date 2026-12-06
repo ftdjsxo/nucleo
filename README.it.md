@@ -14,6 +14,29 @@ Entrambe: ESP32-S3 dual core, 8 MB di PSRAM ottale, 16 MB di flash, Wi-Fi + BLE,
 Lo stesso `.bin` che si scrive sulla scheda vera parte invariato. Collaudati i firmware di
 fabbrica Waveshare (`ref/*/firmware/*FactoryOnly*.bin`) e le demo ESP-IDF compilate da sorgente.
 
+Sopra la versione Touch gira **Nucleo** (`os/`), il sistema operativo di questo repository:
+
+<p align="center"><img src="docs/media/nucleo-hero.gif" width="260" alt="Nucleo: schermata di blocco con il codice, home, app 3D"></p>
+
+<p align="center"><b><a href="docs/media/nucleo-demo.mp4">Il giro completo in video (1:44, con l'audio)</a></b>: blocco, home, 3D, Musica, Video, Foto, Spotify, File, Sync.</p>
+
+![Schermate di Nucleo: blocco, codice, home, 3D punti, 3D solido, lettore musicale, foto, Spotify, playlist, file, impostazioni, Sync](docs/media/screens.png)
+
+<p align="center">
+<img src="docs/media/screen-video.png" width="400" alt="Lettore video in orizzontale con i comandi">
+<img src="docs/media/screen-spotify-devices.png" width="172" alt="Spotify: il dispositivo che suona">
+<img src="docs/media/screen-music-library.png" width="172" alt="Libreria musicale con il mini lettore">
+</p>
+
+![App web Sync: la libreria musicale](docs/media/web-music.png)
+
+Ogni fotogramma del video e degli screenshot viene dal pannello emulato, a tempo virtuale esatto a
+240 MHz: un fotogramma per refresh (60 al secondo), a piena luminosità, niente di ritoccato. Nel
+giro registrato nessun frame ha superato i 16,7 ms e nessuno è andato perso. Spotify risponde da un
+simulatore locale delle sue API, le copertine sono immagini NASA. Si rifà tutto con
+`tools/demo-video.sh` (firmware dimostrativo, registrazione, video e screenshot in `docs/media/`) e
+`tools/web-screens.sh` (l'app web Sync in Chrome senza finestra, sul dispositivo simulato).
+
 ## Avvio rapido
 
 ```bash
@@ -125,6 +148,13 @@ Da verificare sulla scheda vera che il modulo sia cablato in modalità I.
 Conteggio degli strappi: `tools/boardctl.py SOCKET tears` (refresh in cui un aggiornamento è
 apparso in parte nuovo e in parte vecchio, a pannello acceso); `ESP32S3_TEAR_LOG=1` stampa ogni
 strappo con le righe.
+
+Registrazione: `ESP32S3_PANEL_DUMP=FILE` accoda a FILE, alla fine di ogni refresh, quello che il vetro
+mostra (RGB24 grezzo, 172×320 nella finestra visibile). Con `--cpu-mhz N --bench` il tempo è esatto e
+il file è un video vero a 60 fps: `ffmpeg -f rawvideo -pix_fmt rgb24 -s 172x320 -r 60 -i FILE ...`.
+I pixel vanno a piena luce come in uno screenshot; con `ESP32S3_PANEL_DUMP_BACKLIGHT=1` conta anche
+la retroilluminazione. Il primo fotogramma è annunciato su stderr con il suo tempo virtuale, per
+allineare il video al log del firmware.
 
 La scelta di quale controller raggiunge un dispositivo segue la matrice GPIO programmata dal
 firmware: se un firmware usa SPI3 invece di SPI2, o I2C1 invece di I2C0, sui pin giusti funziona
@@ -397,6 +427,8 @@ tools/boardctl.py     controllo da script (touch, BOOT, batteria, inclinazione, 
 tools/qbt.sh          backtrace GDB dei due core (emulatore avviato con --gdb)
 tools/idfenv.sh       attiva ESP-IDF v5.5 (~/esp/esp-idf, toolchain in ~/.espressif)
 tools/apps.sh, stress.sh, demo.sh   prove e giri guidati di Nucleo
+tools/demo-video.sh   video e screenshot del prodotto (build NUCLEO_DEMO, registrazione del pannello)
+tools/web-screens.sh  screenshot dell'app web Sync (Chrome senza finestra su tools/websim.py)
 tools/mkphoto.py      foto per l'app Water (172×320 RGB565 con dithering)
 tools/mkmedia.sh      musica e video nei formati di Nucleo, immagine microSD
 tools/media.sh        giro guidato di Music e Video (screenshot, log, WAV del buzzer)

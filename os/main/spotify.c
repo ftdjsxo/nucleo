@@ -55,6 +55,7 @@ static struct {
     portMUX_TYPE lock;
     spot_state_t st;
     volatile bool open;
+    bool running;                   /* il task c'e': vive solo con l'app aperta */
     bool net_held;
     /* account */
     char client_id[64];
@@ -853,6 +854,22 @@ static void run_cmds(cmd_t first)
     }
 }
 
+/* app chiusa: si lasciano le connessioni tenute aperte. Socket e buffer (memoria interna) servono
+   ad altri, per esempio al server della pagina Sync, e con la rete spenta non porterebbero a nulla */
+static void drop_clients(void)
+{
+    esp_http_client_handle_t *all[] = { &P.api, &P.acc, &P.img[0].h, &P.img[1].h, &P.img[2].h };
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        if (*all[i]) {
+            esp_http_client_cleanup(*all[i]);
+            *all[i] = NULL;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        P.img[i].host[0] = 0;
+    }
+}
+
 static void spot_task(void *arg)
 {
     (void) arg;
@@ -866,6 +883,18 @@ static void spot_task(void *arg)
         wait_us = wait_us < 0 ? 0 : wait_us;
         const bool got = xQueueReceive(P.q, &c, P.open ? pdMS_TO_TICKS(wait_us / 1000) : portMAX_DELAY) == pdTRUE;
         if (!P.open) {
+            /* app chiusa: via le connessioni e il task stesso, la pila torna alla memoria interna */
+            drop_clients();
+            bool quit = false;
+            portENTER_CRITICAL(&P.lock);
+            if (!P.open) {
+                P.running = false;
+                quit = true;
+            }
+            portEXIT_CRITICAL(&P.lock);
+            if (quit) {
+                vTaskDelete(NULL);
+            }
             continue;
         }
         if (!P.refresh[0] || !P.client_id[0]) {
@@ -913,6 +942,13 @@ static void load_account(void)
 {
     cfg_get("sp_client", P.client_id, sizeof(P.client_id));
     cfg_get("sp_refresh", P.refresh, sizeof(P.refresh));
+#if defined(NUCLEO_SPOTIFY_MOCK) && defined(NUCLEO_DEMO)
+    /* giro dimostrativo: un account del simulatore (tools/spotsim.py), senza passare dalla webapp */
+    if (!P.refresh[0]) {
+        snprintf(P.client_id, sizeof(P.client_id), "sim-client");
+        snprintf(P.refresh, sizeof(P.refresh), "sim-refresh");
+    }
+#endif
     char product[16];
     cfg_get("sp_user", P.st.user, sizeof(P.st.user));
     cfg_get("sp_product", product, sizeof(product));
@@ -924,9 +960,16 @@ void spot_open(void)
     if (!P.q) {
         P.q = xQueueCreate(8, sizeof(cmd_t));
         load_account();
+    }
+    portENTER_CRITICAL(&P.lock);
+    P.open = true;
+    const bool start = !P.running;
+    P.running = true;
+    portEXIT_CRITICAL(&P.lock);
+    if (start) {
+        xQueueReset(P.q);               /* comandi rimasti da prima della chiusura: non valgono piu' */
         xTaskCreatePinnedToCore(spot_task, "spotify", 8192, NULL, RL_PRIO_UTILITY, NULL, 0);
     }
-    P.open = true;
     if (!P.net_held) {
         net_acquire();
         P.net_held = true;
@@ -942,6 +985,9 @@ void spot_close(void)
     if (P.net_held) {
         net_release();
         P.net_held = false;
+    }
+    if (P.q) {
+        spot_cmd(SPOT_DEVICES_REFRESH, 0);      /* sveglia il task: con l'app chiusa lascia le connessioni */
     }
 }
 

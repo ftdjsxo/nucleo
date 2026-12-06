@@ -491,7 +491,7 @@ class Handler(BaseHTTPRequestHandler):
                 'name': dev.args.name, 'fw': '0.1-sim', 'accent': dev.args.accent,
                 'net': {'mode': 'sta' if dev.wifi['ssid'] and dev.args.sta else 'ap',
                         'ssid': dev.wifi['ssid'] if dev.wifi['ssid'] and dev.args.sta else 'NUCLEO-51M0',
-                        'ip': host_ip()},
+                        'ip': dev.args.ip or host_ip()},
                 'sd': {'state': sd, 'total': total, 'free': free},
                 'screen': {'w': 172, 'h': 320}})
         if ep == 'wifi':
@@ -712,6 +712,7 @@ def main():
     ap.add_argument('--samples', default=None)
     ap.add_argument('--reports', default=None, help='folder for POST /__report (tests)')
     ap.add_argument('--quiet', action='store_true')
+    ap.add_argument('--ip', default='', help="device address to report (default: this Mac's)")
     args = ap.parse_args()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True

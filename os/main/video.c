@@ -667,18 +667,6 @@ static int row_at(float y)
     return i < media_video_count() && ly - i * (ROW_H + ROW_GAP) < ROW_H ? i : -1;
 }
 
-static float long_text(float x, float y, const font_t *f, const char *s, uint16_t color, float alpha)
-{
-    char part[24];
-    float adv = 0;
-    const size_t n = strlen(s);
-    for (size_t i = 0; i < n; i += sizeof(part) - 1) {
-        snprintf(part, sizeof(part), "%s", s + i);
-        adv += gfx_text(x + adv, y, f, part, color, alpha, ALIGN_LEFT, 0);
-    }
-    return adv;
-}
-
 static void fmt_time(char *b, int n, double s, bool minus);
 
 /* nel lettore: pausa e ritorno alla lista (la sessione si chiude, la posizione resta) */
@@ -754,7 +742,7 @@ static void draw_library(float ox, float oy)
             snprintf(sub + l, sizeof(sub) - l, "  RESUME %s", at);
         }
         gfx_clip(ox + LM + 50, oy + 36, ox + W - LM - 8, oy + H);
-        long_text(ox + LM + 54, y + 22, &font_body, t->title, C_TEXT, 1);
+        ui_row_text(ox + LM + 54, y + 22, &font_body, t->title, C_TEXT, 1, (W - LM - 8) - (LM + 54) - 2);
         gfx_text(ox + LM + 54, y + 39, &font_label, sub, C_TEXT2, 1, ALIGN_LEFT, 0);
         gfx_clip(ox, oy + 36, ox + W, oy + H);
     }

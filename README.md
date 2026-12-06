@@ -6,6 +6,31 @@ Nucleo is an operating system with a fluid touch interface for ESP32-S3 boards w
 
 This repository also contains a QEMU emulator of the reference board, the Waveshare ESP32-S3-Touch-LCD-1.47 (and the 1.47B). It runs Nucleo, or any ESP-IDF firmware for that board, unmodified, with the display, touch, audio, microSD and network modelled.
 
+<p align="center"><img src="docs/media/nucleo-hero.gif" width="260" alt="Nucleo: lock screen with the passcode, home screen, 3D app"></p>
+
+<p align="center"><b><a href="docs/media/nucleo-demo.mp4">Watch the full tour (1:44, with sound)</a></b>: lock screen, home, 3D, Music, Video, Photos, Spotify, Files, Sync.</p>
+
+Every frame of the video and the screenshots comes from the emulated panel in exact virtual time at 240 MHz, one frame per panel refresh (60 per second), at full brightness, and no frame is retouched. During the recorded tour no frame went over its 16.7 ms budget and none was lost. Spotify runs against a local simulator of its Web API, and the covers are NASA images.
+
+## Screenshots
+
+![Nucleo screens: lock screen, passcode, home, 3D points, 3D solid, music player, photos, Spotify player, Spotify playlists, files, settings, Sync](docs/media/screens.png)
+
+<p align="center">
+<img src="docs/media/screen-video.png" width="400" alt="Video player in landscape with its overlay">
+<img src="docs/media/screen-spotify-devices.png" width="172" alt="Spotify: choosing the device that plays">
+<img src="docs/media/screen-music-library.png" width="172" alt="Music library with the mini player">
+</p>
+
+The Sync web app, served by the board:
+
+![Sync web app: music library](docs/media/web-music.png)
+
+<p align="center">
+<img src="docs/media/web-photos.png" width="400" alt="Sync web app: photos">
+<img src="docs/media/web-spotify.png" width="400" alt="Sync web app: Spotify login">
+</p>
+
 ## What's in Nucleo
 
 - **Shell:** home screen with dot-matrix clock, control center, app windows that zoom from their tiles, spring physics everywhere, lock screen with a 4-digit passcode.
@@ -56,6 +81,15 @@ tools/bench-board.sh PORT      # the same benchmark on the real board, plus meas
 
 The emulator is optimistic about memory: PSRAM, flash and cache misses cost nothing, and every instruction takes one cycle. The real board is the reference (see [§3 of the Standard](docs/STANDARD.md#3-how-fluidity-is-measured)). Results from real boards are welcome.
 
+## Video and screenshots
+
+```bash
+tools/demo-video.sh            # builds the demo firmware, records the scripted tour, writes docs/media/
+tools/web-screens.sh           # screenshots of the Sync web app (headless Chrome on the device simulator)
+```
+
+The demo build (`-D NUCLEO_DEMO=1`) follows a fixed script in `os/main/autopilot.c`, starting from the lock screen. The emulator records it with `ESP32S3_PANEL_DUMP=FILE`: every panel refresh is appended to FILE as raw RGB24 172×320, so in exact virtual time the file is a true 60 fps video. Pixels are recorded at full brightness, as in a screenshot (add `ESP32S3_PANEL_DUMP_BACKLIGHT=1` to apply the backlight level too). The board's audio comes from `--wav`.
+
 ## Status and known limits
 
 - **Wi-Fi on the real board:** the code (own access point, or the home network saved from the web app) compiles, but it has not been run on hardware yet. Free internal RAM with the radio on is tight (85 KB of static DRAM left).
@@ -66,7 +100,7 @@ The emulator is optimistic about memory: PSRAM, flash and cache misses cost noth
 
 ```
 os/                Nucleo (ESP-IDF project): main/ sources, web/ the Sync web app, assets/ fonts
-docs/              the Nucleo Standard (English and Italian)
+docs/              the Nucleo Standard (English and Italian); media/ video and screenshots
 esp32s3-lcd147     emulator launcher
 esp32s3-lcd147-qemu.patch   all QEMU changes (board models, panel scan, I2S, buzzer, audio fixes)
 tools/             setup, benchmarks, guided tours, media preparation, mocks for the web app and Spotify
@@ -83,4 +117,4 @@ The detailed emulator documentation (what is modelled, timing, limits) is in the
   - Space Grotesk: OFL-1.1;
   - lamejs: LGPL-3.0, served unmodified as a separate file;
   - Espressif components (esp_audio_codec, esp_new_jpeg), downloaded by the ESP-IDF component manager: Espressif's licenses;
-  - sample media: public domain or CC0.
+  - sample media: public domain or CC0 (also what the video and screenshots in `docs/media` show; see `media/sd/CREDITS.txt`).
