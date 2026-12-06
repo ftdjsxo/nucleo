@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nucleo Sync - phone frame</title>
+<style>
+html, body { margin: 0; background: #222; }
+iframe { border: 0; display: block; background: #000; }
+</style>
+</head>
+<body>
+<!-- L'app in un riquadro della misura di un telefono: ?w=390&h=844#/music -->
+<script>
+var q = new URLSearchParams(location.search), f = document.createElement('iframe');
+f.width = q.get('w') || 390;
+f.height = q.get('h') || 844;
+f.src = '/' + location.hash;
+document.body.appendChild(f);
+/* ?pending=1: un login Spotify gia' avviato, per vedere il riquadro "incolla l'indirizzo" */
+if (q.get('pending')) {
+    f.onload = function () {
+        f.contentWindow.NucleoSpotify.authUrl('remote', '0123456789abcdef0123456789abcdef');
+        f.contentWindow.NucleoSpotify.authUrl('speaker', '65b708073fc0480ea92a077233ca87bd');
+        f.contentWindow.NucleoApp.go('device');
+        setTimeout(function () { f.contentWindow.NucleoApp.go('spotify'); }, 50);
+    };
+}
+</script>
+</body>
+</html>

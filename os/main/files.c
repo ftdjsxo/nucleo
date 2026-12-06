@@ -1,0 +1,499 @@
+/*
+ * Nucleo - File
+ *
+ * Esplora la microSD: cartelle prima, poi i file, in ordine alfabetico. Un tocco su una
+ * cartella ci entra (il pulsante in alto torna su), su un brano, un video o una foto lo apre
+ * nell'app giusta. Gli altri file mostrano solo nome, misura e data.
+ *
+ * Leggere una cartella puo' costare decine di millisecondi: lo fa la coda utility e il
+ * risultato arriva alla UI gia' ordinato, intero, con un messaggio sulla coda main.
+ */
+#include <dirent.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include "esp_heap_caps.h"
+#include "fastmath.h"
+#include "motion.h"
+#include "font.h"
+#include "media.h"
+#include "storage.h"
+#include "runloop.h"
+#include "apps.h"
+
+#define W 172
+#define H 320
+#define M 8
+#define ROW_Y0 48.0f
+#define ROW_H 44.0f
+#define ROW_GAP 4.0f
+#define MAX_ENTRIES 400
+#define PATH_MAX_LEN 200
+
+typedef struct {
+    char name[96];
+    bool dir;
+    uint32_t size;
+    uint32_t mtime;
+} entry_t;
+
+typedef struct {
+    char path[PATH_MAX_LEN];
+    entry_t *e;
+    int n;
+    bool error;
+    uint32_t seq;
+} listing_t;
+
+enum { G_NONE, G_ROW, G_SCROLL, G_BACK };
+enum { K_DIR, K_MUSIC, K_VIDEO, K_PHOTO, K_OTHER };
+
+static struct {
+    char path[PATH_MAX_LEN];        /* relativo alla scheda: "" e' la radice */
+    entry_t *e;
+    int n;
+    bool loading, error;
+    uint32_t seq;                   /* richiesta in corso: le risposte vecchie si buttano */
+    float scroll_stack[8];
+    int depth;
+    scroller_t list;
+    int g, row;
+    float x0, y0;
+    spring_t row_s, back_s, enter;
+    float back_w;
+    int info;                       /* riga con i dettagli aperti, -1 nessuna */
+    spring_t info_s;
+    uint32_t lib_ver;
+    float now;
+} F = { .info = -1 };
+
+static const uint8_t ICON_DIR[7]   = { 0x00, 0x70, 0x7F, 0x41, 0x41, 0x41, 0x7F };
+static const uint8_t ICON_NOTE[7]  = { 0x0F, 0x09, 0x09, 0x09, 0x3B, 0x7B, 0x30 };
+static const uint8_t ICON_FILM[7]  = { 0x7F, 0x55, 0x7F, 0x41, 0x7F, 0x55, 0x7F };
+static const uint8_t ICON_PIC[7]   = { 0x7F, 0x41, 0x45, 0x41, 0x51, 0x6B, 0x7F };
+static const uint8_t ICON_DOC[7]   = { 0x7C, 0x46, 0x47, 0x41, 0x5D, 0x41, 0x7F };
+
+static int kind_of(const entry_t *e)
+{
+    if (e->dir) {
+        return K_DIR;
+    }
+    const char *dot = strrchr(e->name, '.');
+    if (!dot) {
+        return K_OTHER;
+    }
+    if (!strcasecmp(dot, ".mp3")) {
+        return K_MUSIC;
+    }
+    if (!strcasecmp(dot, ".mp4")) {
+        return K_VIDEO;
+    }
+    if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) {
+        return K_PHOTO;
+    }
+    return K_OTHER;
+}
+
+static void fmt_size(char *b, size_t n, uint32_t s)
+{
+    if (s < 1024) {
+        snprintf(b, n, "%u B", (unsigned) s);
+    } else if (s < 1024 * 1024) {
+        snprintf(b, n, "%.1f KB", s / 1024.0);
+    } else {
+        snprintf(b, n, "%.1f MB", s / (1024.0 * 1024.0));
+    }
+}
+
+/* ---------------------------------------------------------------- lettura in sottofondo */
+
+static int cmp_entry(const void *a, const void *b)
+{
+    const entry_t *x = a, *y = b;
+    if (x->dir != y->dir) {
+        return x->dir ? -1 : 1;
+    }
+    return strcasecmp(x->name, y->name);
+}
+
+static void apply_listing(void *data)
+{
+    listing_t *l = *(listing_t **) data;
+    if (l->seq == F.seq) {
+        heap_caps_free(F.e);
+        F.e = l->e;
+        F.n = l->n;
+        F.error = l->error;
+        F.loading = false;
+        F.list.max = 0;
+    } else {
+        heap_caps_free(l->e);
+    }
+    free(l);
+}
+
+static void list_job(void *data)
+{
+    listing_t *l = *(listing_t **) data;
+    char full[PATH_MAX_LEN + 8];
+    snprintf(full, sizeof(full), "%s%s", SD_ROOT, l->path);
+    l->e = heap_caps_calloc(MAX_ENTRIES, sizeof(entry_t), MALLOC_CAP_SPIRAM);
+    DIR *d = l->e ? opendir(full[0] ? full : "/") : NULL;
+    if (!d) {
+        l->error = true;
+    } else {
+        struct dirent *de;
+        while ((de = readdir(d)) && l->n < MAX_ENTRIES) {
+            /* niente file nascosti ne' cartelle di sistema */
+            if (de->d_name[0] == '.' || !strcmp(de->d_name, "System Volume Information")) {
+                continue;
+            }
+            entry_t *e = &l->e[l->n];
+            snprintf(e->name, sizeof(e->name), "%.95s", de->d_name);
+            e->dir = de->d_type == DT_DIR;
+            char fp[PATH_MAX_LEN + 380];
+            snprintf(fp, sizeof(fp), "%.207s/%.255s", full, de->d_name);
+            struct stat st;
+            if (stat(fp, &st) == 0) {
+                e->size = (uint32_t) st.st_size;
+                e->mtime = (uint32_t) st.st_mtime;
+                e->dir = S_ISDIR(st.st_mode);
+            }
+            l->n++;
+        }
+        closedir(d);
+        qsort(l->e, l->n, sizeof(entry_t), cmp_entry);
+    }
+    if (!rl_main_async(apply_listing, &l, sizeof(l))) {
+        heap_caps_free(l->e);
+        free(l);
+    }
+}
+
+static void load(void)
+{
+    listing_t *l = calloc(1, sizeof(*l));
+    if (!l) {
+        return;
+    }
+    snprintf(l->path, sizeof(l->path), "%s", F.path);
+    l->seq = ++F.seq;
+    F.loading = true;
+    F.info = -1;
+    if (!rl_async(QOS_UTILITY, list_job, &l, sizeof(l))) {
+        free(l);
+        F.loading = false;
+        F.error = true;
+    }
+}
+
+static void enter_dir(const char *name)
+{
+    const size_t len = strlen(F.path);
+    if (len + strlen(name) + 2 >= sizeof(F.path)) {
+        return;
+    }
+    if (F.depth < 8) {
+        F.scroll_stack[F.depth] = F.list.pos;
+    }
+    F.depth++;
+    snprintf(F.path + len, sizeof(F.path) - len, "/%s", name);
+    scroller_init(&F.list, 0, 0);
+    spring_set(&F.enter, 0.4f);
+    spring_to(&F.enter, 0);
+    load();
+}
+
+static void go_up(void)
+{
+    char *slash = strrchr(F.path, '/');
+    if (!slash) {
+        return;
+    }
+    *slash = 0;
+    F.depth = F.depth > 0 ? F.depth - 1 : 0;
+    scroller_init(&F.list, 0, 0);
+    if (F.depth < 8) {
+        F.list.pos = F.scroll_stack[F.depth];
+    }
+    spring_set(&F.enter, -0.4f);
+    spring_to(&F.enter, 0);
+    load();
+}
+
+/* ---------------------------------------------------------------- disegno */
+
+static float list_max(void)
+{
+    const float content = ROW_Y0 + F.n * (ROW_H + ROW_GAP) + (F.info >= 0 ? 40 : 0) + 16;
+    return content > H ? content - H : 0;
+}
+
+static float row_y(int i)
+{
+    float y = ROW_Y0 + i * (ROW_H + ROW_GAP);
+    if (F.info >= 0 && i > F.info) {
+        y += 40 * F.info_s.x;
+    }
+    return y;
+}
+
+static void files_draw(float ox, float oy)
+{
+    const uint16_t acc = ui_accent();
+    const char *leaf = strrchr(F.path, '/');
+    if (F.depth > 0 && leaf) {
+        char up[24];
+        const char *parent_end = leaf;
+        const char *parent = F.path;
+        for (const char *p = F.path; p < parent_end; p++) {
+            if (*p == '/') {
+                parent = p + 1;
+            }
+        }
+        if (parent >= parent_end) {
+            snprintf(up, sizeof(up), "SD");
+        } else {
+            snprintf(up, sizeof(up), "%.*s", (int) (parent_end - parent) > 14 ? 14 : (int) (parent_end - parent),
+                     parent);
+        }
+        for (char *c = up; *c; c++) {
+            *c = (char) (*c >= 'a' && *c <= 'z' ? *c - 32 : *c);
+        }
+        F.back_w = ui_draw_back(ox + M, oy + 12, up, F.back_s.x, 1);
+    } else {
+        gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "FILES", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
+    }
+
+    const char *big = NULL, *small = NULL;
+    if (storage_state() == SD_ABSENT) {
+        big = "NO CARD";
+        small = "Insert a microSD card";
+    } else if (storage_state() == SD_PENDING || (F.loading && !F.e)) {
+        big = "READING";
+        small = "";
+    } else if (F.error) {
+        big = "ERROR";
+        small = "Cannot read this folder";
+    } else if (!F.n) {
+        big = "EMPTY";
+        small = F.depth ? "This folder is empty" : "The card is empty";
+    }
+    if (big) {
+        gfx_dottext(ox + W / 2, oy + 130, 3.0f, 2.4f, big, C_TEXT, 1, 0.08f, ALIGN_CENTER, 1);
+        gfx_text(ox + W / 2, oy + 172, &font_label, small, C_TEXT2, 1, ALIGN_CENTER, 0.6f);
+        return;
+    }
+    char cnt[8];
+    snprintf(cnt, sizeof(cnt), "%d", F.n);
+    gfx_dottext(ox + W - M - 4, oy + 16, 2.4f, 1.9f, cnt, C_TEXT3, 1, 0, ALIGN_RIGHT, 1);
+
+    const float shift = F.enter.x * W;          /* la lista nuova entra di lato */
+    const float la = gfx_get_layer_alpha();
+    gfx_layer_alpha(la * (1 - fabsf(F.enter.x) * 1.5f > 0 ? 1 - fabsf(F.enter.x) * 1.5f : 0));
+    gfx_clip(ox, oy + 40, ox + W, oy + H);
+    for (int i = 0; i < F.n; i++) {
+        const float y = oy + row_y(i) - F.list.pos;
+        if (y > oy + H || y + ROW_H + 40 < oy + 36) {
+            continue;
+        }
+        const entry_t *e = &F.e[i];
+        const int k = kind_of(e);
+        const float sc = i == F.row && F.g == G_ROW ? F.row_s.x : 1;
+        const float rw = (W - 2 * M) * sc, rh = ROW_H * sc;
+        const float rx = ox + shift + W / 2 - rw / 2;
+        gfx_rect(rx, y + ROW_H / 2 - rh / 2, rw, rh, 12 * sc, C_TILE, 1);
+        static const uint8_t *const ICONS[5] = { ICON_DIR, ICON_NOTE, ICON_FILM, ICON_PIC, ICON_DOC };
+        gfx_doticon(ox + shift + M + 10, y + ROW_H / 2 - 7, 2.0f, 1.7f, ICONS[k], k == K_DIR ? acc : C_TEXT2, 1);
+        char sub[32];
+        if (k == K_DIR) {
+            snprintf(sub, sizeof(sub), "FOLDER");
+        } else {
+            fmt_size(sub, sizeof(sub), e->size);
+        }
+        gfx_clip(ox + shift + M + 30, oy + 40, ox + shift + W - M - 6, oy + H);
+        /* i font coprono l'ASCII: le lettere accentate diventano quelle senza accento */
+        char folded[96], nm[24];
+        media_fold(e->name, false, folded, sizeof(folded));
+        snprintf(nm, sizeof(nm), "%.23s", folded);
+        gfx_text(ox + shift + M + 32, y + 19, &font_body, nm, C_TEXT, 1, ALIGN_LEFT, 0);
+        if (strlen(folded) > 23) {
+            gfx_text(ox + shift + W - M - 8, y + 19, &font_body, "...", C_TEXT2, 1, ALIGN_RIGHT, 0);
+        }
+        gfx_text(ox + shift + M + 32, y + 35, &font_label, sub, C_TEXT2, 1, ALIGN_LEFT, 0.6f);
+        gfx_clip(ox, oy + 40, ox + W, oy + H);
+        if (i == F.info && F.info_s.x > 0.01f) {
+            /* dettagli: nome intero e data */
+            const float a = F.info_s.x;
+            char line[64], full[96];
+            media_fold(e->name, false, full, sizeof(full));
+            snprintf(line, sizeof(line), "%.40s", full);
+            gfx_text(ox + M + 8, y + ROW_H + 14, &font_label, line, C_TEXT, a, ALIGN_LEFT, 0.4f);
+            if (e->mtime > 0) {
+                const time_t t = e->mtime;
+                struct tm tm;
+                gmtime_r(&t, &tm);
+                snprintf(line, sizeof(line), "%02d.%02d.%04d  %02d:%02d", tm.tm_mday, tm.tm_mon + 1,
+                         tm.tm_year + 1900, tm.tm_hour, tm.tm_min);
+                gfx_text(ox + M + 8, y + ROW_H + 30, &font_label, line, C_TEXT2, a, ALIGN_LEFT, 0.6f);
+            }
+        }
+    }
+    gfx_noclip();
+    gfx_layer_alpha(la);
+}
+
+/* ---------------------------------------------------------------- app */
+
+static void files_open(void)
+{
+    if (!F.e) {
+        F.path[0] = 0;
+        F.depth = 0;
+    }
+    const float keep = F.list.pos;
+    scroller_init(&F.list, 0, 0);
+    F.list.pos = keep;
+    spring_init(&F.row_s, 1, 0.3f, 0.7f);
+    spring_init(&F.back_s, 1, 0.3f, 0.7f);
+    spring_init(&F.enter, 0, 0.32f, 0.95f);
+    spring_init(&F.info_s, 0, 0.3f, 0.9f);
+    F.g = G_NONE;
+    F.row = -1;
+    F.info = -1;
+    F.back_w = 60;
+    F.lib_ver = media_library_version();
+    if (storage_state() == SD_READY) {
+        load();
+    }
+}
+
+static void files_close(void)
+{
+    F.g = G_NONE;
+}
+
+static void files_frame(float now, float dt)
+{
+    F.now = now;
+    /* la scheda e' cambiata (sincronizzazione) o e' appena pronta: si rilegge */
+    if (F.lib_ver != media_library_version() || (!F.e && !F.loading && storage_state() == SD_READY)) {
+        F.lib_ver = media_library_version();
+        load();
+    }
+    F.list.max = list_max();
+    scroller_step(&F.list, dt);
+    spring_step(&F.row_s, dt);
+    spring_step(&F.back_s, dt);
+    spring_step(&F.enter, dt);
+    spring_step(&F.info_s, dt);
+}
+
+static int row_at(float y)
+{
+    for (int i = 0; i < F.n; i++) {
+        const float ry = row_y(i) - F.list.pos;
+        if (y >= ry && y < ry + ROW_H) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void open_entry(int i)
+{
+    const entry_t *e = &F.e[i];
+    const int k = kind_of(e);
+    if (k == K_DIR) {
+        enter_dir(e->name);
+        return;
+    }
+    char full[PATH_MAX_LEN + 110];
+    snprintf(full, sizeof(full), "%s%s/%s", SD_ROOT, F.path, e->name);
+    int kind = -1;
+    const bool in_lib = media_find(full, &kind) >= 0;
+    if (k == K_MUSIC && in_lib && kind == 0) {
+        media_play_path(full);
+        music_show_player();
+        ui_switch_app(&app_music);
+    } else if (k == K_VIDEO && in_lib && kind == 1) {
+        video_open_path(full);
+        ui_switch_app(&app_video);
+    } else if (k == K_PHOTO && in_lib && kind == 2) {
+        photos_open_path(full);
+        ui_switch_app(&app_photos);
+    } else {
+        /* fuori dalle cartelle della libreria, o un altro tipo: si aprono i dettagli */
+        F.info = F.info == i ? -1 : i;
+        spring_set(&F.info_s, 0);
+        spring_to(&F.info_s, F.info >= 0 ? 1 : 0);
+    }
+}
+
+static void files_touch(int phase, float x, float y, float vx, float vy)
+{
+    (void) vx;
+    if (phase == 0) {
+        F.x0 = x;
+        F.y0 = y;
+        F.g = G_NONE;
+        if (F.depth > 0 && y < 12 + UI_BACK_H + 8 && x < M + F.back_w + 10) {
+            F.g = G_BACK;
+            spring_params(&F.back_s, 0.2f, 1.0f);
+            spring_to(&F.back_s, 0.92f);
+            return;
+        }
+        F.row = y > 40 ? row_at(y) : -1;
+        if (F.row >= 0) {
+            F.g = G_ROW;
+            spring_params(&F.row_s, 0.2f, 1.0f);
+            spring_to(&F.row_s, 0.96f);
+        }
+        return;
+    }
+    if (phase == 1) {
+        if (F.g != G_SCROLL && F.g != G_BACK && (fabsf(x - F.x0) > 8 || fabsf(y - F.y0) > 8)) {
+            spring_params(&F.row_s, 0.38f, 0.58f);
+            spring_to(&F.row_s, 1);
+            F.g = G_SCROLL;
+            scroller_grab(&F.list, F.y0);
+        }
+        if (F.g == G_SCROLL) {
+            scroller_drag(&F.list, y);
+        }
+        return;
+    }
+    if (F.g == G_SCROLL) {
+        scroller_release(&F.list, vy);
+    } else if (F.g == G_ROW) {
+        spring_params(&F.row_s, 0.38f, 0.58f);
+        spring_to(&F.row_s, 1);
+        if (phase == 2 && F.row < F.n) {
+            open_entry(F.row);
+        }
+    } else if (F.g == G_BACK) {
+        spring_params(&F.back_s, 0.38f, 0.58f);
+        spring_to(&F.back_s, 1);
+        if (phase == 2) {
+            go_up();
+        }
+    }
+    F.g = G_NONE;
+}
+
+static const uint8_t ICON_FILES[7] = { 0x00, 0x70, 0x7F, 0x41, 0x41, 0x41, 0x7F };
+
+const app_t app_files = {
+    .name = "Files",
+    .icon = ICON_FILES,
+    .fullscreen = true,
+    .open = files_open,
+    .close = files_close,
+    .frame = files_frame,
+    .draw = files_draw,
+    .touch = files_touch,
+};

@@ -1,0 +1,17 @@
+menu "Nucleo"
+
+    config NUCLEO_NET_EMULATOR
+        bool "Sync over the emulator's network (QEMU OpenCores Ethernet) instead of Wi-Fi"
+        default n
+        select ETH_USE_OPENETH
+        help
+            QEMU does not emulate the ESP32-S3 radio: in the emulator the sync server runs on the
+            emulated Ethernet adapter (open_eth). Turn this off to build for the real board, which
+            uses Wi-Fi (its own access point, or the home network saved from the web app).
+
+    config NUCLEO_EMU_HTTP_PORT
+        int "Port the emulator forwards from the computer to the device's web server"
+        depends on NUCLEO_NET_EMULATOR
+        default 8080
+
+endmenu

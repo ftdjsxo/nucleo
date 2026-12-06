@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nucleo Sync - queue demo</title>
+<style>html, body { margin: 0; background: #000; } iframe { border: 0; display: block; }</style>
+</head>
+<body>
+<!-- L'app con alcuni elementi in coda (senza Sync), per vedere la coda: ?w=1280&h=800&view=music&files=a,b -->
+<script>
+var q = new URLSearchParams(location.search), f = document.createElement('iframe');
+f.width = q.get('w') || 1280;
+f.height = q.get('h') || 800;
+f.src = '/#/' + (q.get('view') || 'music');
+document.body.appendChild(f);
+f.onload = async function () {
+    var W = f.contentWindow, files = [];
+    for (var n of (q.get('files') || '').split(',').filter(Boolean)) {
+        var b = await (await fetch('/__samples/' + encodeURIComponent(n))).blob();
+        files.push(new W.File([b], n, { type: b.type }));
+    }
+    W.NucleoApp.addFiles(files, q.get('view') || 'music', false);
+};
+</script>
+</body>
+</html>

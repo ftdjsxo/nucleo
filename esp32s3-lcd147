@@ -1,0 +1,236 @@
+#!/bin/bash
+# Emulatore QEMU delle schede Waveshare ESP32-S3 1.47" (versione B con IMU, versione Touch)
+#
+#   ./esp32s3-lcd147 [opzioni] FIRMWARE
+#
+# FIRMWARE: immagine .bin unita (da scrivere a 0x0, come i FactoryOnly Waveshare o
+#           `esptool merge_bin`), oppure una cartella build/ di ESP-IDF (contiene flash_args).
+#
+# Opzioni:
+#   -b, --board  b|touch    scheda: b = ESP32-S3-LCD-1.47B (default), touch = ESP32-S3-Touch-LCD-1.47
+#   --sd IMG                immagine della scheda microSD (raw FAT, dimensione potenza di 2)
+#   --fresh                 riparti da flash pulita (cancella NVS, calibrazioni, file salvati); senza,
+#                           un firmware nuovo riscrive solo le sue zone, come idf.py flash
+#   --headless              nessuna finestra (log su terminale, screenshot via boardctl)
+#   --cpu-mhz N             tempi guidati dal conteggio istruzioni (-icount) per ~N MHz
+#   --bench                 con --cpu-mhz: tempo virtuale esatto (l'inattivita' salta al prossimo
+#                           evento invece di dormire sul Mac); per misure, non per l'uso interattivo
+#   --battery MV            tensione batteria in mV (default 4100)
+#   --mac XX:XX:XX:XX:XX:XX MAC di fabbrica in eFuse
+#   --gdb                   server GDB su tcp::1234 (QEMU parte in pausa con --gdb-wait)
+#   --gdb-wait              come --gdb, ma attende il debugger prima di partire
+#   --console usb|uart      cosa va sul terminale: usb = USB-Serial-JTAG, la porta USB-C della
+#                           scheda (default); uart = UART0 (pin TX/RX). L'altra finisce in
+#                           <stato>/uart0.log oppure <stato>/usb.log
+#   --serial-tcp PORTA      console (e monitor QEMU) su 127.0.0.1:PORTA invece che sul terminale:
+#                           collegati con `nc localhost PORTA`
+#   --trace-io              stampa i registri non modellati letti dal firmware
+#   --buzzer-pin N          GPIO del buzzer passivo (default 2 sulla Touch, nessuno sulla B):
+#                           il suono esce dagli altoparlanti del Mac
+#   --mute                  nessun audio (implicito con --headless)
+#   --wav FILE              registra l'audio del buzzer in un file WAV invece di suonarlo
+#   --instance NOME         seconda istanza accanto a un'altra della stessa scheda: stato e
+#                           socket di controllo propri (state/qmp-<macchina>-NOME.sock)
+#   --http PORTA            rete emulata (Ethernet di QEMU, il Wi-Fi non e' emulato) e server
+#                           web della scheda su http://127.0.0.1:PORTA del Mac (default in
+#                           finestra: 8080 se libera; 0 = niente rete)
+#
+# In finestra: mouse = dito sul touch (versione Touch), tasto B o Spazio = pulsante BOOT,
+# frecce = inclinazione della scheda (IMU, versione B), R = scheda in piano.
+# Terminale: Ctrl-A C passa al monitor QEMU e ritorno, Ctrl-A X esce.
+# Controllo da script: tools/boardctl.py state/qmp-<macchina>.sock touch|swipe|boot|battery|tilt|screenshot
+
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+QEMU="$HERE/qemu/build/qemu-system-xtensa"
+STATE_ROOT="$HERE/state"
+
+board=b
+sd=""
+fresh=0
+headless=0
+cpu_mhz=""
+bench=0
+battery=""
+mac=""
+gdb=""
+trace=0
+console=usb
+serial_tcp=""
+fw=""
+buzzer_pin=""
+mute=0
+wav=""
+instance=""
+http=""
+
+usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -b|--board)   board="$2"; shift 2 ;;
+        --sd)         sd="$2"; shift 2 ;;
+        --fresh)      fresh=1; shift ;;
+        --headless)   headless=1; shift ;;
+        --cpu-mhz)    cpu_mhz="$2"; shift 2 ;;
+        --bench)      bench=1; shift ;;
+        --battery)    battery="$2"; shift 2 ;;
+        --mac)        mac="$2"; shift 2 ;;
+        --gdb)        gdb="-gdb tcp::1234"; shift ;;
+        --gdb-wait)   gdb="-gdb tcp::1234 -S"; shift ;;
+        --trace-io)   trace=1; shift ;;
+        --console)    console="$2"; shift 2 ;;
+        --serial-tcp) serial_tcp="$2"; shift 2 ;;
+        --buzzer-pin) buzzer_pin="$2"; shift 2 ;;
+        --mute)       mute=1; shift ;;
+        --wav)        wav="$2"; shift 2 ;;
+        --instance)   instance="$2"; shift 2 ;;
+        --http)       http="$2"; shift 2 ;;
+        -h|--help)    usage 0 ;;
+        -*)           echo "Opzione sconosciuta: $1" >&2; usage 1 ;;
+        *)            fw="$1"; shift ;;
+    esac
+done
+
+[ -n "$fw" ] || usage 1
+[ -x "$QEMU" ] || { echo "QEMU non compilato: $QEMU" >&2; exit 1; }
+
+case "$board" in
+    b|147b|lcd147b)          machine=esp32s3-lcd147b ;;
+    touch|t|touch-lcd147)    machine=esp32s3-touch-lcd147 ;;
+    *) echo "Scheda sconosciuta: $board (usa b oppure touch)" >&2; exit 1 ;;
+esac
+
+# Flash di lavoro persistente per scheda+firmware: il firmware originale non viene toccato
+name="$(basename "${fw%/}")"
+state="$STATE_ROOT/$machine-${name%.bin}${instance:+-$instance}"
+mkdir -p "$state"
+flash="$state/flash.bin"
+src_stamp="$state/source"
+
+if [ -d "$fw" ]; then
+    [ -f "$fw/flash_args" ] || { echo "$fw non contiene flash_args (build ESP-IDF)" >&2; exit 1; }
+    merged="$state/merged.bin"
+    ( cd "$fw" && python3 -m esptool --chip esp32s3 merge_bin -o "$merged" @flash_args >/dev/null ) || {
+        echo "Serve esptool (attiva ESP-IDF: . tools/idfenv.sh)" >&2; exit 1; }
+    fw_file="$merged"
+else
+    fw_file="$fw"
+fi
+[ -f "$fw_file" ] || { echo "Firmware non trovato: $fw_file" >&2; exit 1; }
+
+sum="$(shasum -a 256 "$fw_file" | cut -d' ' -f1)"
+# Firmware nuovo da una build, flash gia' esistente e niente --fresh: come `idf.py flash` sulla scheda
+# si riscrivono solo bootloader, tabella delle partizioni e app; NVS (Wi-Fi, login di Spotify,
+# impostazioni) e gli altri dati restano.
+if [ "$fresh" = 0 ] && [ -f "$flash" ] && [ -d "$fw" ] && [ "$(cat "$src_stamp" 2>/dev/null)" != "$sum" ]; then
+    python3 - "$fw" "$flash" <<'PYEOF'
+import os, sys
+build, flash = sys.argv[1], sys.argv[2]
+with open(flash, 'r+b') as out:
+    for line in open(os.path.join(build, 'flash_args')):
+        parts = line.split()
+        if len(parts) == 2 and parts[0].startswith('0x'):
+            data = open(os.path.join(build, parts[1]), 'rb').read()
+            out.seek(int(parts[0], 16))
+            out.write(data)
+PYEOF
+    echo "$sum" > "$src_stamp"
+    echo "Firmware aggiornato nella flash (NVS e dati conservati; --fresh per ripartire da zero)"
+fi
+if [ "$fresh" = 1 ] || [ ! -f "$flash" ] || [ "$(cat "$src_stamp" 2>/dev/null)" != "$sum" ]; then
+    python3 - "$fw_file" "$flash" <<'EOF'
+import sys
+data = open(sys.argv[1], 'rb').read()
+size = 16 * 1024 * 1024
+if len(data) > size:
+    sys.exit("Il firmware supera i 16 MB della flash")
+# Flash cancellata = 0xFF, come un chip nuovo
+open(sys.argv[2], 'wb').write(data + b'\xff' * (size - len(data)))
+EOF
+    echo "$sum" > "$src_stamp"
+    echo "Flash da 16 MB preparata da $(basename "$fw_file")"
+fi
+
+# Socket QMP per tools/boardctl.py (i path unix su macOS stanno entro 104 caratteri)
+qmp_sock="$STATE_ROOT/qmp-$machine${instance:+-$instance}.sock"
+rm -f "$qmp_sock"
+
+mopts="$machine"
+[ -n "$battery" ] && mopts="$mopts,battery-mv=$battery"
+[ -n "$mac" ] && mopts="$mopts,mac=$mac"
+[ -n "$buzzer_pin" ] && mopts="$mopts,buzzer-pin=$buzzer_pin"
+
+# Audio del buzzer: CoreAudio sul Mac; muto senza finestra (misure ripetibili)
+if [ -n "$wav" ]; then
+    audiodev="wav,id=snd0,path=$wav"
+elif [ "$mute" = 1 ] || [ "$headless" = 1 ] || [ "$(uname)" != Darwin ]; then
+    audiodev="none,id=snd0"
+else
+    audiodev="coreaudio,id=snd0"
+fi
+mopts="$mopts,audiodev=snd0"
+
+args=(-M "$mopts" -audiodev "$audiodev"
+      -drive "file=$flash,if=mtd,format=raw"
+      -qmp "unix:$qmp_sock,server=on,wait=off")
+
+if [ -n "$serial_tcp" ]; then
+    term="socket,host=127.0.0.1,port=$serial_tcp,server=on,wait=off,mux=on"
+else
+    term="stdio,mux=on,signal=off"
+fi
+case "$console" in
+    usb)
+        # USB-Serial-JTAG (chardev "usbserial") e monitor sul terminale, UART0 su file
+        args+=(-chardev "$term,id=usbserial" -mon chardev=usbserial
+               -serial "file:$state/uart0.log") ;;
+    uart)
+        args+=(-chardev "$term,id=con" -mon chardev=con -serial chardev:con
+               -chardev "file,id=usbserial,path=$state/usb.log") ;;
+    *) echo "--console usb oppure uart" >&2; exit 1 ;;
+esac
+
+if [ -n "$sd" ]; then
+    [ -f "$sd" ] || { echo "Immagine SD non trovata: $sd" >&2; exit 1; }
+    args+=(-drive "file=$sd,if=sd,format=raw")
+fi
+
+if [ "$headless" = 1 ]; then
+    args+=(-display none)
+elif [ "$(uname)" = Darwin ]; then
+    args+=(-display cocoa,show-cursor=on)    # cursore del Mac visibile sopra la finestra
+else
+    args+=(-display sdl)
+fi
+
+if [ -n "$cpu_mhz" ]; then
+    # Un'istruzione ogni 2^shift ns: 3 -> 125 MHz, 2 -> 250 MHz
+    shift_ns=$(python3 -c "import math,sys; print(max(0, round(math.log2(1000.0/float(sys.argv[1])))))" "$cpu_mhz")
+    if [ "$bench" = 1 ]; then
+        args+=(-icount "shift=$shift_ns,sleep=off")
+    else
+        args+=(-icount "shift=$shift_ns,sleep=on")
+    fi
+    echo "Tempi da conteggio istruzioni: ~$(python3 -c "print(round(1000/2**$shift_ns))") MHz"
+fi
+
+# Rete: la scheda vede una LAN (DHCP 10.0.2.15), il Mac raggiunge il suo server web da localhost
+port_free() { python3 -c "import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(sys.argv[1])))" "$1" 2>/dev/null; }
+if [ -z "$http" ] && [ "$headless" = 0 ]; then
+    if port_free 8080; then http=8080; else http=0; echo "Porta 8080 occupata: niente rete (usa --http PORTA)"; fi
+fi
+if [ -n "$http" ] && [ "$http" != 0 ]; then
+    port_free "$http" || { echo "La porta $http del Mac e' gia' in uso: scegline un'altra con --http" >&2; exit 1; }
+    args+=(-nic "user,model=open_eth,hostfwd=tcp:127.0.0.1:$http-:80")
+    echo "Sync: http://127.0.0.1:$http (in Settings > Sync; 127.0.0.1 e non localhost: lo chiede il login di Spotify)"
+fi
+
+[ "$trace" = 1 ] && export ESP32S3_IO_TRACE=1
+
+echo "Scheda: $machine   stato: $state"
+echo "Controllo: tools/boardctl.py $qmp_sock ..."
+echo "Ctrl-A C: monitor QEMU   Ctrl-A X: esci"
+# shellcheck disable=SC2086
+exec "$QEMU" "${args[@]}" $gdb

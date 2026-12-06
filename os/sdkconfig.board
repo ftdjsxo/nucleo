@@ -1,0 +1,3 @@
+# Build per la scheda vera: il Wi-Fi al posto della rete dell'emulatore.
+#   idf.py -B build-board -D SDKCONFIG=build-board/sdkconfig -D SDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.board" build
+CONFIG_NUCLEO_NET_EMULATOR=n

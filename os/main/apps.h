@@ -1,0 +1,62 @@
+/*
+ * Nucleo - interfaccia delle app
+ *
+ * La shell apre l'app con lo zoom dal suo tile e le passa ogni frame il
+ * tempo, i tocchi e l'origine della finestra (che si muove durante le
+ * transizioni). Fasi del tocco: 0 inizio, 1 movimento, 2 fine di un tocco
+ * breve, 3 fine di un trascinamento. Velocita' in px/s.
+ */
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+#include "gfx.h"
+#include "font.h"
+
+typedef struct {
+    float x, y, w, h;
+} frect_t;
+
+/* Tema condiviso */
+#define C_BG        0x0000
+#define C_TILE      HEX(0x161616)
+#define C_TILE2     HEX(0x262626)
+#define C_TEXT      HEX(0xF4F4F4)
+#define C_TEXT2     HEX(0x8E8E8E)
+#define C_TEXT3     HEX(0x3C3C3C)
+#define C_DARK      HEX(0x0B0B0B)
+
+typedef struct {
+    const char *name;
+    const uint8_t *icon;            /* 7 righe di 7 punti */
+    bool fullscreen;                /* senza barra di stato */
+    bool landscape;                 /* si tiene in orizzontale: indicatore home sul lato sinistro */
+    bool (*is_landscape)(void);     /* se c'e': orientamento che cambia con la pagina */
+    void (*prepare)(void);          /* all'avvio, in background: il lavoro pesante una tantum */
+    void (*open)(void);
+    void (*close)(void);
+    void (*frame)(float now, float dt);
+    void (*draw)(float ox, float oy);
+    void (*touch)(int phase, float x, float y, float vx, float vy);
+} app_t;
+
+extern const app_t app_3d, app_water, app_piano, app_music, app_video, app_photos, app_files, app_spotify;
+
+/* Apertura di un elemento da un'altra app (File): da chiamare prima di ui_switch_app */
+void music_show_player(void);
+void video_open_path(const char *path);
+void photos_open_path(const char *path);
+
+/* Servizi della shell per le app */
+uint16_t ui_accent(void);
+uint32_t ui_accent_rgb(void);  /* 0xRRGGBB */
+bool ui_reduce_motion(void);
+bool ui_silent(void);         /* "Silent" nel centro di controllo */
+/* Pulsante "indietro" (pillola con freccia a punti) in x, y (angolo in alto a sinistra): torna la larghezza */
+#define UI_BACK_H 28.0f
+float ui_draw_back(float x, float y, const char *label, float scale, float alpha);
+/* Ora e data della home (per la schermata di blocco) */
+void ui_clock_hm(int *hh, int *mm);
+void ui_date_text(char *b, size_t n);
+/* Chiude l'app aperta e apre questa al suo posto (dal frame successivo) */
+void ui_switch_app(const app_t *app);

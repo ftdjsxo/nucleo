@@ -1,0 +1,9 @@
+#!/bin/sh
+# tmo SECONDS cmd... : esegue cmd e lo termina dopo SECONDS (macOS non ha `timeout`)
+s=$1; shift
+"$@" & pid=$!
+( sleep "$s"; kill -TERM $pid 2>/dev/null; sleep 2; kill -KILL $pid 2>/dev/null ) >/dev/null 2>&1 &
+killer=$!
+wait $pid; rc=$?
+kill $killer 2>/dev/null
+exit $rc

@@ -1,0 +1,35 @@
+# Lista bianca: tutto escluso, poi si riammette solo cio' che si pubblica.
+# Restano fuori di proposito: state/ (flash di lavoro: NVS con Wi-Fi e login), run/ (log e immagini
+# dei collaudi), qemu/ (si ricrea da espressif/qemu + la patch con tools/setup.sh), gli ambienti in
+# tools/, le build, ref/ e fw/ (materiale Waveshare), media/src (originali scaricati).
+/*
+!/.gitignore
+!/README.md
+!/README.it.md
+!/LICENSE
+!/LICENSING.md
+!/esp32s3-lcd147
+!/esp32s3-lcd147-qemu.patch
+!/env.sh
+!/docs/
+!/os/
+/os/*
+!/os/main/
+!/os/web/
+!/os/assets/
+!/os/CMakeLists.txt
+!/os/sdkconfig.defaults
+!/os/sdkconfig.board
+!/os/partitions.csv
+!/os/dependencies.lock
+!/tools/
+/tools/*
+!/tools/*.sh
+!/tools/*.py
+!/tools/tmo
+!/tools/webtest/
+!/media/
+/media/*
+!/media/sd/
+.DS_Store
+__pycache__/

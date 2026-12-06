@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Nucleo Sync - conversion test</title>
+<style>
+body { background: #000; color: #f4f4f4; font: 13px/1.4 ui-monospace, Menlo, monospace; margin: 16px; }
+.ok { color: #7c7; } .bad { color: #f66; } canvas { border: 1px solid #333; }
+</style>
+</head>
+<body>
+<h3>Nucleo Sync conversion test</h3>
+<p>Query: ?only=substring &amp; seek=1 (force seek mode for every video) &amp; report=name.json</p>
+<canvas id="pv" width="320" height="176"></canvas>
+<pre id="log"></pre>
+<script src="/convert.js"></script>
+<script src="convert-test.js"></script>
+</body>
+</html>

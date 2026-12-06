@@ -1,0 +1,45 @@
+CONFIG_IDF_TARGET="esp32s3"
+
+# CPU e sistema
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_FREERTOS_HZ=1000
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=4096
+
+# Flash 16 MB QIO 80 MHz, PSRAM ottale
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+# Console sulla porta USB della scheda
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+
+# Cache istruzioni e dati al massimo: meno attese sul codice in flash
+CONFIG_ESP32S3_INSTRUCTION_CACHE_32KB=y
+CONFIG_ESP32S3_DATA_CACHE_64KB=y
+CONFIG_ESP32S3_DATA_CACHE_LINE_64B=y
+
+# microSD: nomi lunghi in UTF-8 (i brani si chiamano come i titoli)
+CONFIG_FATFS_LFN_HEAP=y
+CONFIG_FATFS_MAX_LFN=255
+CONFIG_FATFS_API_ENCODING_UTF_8=y
+# lseek in tempo costante (mappa dei cluster): il video salta indietro di qualche byte a ogni
+# fotogramma, e senza mappa FatFs ripercorre la catena dei cluster dall'inizio del file
+CONFIG_FATFS_USE_FASTSEEK=y
+CONFIG_FATFS_FAST_SEEK_BUFFER_SIZE=256
+
+# Sincronizzazione: server HTTP (i browser mandano intestazioni lunghe) e rete.
+# Nell'emulatore la rete e' la scheda Ethernet emulata; per la scheda vera vedi sdkconfig.board.
+CONFIG_NUCLEO_NET_EMULATOR=y
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048
+CONFIG_HTTPD_MAX_URI_LEN=1024
+CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y
+CONFIG_LWIP_MAX_SOCKETS=12
+# Spotify: HTTPS verso api.spotify.com con i certificati di ESP-IDF, buffer di mbedTLS in PSRAM
+CONFIG_MBEDTLS_CERTIFICATE_BUNDLE=y
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y
