@@ -21,6 +21,10 @@ I numeri vengono dal codice in `os/main` e dal benchmark di riferimento. Se ques
 
 Sulle altre schede ESP32-S3 le regole restano le stesse. Cambiano solo i numeri legati al pannello: risoluzione, velocità del bus, refresh.
 
+**Profilo leggero: ESP32 + ILI9341.** L'ESP32 classico senza PSRAM, con un modulo ILI9341 240 × 320 SPI, fa girare la stessa shell senza Video, Photos, Spotify e Sync.
+- **Bus:** uno schermo intero vuole 15,4 ms di SPI a 80 MHz, il 92% di un refresh a 59,3 Hz. Gli aggiornamenti a schermo intero possono quindi durare più di un frame dall'inizio alla fine, purché nessun refresh vada perso: la scena successiva si costruisce mentre le ultime strisce sono sul bus.
+- **Misurato sul chip:** 0 frame persi in tutte le scene del benchmark tranne Water (vedi il README).
+
 ## 2. Requisiti di fluidità
 
 **F1. Ritmo dei frame.** L'interfaccia **deve** girare a 60 frame al secondo, agganciata al refresh del pannello, con 16,67 ms per frame. Un frame si presenta solo se sta nella scansione: le righe cambiate vanno al pannello davanti o dietro al fascio, mai a cavallo. Sulla scheda di riferimento la posizione del fascio si legge con il comando `45h` del pannello; un pin TE funziona allo stesso modo.

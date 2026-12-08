@@ -11,6 +11,9 @@ typedef struct {
     int64_t t_us;       /* istante dell'ultima lettura */
     uint32_t seq;       /* cresce a ogni nuovo campione */
     float rx, ry;       /* posizione ricampionata all'istante del frame (vedi board_touch) */
+    float x0, y0;       /* dove il dito si e' appoggiato: il primo frame che lo vede puo' arrivare
+                           ~25 ms dopo (antirimbalzo del resistivo + attesa del frame), a dito gia'
+                           partito, e i gesti dal bordo si decidono da qui */
 } touch_state_t;
 
 void board_init(void);
@@ -23,3 +26,5 @@ void board_touch(touch_state_t *out, int64_t t_frame_us);
 float board_battery_v(void);
 float board_temp_c(void);
 bool board_boot_pressed(void);
+/* ESP32 + ILI9341: bus SPI condiviso tra il touch e la microSD del modulo */
+int board_sd_spi_host(void);

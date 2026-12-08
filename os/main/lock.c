@@ -14,9 +14,10 @@
 #include "net.h"
 #include "apps.h"
 #include "lock.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define NP 300                      /* punti della nuvola, come nell'app 3D */
 #define FOCAL 250.0f
 #define CAM 3.4f
@@ -28,7 +29,8 @@
 #define KEY_R 17.0f
 #define KEY_Y0 172.0f
 #define KEY_DY 38.0f
-static const float KEY_X[3] = { 38, 86, 134 };
+#define KEY_DX (48.0f * W / 172)      /* colonne del tastierino, in proporzione allo schermo */
+static const float KEY_X[3] = { W / 2.0f - KEY_DX, W / 2.0f, W / 2.0f + KEY_DX };
 #define SLOT_Y 140.0f
 #define TITLE_Y 122.0f
 enum { K_CANCEL = 9, K_ZERO = 10, K_DEL = 11 };

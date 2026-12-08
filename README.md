@@ -56,6 +56,7 @@ tools/mkmedia.sh image         # microSD image with the sample music, videos and
 - **The emulator window:**
   - the mouse is your finger;
   - B or Space is the BOOT button, which locks the screen;
+  - `--real-size` opens the window at the real board's size (the display measures 1.47" diagonally on the Mac's screen, computed from the screen's physical size); the window can be resized, and View › Real Size (Cmd-0) snaps it back;
   - the sound comes from the Mac.
 - **Sync:** open Settings › Sync, then http://127.0.0.1:8080 on the Mac. QEMU has no Wi-Fi radio, so the emulator uses an emulated Ethernet adapter and forwards that port.
 
@@ -74,12 +75,96 @@ tools/bench.sh --mhz 125       # same with the pessimistic CPU profile
 tools/bench-board.sh PORT      # the same benchmark on the real board, plus measured PSRAM/flash speed
 ```
 
-**Latest emulator results**, over more than fifty scenes:
+**Latest emulator results** (47 benchmark scenes):
 
-- **240 MHz:** 0 frames over budget, 0 lost, 0 torn refreshes.
-- **125 MHz:** 0 lost frames during playback, scrolling and animation; a few lost only in full-screen transitions.
+- **240 MHz:** 0 frames over budget, 0 lost, 0 torn refreshes out of 7,102.
+- **125 MHz:** 0 lost frames during playback, scrolling and animation; 7 lost in full-screen transitions (closing apps, opening Video, the lock screen appearing).
 
 The emulator is optimistic about memory: PSRAM, flash and cache misses cost nothing, and every instruction takes one cycle. The real board is the reference (see [§3 of the Standard](docs/STANDARD.md#3-how-fluidity-is-measured)). Results from real boards are welcome.
+
+## ESP32 + ILI9341 (light version)
+
+Nucleo also runs on a classic **ESP32** (WROOM-32, 4 MB flash, no PSRAM) with a common **2.4"/2.8"/3.2" ILI9341 240 × 320 SPI module** (XPT2046 resistive touch, microSD slot). It has the same shell, springs and dot matrix, laid out for 240 × 320.
+- **Included:** lock screen, 3D, Water, Piano, Music, Files, Glyph, Timer, System and Settings.
+- **Left out:** Video, Photos, Spotify and Sync. They need PSRAM. Linking Wi-Fi alone costs 20 KB of static RAM, and switching it on fails with the shell running (measured on the board).
+
+```bash
+tools/esp32.sh pins            # how to wire the module
+tools/esp32.sh flash           # build and flash (first /dev/cu.usbserial-*)
+tools/esp32.sh bench           # scripted benchmark on the board: per-scene table in run/esp32-bench.txt
+tools/esp32.sh emu             # the same firmware in the emulator (esp32-ili9341 machine, below)
+```
+
+| Module | ESP32 | | Module | ESP32 |
+|---|---|---|---|---|
+| SCK | GPIO18 | | T_CLK, SD_SCK | GPIO14 |
+| SDI (MOSI) | GPIO23 | | T_DIN, SD_MOSI | GPIO13 |
+| SDO (MISO) | GPIO19 | | T_DO, SD_MISO | GPIO16 |
+| CS | GPIO27 | | T_CS | GPIO25 |
+| DC | GPIO26 | | SD_CS | GPIO4 |
+| RESET | GPIO33 | | audio (PDM, optional) | GPIO22 |
+| LED | GPIO21 (PWM) | | T_IRQ | GPIO32 (unused) |
+| VCC | VIN (5 V, J1 open) | | GND | GND |
+
+SCK and SDI must stay on GPIO18 and GPIO23, the native VSPI pins: only there does the SPI bus reach 80 MHz. SDO lets Nucleo read the panel's scan line, so frames go out ahead of or behind the beam, never across it. Without it, Nucleo paces frames from a timer. The touch shares its bus with the microSD, not with the display, which keeps VSPI to itself. With J1 open the module has its own 3.3 V regulator, so VCC goes to the board's 5 V. Pins, SPI clock (80 or 40 MHz), refresh (59.3 or 61 Hz) and touch orientation are in `menuconfig` › Nucleo; on this module LED goes through 1 kΩ to the base of a transistor, so a GPIO can dim it. The card's DO has no pull-up on the module, so SD_MISO needs a pin with an internal pull-up (not 34–39).
+
+**Measured on a real ESP32-D0WD-V3** at 240 MHz, SPI at 80 MHz, without a panel attached (timing from the timer):
+- **0 lost frames in every benchmark scene except Water.** Water loses 15 frames over 4.5 s of waves, about 56 fps, because its frames are full-screen and the photo is read from flash.
+- **Steady animations take 7–14 ms per frame:** 3D, the lock screen's point cloud, the piano, scrolling.
+- **Full-screen transitions are at the limit of the bus.** A full 240 × 320 frame is 153.6 KB, 15.4 ms at 80 MHz, close to the 16.9 ms of a 59.3 Hz refresh. Building the next scene while the last strips are on the bus keeps the cadence.
+- **About 50 KB of internal RAM stays free while running**, with the microSD mounted too. Water simulates on 4 × 4 pixel cells instead of 2 × 2 to fit.
+
+**With a real module** (a LAFVIN 3.2", the lcdwiki MSP3218 board) on jumper wires, Nucleo runs at 60 fps with no lost frames in steady scenes. 80 MHz holds, the scan line reads 47 times out of 47, and the touch needed no calibration. The display can be mounted upside down: `sdkconfig.esp32.board` sets that for the board build only, and the emulator keeps the module the right way up.
+
+The module found three things the emulator couldn't:
+- **One read was enough to turn the screen white.** Nucleo keeps the panel's CS low, so the controller counts bits without a break. Reads with a dummy clock (04h, 09h, 45h) take one clock more than the 24 Nucleo gives. The next command then arrives one bit off, and from there every command and pixel is garbage. CS now goes up and down after each read, which resets the count.
+- **The frame rate divider must stay at 1.** With the oscillator halved (B1h 01 ..), the controller reports display on, sleep out and booster OK, but the glass stays white. Nucleo now runs the full oscillator.
+- **The panel's oscillator is 16% fast.** It refreshed at 71 Hz instead of 61, where a full screen (15.4 ms of bus at 80 MHz) no longer fits in a refresh. At boot Nucleo measures the real rate and lengthens the vertical blanking (B5h) to bring it to 60 Hz. The longer blanking also leaves more time to write without tearing.
+
+The backlight dims through GPIO21, which drives a transistor on the module. The brightness slider stops at 20%, about 4% of the light, so the screen can't be turned off by mistake. The emulated panel now answers register reads (0Ah, 0Bh, 0Ch, 0Dh, 0Fh, D3h) as this module does. It doesn't model the bit slip or the halved oscillator yet.
+
+### The ESP32 + ILI9341 emulator
+
+`tools/esp32.sh emu` runs the ESP32 firmware itself, the same binary that goes on the board, in a new QEMU machine, `esp32-ili9341` (`hw/xtensa/esp32_ili9341.c.inc`). It is Espressif's ESP32 with what the module adds:
+- **the general-purpose SPI controllers** SPI2 and SPI3 with their DMA (`hw/ssi/esp32_gpspi.c`), the way the ESP-IDF `spi_master` driver programs them. Every transaction lasts what the clock register says, so an 80 MHz frame takes 15.4 ms as on the board;
+- **the ILI9341** on SPI3: 59 Hz refresh, scan line readable with command 45h, ID 00 93 41, BGR and MADCTL as on the module;
+- **the XPT2046 touch** on SPI2: the mouse is your finger;
+- **the microSD in SPI mode** on the same bus (`--sd IMG`). QEMU's card model needed three fixes to answer ESP-IDF's `sdspi` driver as a real card does (`hw/sd/sd.c`, `hw/sd/ssi-sd.c`);
+- **the I2S0** with its own DMA, in PDM mode on GPIO25 (`hw/audio/esp32_i2s.c`): Music and Piano play on the Mac's speakers, at the rate the clock dividers give (44,102.8 Hz for 44.1 kHz, as on the chip);
+- **the BOOT button** on GPIO0: B or Space;
+- **the eFuses** of an ESP32-D0WD-V3 (chip revision 3.0) and a MAC address of its own.
+
+```bash
+tools/esp32.sh emu --sd run/media.img           # window, 240 × 320 at 2×
+tools/esp32.sh emu --real-size                  # window as big as a 2.8" module
+tools/esp32.sh emu --bench --headless --fresh   # scripted benchmark at 240 MHz in exact virtual time
+tools/esp32.sh emu-s3                           # the light build compiled for the S3, on a 240 × 320 glass
+```
+
+**Measured in the emulator** (`--bench --sd run/media.img`, 240 MHz, exact virtual time, 34 scenes including Music and Water while a song plays):
+- **No lost frames out of 4,937 refreshes, none torn.**
+- **Water loses no frames here, but 15 on the real board:** its frames take 16–18 ms and the cadence holds only by building the next scene during the last strips. The emulator doesn't charge for reading the photo from flash. Glyph, whose dot field now spans the whole 240 px width, is in the same position: 16.4 ms frames, so it may lose some on the board too.
+- **Rotating 3D points takes 6.8 ms per frame, 7.4 ms on the real chip.** The emulator is a little optimistic, as on the S3.
+
+The emulator also found a bug that the board without a microSD couldn't show. With the card mounted, FAT kept 4 KB buffers for each file that can be open, leaving 13 KB of RAM: Water didn't start and the MP3s didn't open. The buffers are now the size of the card's 512-byte sectors, and 49 KB stay free.
+
+**Water while Music plays.** During a song the MP3 player holds 39 KB, 28 of them for the state of Espressif's decoder, which can't be shrunk. That leaves 15 KB free, not enough for Water's three 10 KB surfaces. Water then simulates on 8 × 8 cells (5 × 5 when there's room) but still draws in 4 × 4 blocks, with the slope interpolated between cell centres, so it looks like the normal mode. In the emulator that scene draws in 12.2 ms, loses no frames and the audio has no gaps. On the board, where Water is already at the limit, it remains to be measured.
+
+**Files and Music share the same few KB.** Files reserved 14 KB for any folder's list and kept them after closing. While a song played it couldn't find a block that size and stayed on READING. Opened before the song, it left the MP3 decoder without its 28 contiguous KB, and Music skipped every song in silence. Now the list grows with the folder (under 2 KB for a few files) and is freed when the app closes. If the decoder still finds no memory, Music stops on that song and says so.
+
+**SPI interrupts and cores.** In the emulator the firmware sometimes crashed at boot, right after mounting the card (LoadProhibited in `spi_bus_lock_bg_exit`). ESP-IDF's bus lock passes the bus between the interrupt and a task making synchronous transactions. If the task runs on the other core, it can release the bus while the interrupt is still on its way out, and the interrupt then reads a device that is no longer there. The display does this exchange at every strip, the microSD at every read. Both buses now have their interrupt on core 1, with the UI and the decoder, and everything that uses them runs there, display start-up included. Emulation widens the window, but the race is the chip's own: 10 boots out of 10 are now clean, where about one in three crashed before. A crash also left the emulator's I2S interrupt raised and the firmware rebooted in a loop: that was the model's fault, and it is fixed.
+
+**A Mac that pauses the emulator.** Left open for two hours with the screen off, the window ended up rebooting in a loop. macOS had stopped QEMU for a moment: the interrupt watchdog's deadline passed before the CPUs could feed it, and the firmware panicked. The reboot then exposed two gaps in Espressif's models. The timer group kept a watchdog interrupt from before the panic, and the DPORT register that ESP-IDF uses to reset peripherals at boot (`PERIP_RST_EN`) did nothing. On the chip that reset clears the interrupt; in the emulator the task watchdog's handler ran before it existed, at every boot. Both are fixed. In real time the watchdogs also restart now when their deadline is more than 50 ms in the past, because that means the Mac stopped, not the firmware. A firmware that really hangs still trips them, and the exact-time benchmark doesn't change.
+
+## Website
+
+`docs/index.html` is Nucleo's product page. To publish it with GitHub Pages, choose Settings › Pages › branch `main`, folder `/docs`. It uses the system's own look: Space Grotesk, the 5 × 7 dot matrix, the colour tokens and the springs. Its animations are ports of the firmware's code:
+- the lock screen you can unlock (passcode 1234) and its point cloud (`lock.c`);
+- the three 3D pages, in WebGL (`app3d.c`);
+- the water's integer wave equation (`water.c`);
+- apps that open from their tiles with the system's springs (`motion.c`).
+
+The benchmark chart uses the real per-scene results. The text is in English and Italian.
 
 ## Video and screenshots
 

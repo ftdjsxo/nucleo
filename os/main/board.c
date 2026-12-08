@@ -1,34 +1,47 @@
 /*
  * Nucleo - periferiche della scheda
  *
- * Touch AXS5106L su I2C (SDA 42, SCL 41, INT 47, RST 48): un task sul core 0
- * legge il controller a ogni impulso di INT e pubblica l'ultimo campione.
- * Batteria su ADC2_CH1 (GPIO12) dietro un partitore 1/3.
+ * Waveshare ESP32-S3-Touch-LCD-1.47: touch AXS5106L su I2C (SDA 42, SCL 41, INT 47, RST 48), un
+ * task sul core 0 legge il controller a ogni impulso di INT. Batteria su ADC2_CH1 (GPIO12)
+ * dietro un partitore 1/3, temperatura dal sensore del chip.
+ *
+ * ESP32 + modulo ILI9341: touch resistivo XPT2046 sul bus SPI2 (condiviso con la microSD del
+ * modulo), letto a 200 Hz con mediana di tre e soglia di pressione. Niente batteria ne' sensore
+ * di temperatura: board_battery_v() < 0, board_temp_c() NAN.
+ *
+ * In comune: la storia dei campioni e il ricampionamento all'istante del frame.
  */
+#include <math.h>
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "esp_timer.h"
+#include "esp_log.h"
+#include "board.h"
+#include "lcd.h"
+#include "runloop.h"
+#if NUCLEO_BOARD_ILI9341
+#include "driver/spi_master.h"
+#include "nvs.h"
+#include "nvs_flash.h"
+#else
 #include "driver/i2c_master.h"
 #include "driver/temperature_sensor.h"
 #include "esp_adc/adc_oneshot.h"
 #include "esp_adc/adc_cali.h"
 #include "esp_adc/adc_cali_scheme.h"
-#include "esp_timer.h"
-#include "esp_log.h"
-#include "board.h"
-#include "runloop.h"
 
 #define PIN_SDA     42
 #define PIN_SCL     41
 #define PIN_TP_INT  47
 #define PIN_TP_RST  48
 #define TP_ADDR     0x63
-#define TP_X_MAX    172
+#define TP_X_MAX    LCD_W
+#endif
 
 static const char *TAG = "board";
 
-static i2c_master_dev_handle_t s_tp;
 static TaskHandle_t s_tp_task;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static touch_state_t s_touch;
@@ -41,6 +54,41 @@ static struct {
 } s_hist[HIST];
 static int s_hn;                    /* campioni validi (fino a HIST), il piu' recente in s_hist[0] */
 
+/* Un campione nuovo (nel thread del touch): stato pubblicato e storia per il ricampionamento */
+static void touch_publish(bool down, float x, float y)
+{
+    static bool was_down;
+    touch_state_t t = s_touch;
+    t.down = down;
+    if (down) {
+        t.x = x;
+        t.y = y;
+    }
+    const bool began = down && !was_down;
+    if (began) {
+        t.x0 = x;
+        t.y0 = y;
+    }
+    was_down = down;
+    t.t_us = esp_timer_get_time();
+    t.seq++;
+    portENTER_CRITICAL(&s_lock);
+    s_touch = t;
+    if (down) {
+        if (began) {
+            s_hn = 0;
+        }
+        memmove(&s_hist[1], &s_hist[0], (HIST - 1) * sizeof(s_hist[0]));
+        s_hist[0].t = t.t_us;
+        s_hist[0].x = t.x;
+        s_hist[0].y = t.y;
+        s_hn = s_hn < HIST ? s_hn + 1 : HIST;
+    }
+    portEXIT_CRITICAL(&s_lock);
+}
+
+#if !NUCLEO_BOARD_ILI9341
+static i2c_master_dev_handle_t s_tp;
 static adc_oneshot_unit_handle_t s_adc;
 static adc_cali_handle_t s_cali;
 static temperature_sensor_handle_t s_tsens;
@@ -65,36 +113,18 @@ static void touch_task(void *arg)
             continue;
         }
         const int points = d[1] & 0x0F;
-        touch_state_t t = s_touch;
         if (points > 0) {
             int x = ((d[2] & 0x0F) << 8) | d[3];
             int y = ((d[4] & 0x0F) << 8) | d[5];
             x = TP_X_MAX - x;           /* asse X speculare rispetto al vetro */
-            t.x = x < 0 ? 0 : (x > 171 ? 171 : x);
-            t.y = y < 0 ? 0 : (y > 319 ? 319 : y);
-            t.down = true;
+            touch_publish(true, x < 0 ? 0 : (x > LCD_W - 1 ? LCD_W - 1 : x), y < 0 ? 0 : (y > LCD_H - 1 ? LCD_H - 1 : y));
         } else {
-            t.down = false;
+            touch_publish(false, 0, 0);
         }
-        const bool began = t.down && !down;
-        down = t.down;
-        t.t_us = esp_timer_get_time();
-        t.seq++;
-        portENTER_CRITICAL(&s_lock);
-        s_touch = t;
-        if (t.down) {
-            if (began) {
-                s_hn = 0;
-            }
-            memmove(&s_hist[1], &s_hist[0], (HIST - 1) * sizeof(s_hist[0]));
-            s_hist[0].t = t.t_us;
-            s_hist[0].x = t.x;
-            s_hist[0].y = t.y;
-            s_hn = s_hn < HIST ? s_hn + 1 : HIST;
-        }
-        portEXIT_CRITICAL(&s_lock);
+        down = s_touch.down;
     }
 }
+#endif
 
 /*
  * Ricampionamento come in Android: posizione all'istante t - 5 ms, interpolata
@@ -139,6 +169,7 @@ void board_touch(touch_state_t *out, int64_t t_frame_us)
     portEXIT_CRITICAL(&s_lock);
 }
 
+#if !NUCLEO_BOARD_ILI9341
 static void sensors_task(void *arg)
 {
     for (;;) {
@@ -166,12 +197,171 @@ float board_temp_c(void)
     return s_temp_c;
 }
 
+#endif
+
 /* Pulsante BOOT (GPIO0, a massa quando premuto, pull-up): fa da tasto di blocco */
 bool board_boot_pressed(void)
 {
     return gpio_get_level(GPIO_NUM_0) == 0;
 }
 
+#if NUCLEO_BOARD_ILI9341
+/*
+ * XPT2046: comando di 8 bit, poi 12 bit di risultato nei 16 clock seguenti. Una transazione legge
+ * pressione (Z1, Z2) e tre campioni per asse, l'ultimo comando spegne il convertitore (PD = 00)
+ * e lascia attivo PENIRQ. Pressione come in TFT_eSPI: Z1 + 4095 - Z2.
+ */
+#define TP_PRESS_MIN    350
+#define TP_HZ           2500000
+
+static spi_device_handle_t s_xpt;
+/* grezzi agli angoli del vetro: x sinistra, x destra, y alto, y basso (NVS "tp_cal", poi Kconfig) */
+static int16_t s_cal[4] = { 300, 3800, 250, 3750 };
+
+static int med3(int a, int b, int c)
+{
+    return a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
+}
+
+static void touch_task(void *arg)
+{
+    static const uint8_t cmd[8] = { 0xB1, 0xC1, 0x91, 0x91, 0x91, 0xD1, 0xD1, 0xD0 };
+    uint8_t tx[24] = { 0 }, rx[24];
+    for (int i = 0; i < 8; i++) {
+        tx[i * 3] = cmd[i];
+    }
+    int pressed = 0;
+    float fx = 0, fy = 0;
+    TickType_t last = xTaskGetTickCount();
+    for (;;) {
+        vTaskDelayUntil(&last, pdMS_TO_TICKS(5));
+        spi_transaction_t t = { .length = sizeof(tx) * 8, .tx_buffer = tx, .rx_buffer = rx };
+        if (spi_device_polling_transmit(s_xpt, &t) != ESP_OK) {
+            continue;
+        }
+        int v[8];
+        for (int i = 0; i < 8; i++) {
+            v[i] = ((rx[i * 3 + 1] << 8) | rx[i * 3 + 2]) >> 3;
+        }
+        const int z = v[0] + 4095 - v[1];
+        const int ry = med3(v[2], v[3], v[4]), rx_ = med3(v[5], v[6], v[7]);
+        /* due campioni premuti per cominciare, due rilasciati per finire: niente tocchi fantasma */
+        const bool now_down = v[0] > 40 && z > TP_PRESS_MIN && rx_ > 50 && rx_ < 4050 && ry > 50 && ry < 4050;
+        pressed = now_down ? (pressed < 0 ? 1 : pressed + 1) : (pressed > 0 ? -1 : pressed - 1);
+#if CONFIG_NUCLEO_TP_LOG
+        static int64_t t_log;
+        if (now_down && esp_timer_get_time() - t_log > 100000) {
+            t_log = esp_timer_get_time();
+            ESP_LOGI(TAG, "touch grezzo: x %d  y %d  pressione %d", rx_, ry, z);
+        }
+#endif
+        if (pressed >= 2) {
+            int ax = rx_, ay = ry;
+#if CONFIG_NUCLEO_TP_SWAP_XY
+            const int tmp = ax;
+            ax = ay;
+            ay = tmp;
+#endif
+            float x = (float) (ax - s_cal[0]) * LCD_W / (s_cal[1] - s_cal[0]);
+            float y = (float) (ay - s_cal[2]) * LCD_H / (s_cal[3] - s_cal[2]);
+#if CONFIG_NUCLEO_TP_INVERT_X
+            x = LCD_W - 1 - x;
+#endif
+#if CONFIG_NUCLEO_TP_INVERT_Y
+            y = LCD_H - 1 - y;
+#endif
+#if CONFIG_NUCLEO_LCD_ROTATE_180
+            /* immagine capovolta: il touch con lei (le inversioni sopra valgono per il verso normale) */
+            x = LCD_W - 1 - x;
+            y = LCD_H - 1 - y;
+#endif
+            x = x < 0 ? 0 : (x > LCD_W - 1 ? LCD_W - 1 : x);
+            y = y < 0 ? 0 : (y > LCD_H - 1 ? LCD_H - 1 : y);
+            /* il resistivo trema di un paio di pixel: media mobile leggera, che non ritarda il dito */
+            if (pressed == 2) {
+                fx = x;
+                fy = y;
+            } else {
+                fx += (x - fx) * 0.6f;
+                fy += (y - fy) * 0.6f;
+            }
+            touch_publish(true, fx, fy);
+        } else if (pressed <= -2 && s_touch.down) {
+            touch_publish(false, 0, 0);
+        }
+    }
+}
+
+float board_battery_v(void)
+{
+    return -1;              /* alimentata dalla USB */
+}
+
+float board_temp_c(void)
+{
+    return NAN;             /* l'ESP32 non ha un sensore di temperatura utilizzabile */
+}
+
+int board_sd_spi_host(void)
+{
+    return SPI2_HOST;
+}
+
+void board_init(void)
+{
+    gpio_config_t boot = { .pin_bit_mask = BIT64(GPIO_NUM_0), .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config(&boot);
+    /* SPI2: touch e microSD del modulo; la DMA serve alla microSD */
+    spi_bus_config_t bus = {
+        .mosi_io_num = CONFIG_NUCLEO_PIN_TP_DIN,
+        .miso_io_num = CONFIG_NUCLEO_PIN_TP_DO,
+        .sclk_io_num = CONFIG_NUCLEO_PIN_TP_CLK,
+        .quadwp_io_num = -1,
+        .quadhd_io_num = -1,
+        .max_transfer_sz = 4096,
+        /*
+         * L'interrupt sul core 1, quello di chi legge la microSD (media, File, montaggio). Il
+         * blocco del bus di ESP-IDF rilegge il dispositivo che lo tiene mentre l'ISR esce: se il
+         * task che lo rilascia gira sull'altro core puo' azzerarlo fra le due letture, e l'ISR
+         * va in panico (LoadProhibited in spi_bus_lock_bg_exit). Sullo stesso core non succede.
+         */
+        .isr_cpu_id = ESP_INTR_CPU_AFFINITY_1,
+    };
+    ESP_ERROR_CHECK(spi_bus_initialize(SPI2_HOST, &bus, SPI_DMA_CH_AUTO));
+    /*
+     * La microSD del modulo non ha pull-up sul suo DO (schema MSP3218): quando la scheda non
+     * parla la linea resterebbe sospesa e l'avvio in SPI legge spazzatura. Il pull-up interno
+     * basta; i pin 34-39 non ce l'hanno.
+     */
+    if (CONFIG_NUCLEO_PIN_TP_DO < 34) {
+        gpio_pullup_en(CONFIG_NUCLEO_PIN_TP_DO);
+    }
+    spi_device_interface_config_t dev = {
+        .clock_speed_hz = TP_HZ,
+        .mode = 0,
+        .spics_io_num = CONFIG_NUCLEO_PIN_TP_CS,
+        .queue_size = 1,
+    };
+    ESP_ERROR_CHECK(spi_bus_add_device(SPI2_HOST, &dev, &s_xpt));
+    nvs_handle_t h;
+    if (nvs_flash_init() != ESP_OK) {
+        nvs_flash_erase();
+        nvs_flash_init();
+    }
+    if (nvs_open("nucleo", NVS_READONLY, &h) == ESP_OK) {
+        size_t n = sizeof(s_cal);
+        int16_t c[4];
+        if (nvs_get_blob(h, "tp_cal", c, &n) == ESP_OK && n == sizeof(c) && c[0] != c[1] && c[2] != c[3]) {
+            memcpy(s_cal, c, sizeof(c));
+        }
+        nvs_close(h);
+    }
+    ESP_LOGI(TAG, "touch XPT2046 su SPI2 (CLK %d, DIN %d, DO %d, CS %d), calibrazione %d..%d x %d..%d",
+             CONFIG_NUCLEO_PIN_TP_CLK, CONFIG_NUCLEO_PIN_TP_DIN, CONFIG_NUCLEO_PIN_TP_DO, CONFIG_NUCLEO_PIN_TP_CS,
+             s_cal[0], s_cal[1], s_cal[2], s_cal[3]);
+    xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, RL_PRIO_INPUT, &s_tp_task, 0);
+}
+#else
 void board_init(void)
 {
     gpio_config_t boot = { .pin_bit_mask = BIT64(GPIO_NUM_0), .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
@@ -232,3 +422,4 @@ void board_init(void)
 
     xTaskCreatePinnedToCore(sensors_task, "sensors", 3072, NULL, RL_PRIO_UTILITY, NULL, 0);
 }
+#endif

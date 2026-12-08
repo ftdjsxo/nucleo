@@ -1,0 +1,33 @@
+# ESP32 (WROOM-32, ESP32-D0WD-V3) + modulo ILI9341 240x320 SPI con touch XPT2046.
+# Si somma a sdkconfig.defaults: tools/esp32.sh build
+CONFIG_IDF_TARGET="esp32"
+
+# 4 MB di flash, niente PSRAM: la versione leggera di Nucleo (vedi nucleo_cfg.h)
+CONFIG_ESPTOOLPY_FLASHSIZE_4MB=y
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+CONFIG_SPIRAM=n
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions_esp32.csv"
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=n
+
+# Il chip della scheda e' la revisione 3.1: niente rimedi per i difetti delle prime revisioni
+CONFIG_ESP32_REV_MIN_3=y
+
+# Console sulla UART0: e' la porta USB della scheda (convertitore USB-seriale)
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+CONFIG_ESP_CONSOLE_UART_BAUDRATE=115200
+
+# Driver SPI in IRAM: le transazioni delle strisce partono senza aspettare la cache
+CONFIG_SPI_MASTER_IN_IRAM=y
+CONFIG_SPI_MASTER_ISR_IN_IRAM=y
+
+# Il touch del modulo (LAFVIN 3.2", schema MSP3218) ha la Y al contrario rispetto al vetro; anche
+# quello dell'emulatore
+CONFIG_NUCLEO_TP_INVERT_Y=y
+
+# Niente rete in questa versione
+CONFIG_NUCLEO_NET_EMULATOR=n
+
+# Qui il FAT c'e' solo sulla microSD (settori da 512 byte): buffer della misura del settore della
+# scheda invece dei 4 KB della flash con wear levelling, circa 28 KB di RAM interna con 6 file aperti
+CONFIG_FATFS_USE_DYN_BUFFERS=y

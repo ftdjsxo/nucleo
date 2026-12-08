@@ -43,6 +43,378 @@ index 9e1ae66..87775aa 100644
  
      return timeslice;
  }
+diff --git a/hw/audio/esp32_i2s.c b/hw/audio/esp32_i2s.c
+new file mode 100644
+index 0000000..cb5facd
+--- /dev/null
++++ b/hw/audio/esp32_i2s.c
+@@ -0,0 +1,366 @@
++/*
++ * ESP32 (classic) I2S controller: TX path
++ *
++ * Unlike the S3, whose I2S takes its data from the GDMA, the ESP32's I2S has a DMA of its own.
++ * The ESP-IDF driver (i2s_std / i2s_pdm) programs the clock dividers and the FIFO mode, starts
++ * OUT_LINK on a circular list of lldesc_t descriptors, then sets TX_START. From then on the
++ * controller plays one descriptor after the other at the sample rate given by the clocks:
++ * at the end of each descriptor with the eof bit it writes OUT_EOF_DES_ADDR and raises OUT_EOF,
++ * and the driver refills that buffer. Here the samples are handed (as mono PCM) to whatever the
++ * board wires to the data pin.
++ *
++ * Sample rate, as the hardware derives it:
++ *   MCLK = sclk / (N + b/a)             (CLKM_CONF; sclk = PLL_D2 160 MHz, or the APLL)
++ *   BCLK = MCLK / tx_bck_div_num        (SAMPLE_RATE_CONF; the value itself, not value + 1)
++ *   PDM: rate = BCLK * fs / (64 * fp)   (PDM_FREQ_CONF)
++ *   standard: rate = BCLK / (2 * tx_bits_mod)
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/timer.h"
++#include "sysemu/cpu-timers.h"
++#include "qapi/error.h"
++#include "exec/address-spaces.h"
++#include "sysemu/dma.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/audio/esp32_i2s.h"
++
++#define R_CONF              0x08
++#define R_INT_RAW           0x0C
++#define R_INT_ST            0x10
++#define R_INT_ENA           0x14
++#define R_INT_CLR           0x18
++#define R_FIFO_CONF         0x20
++#define R_OUT_LINK          0x30
++#define R_OUT_EOF_DES_ADDR  0x38
++#define R_LC_CONF           0x60
++#define R_CLKM_CONF         0xAC
++#define R_SAMPLE_RATE_CONF  0xB0
++#define R_PDM_CONF          0xB4
++#define R_PDM_FREQ_CONF     0xB8
++#define R_STATE             0xBC
++#define R_DATE              0xFC
++
++#define CONF_TX_RESET       BIT(0)
++#define CONF_TX_FIFO_RESET  BIT(2)
++#define CONF_TX_START       BIT(4)
++
++#define INT_OUT_DONE        BIT(11)
++#define INT_OUT_EOF         BIT(12)
++#define INT_OUT_TOTAL_EOF   BIT(16)
++
++#define OUT_LINK_ADDR       0x000FFFFF
++#define OUT_LINK_STOP       BIT(28)
++#define OUT_LINK_START      BIT(29)
++#define OUT_LINK_RESTART    BIT(30)
++
++#define LC_CONF_OUT_RST     BIT(1)
++#define PDM_CONF_TX_PDM_EN  BIT(0)
++
++#define DATE_VALUE          0x1604201
++#define DRAM_BASE           0x3FF00000      /* the 20 bits of OUT_LINK are an offset in it */
++
++#define REG(a) (s->regs[(a) / 4])
++
++void esp32_i2s_set_sink(Esp32I2sState *s, Esp32I2sSink sink, void *opaque)
++{
++    s->sink = sink;
++    s->sink_opaque = opaque;
++}
++
++static double esp32_i2s_rate(Esp32I2sState *s)
++{
++    const uint32_t clkm = REG(R_CLKM_CONF), src = REG(R_SAMPLE_RATE_CONF);
++    /* The APLL frequency lives in the RTC registers, not emulated: it is set for the rate asked,
++       so treat it like the PLL (the drivers only pick it on request) */
++    const double sclk = 160e6;
++    double n = clkm & 0xff;
++    const uint32_t b = (clkm >> 8) & 0x3f, a = (clkm >> 14) & 0x3f;
++    if (a) {
++        n += (double) b / a;
++    }
++    if (n < 2) {
++        n = 2;
++    }
++    const double mclk = sclk / n;
++    uint32_t bck = src & 0x3f;
++    if (bck < 2) {
++        bck = 2;
++    }
++    const double bclk = mclk / bck;
++    if (REG(R_PDM_CONF) & PDM_CONF_TX_PDM_EN) {
++        const uint32_t f = REG(R_PDM_FREQ_CONF);
++        const double fs = f & 0x3ff, fp = (f >> 10) & 0x3ff;
++        return fp ? bclk * fs / (64.0 * fp) : 0;
++    }
++    const uint32_t bits = (src >> 12) & 0x3f;
++    return bits ? bclk / (2.0 * bits) : 0;
++}
++
++static void esp32_i2s_update_irq(Esp32I2sState *s)
++{
++    qemu_set_irq(s->irq, (REG(R_INT_RAW) & REG(R_INT_ENA)) != 0);
++}
++
++/* Bytes of one sample frame and how to fold it to mono, from TX_FIFO_MOD */
++static uint32_t esp32_i2s_frame(Esp32I2sState *s, bool *stereo, bool *wide)
++{
++    const uint32_t mod = (REG(R_FIFO_CONF) >> 13) & 7;
++    *wide = mod >= 2;                   /* 2, 3: 32-bit samples */
++    *stereo = !(mod & 1);               /* 0, 2: two channels */
++    return (*wide ? 4 : 2) * (*stereo ? 2 : 1);
++}
++
++/*
++ * One descriptor per step, as the hardware does: the next step comes after the exact duration of
++ * that buffer at the sample rate. So each EOF is a distinct interrupt, spaced as on the chip, and
++ * the driver gets each buffer back to refill.
++ */
++static void esp32_i2s_tick(void *opaque)
++{
++    Esp32I2sState *s = ESP32_I2S(opaque);
++    if (!s->running) {
++        return;
++    }
++    const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++    const double rate = esp32_i2s_rate(s);
++    uint32_t n = 0;
++
++    /*
++     * In real time the host can hold up a core's thread for longer than a buffer: two EOFs merge,
++     * the driver recycles only the last buffer and the other one plays stale (a click every few
++     * seconds). The chip would need an interrupt 4.6 ms late, which does not happen. So, in real
++     * time only, wait for the previous EOF to be served (20 ms at most): the sound stretches for a
++     * moment instead of breaking. With exact time (-icount) the model stays the chip's.
++     */
++    if (!icount_enabled() && (REG(R_INT_RAW) & REG(R_INT_ENA) & INT_OUT_EOF) && s->eof_wait_ns < 20 * SCALE_MS) {
++        s->eof_wait_ns += 200 * SCALE_US;
++        timer_mod(s->timer, now + 200 * SCALE_US);     /* the deadline stays: then it catches up */
++        return;
++    }
++    s->eof_wait_ns = 0;
++
++    if (rate > 0 && s->desc) {
++        uint32_t d[3];
++        dma_memory_read(&address_space_memory, s->desc, d, sizeof(d), MEMTXATTRS_UNSPECIFIED);
++        const uint32_t w0 = le32_to_cpu(d[0]), bufaddr = le32_to_cpu(d[1]), next = le32_to_cpu(d[2]);
++        const uint32_t len = (w0 >> 12) & 0xfff;
++        const bool eof = w0 & BIT(30);
++        dma_memory_read(&address_space_memory, bufaddr, s->buf, len, MEMTXATTRS_UNSPECIFIED);
++
++        bool stereo, wide;
++        const uint32_t frame = esp32_i2s_frame(s, &stereo, &wide);
++        n = len / frame;
++        int16_t pcm[2048];
++        for (uint32_t done = 0; done < n;) {
++            const uint32_t k = MIN(n - done, G_N_ELEMENTS(pcm));
++            for (uint32_t i = 0; i < k; i++) {
++                const uint8_t *p = s->buf + (done + i) * frame;
++                /* 32-bit samples: the top 16 bits */
++                const int16_t l = wide ? (int16_t) lduw_le_p(p + 2) : (int16_t) lduw_le_p(p);
++                if (stereo) {
++                    const uint8_t *q = p + frame / 2;
++                    const int16_t r = wide ? (int16_t) lduw_le_p(q + 2) : (int16_t) lduw_le_p(q);
++                    pcm[i] = (int16_t) ((l + r) / 2);
++                } else {
++                    pcm[i] = l;
++                }
++            }
++            if (s->sink) {
++                s->sink(s->sink_opaque, pcm, k, (int) (rate + 0.5));
++            }
++            done += k;
++        }
++
++        REG(R_INT_RAW) |= INT_OUT_DONE;
++        if (eof) {
++            REG(R_OUT_EOF_DES_ADDR) = s->desc;
++            REG(R_INT_RAW) |= INT_OUT_EOF;
++        }
++        s->desc = next;
++        if (!next) {
++            REG(R_INT_RAW) |= INT_OUT_TOTAL_EOF;
++        }
++        esp32_i2s_update_irq(s);
++    }
++
++    /* The next step at the exact deadline, not counted from now (late timers would add up).
++       After a long pause (the host stopped) start again from now. Nothing played: retry in 1 ms */
++    if (now - s->next_ns > 40 * SCALE_MS) {
++        s->next_ns = now;
++    }
++    if (n && rate > 0) {
++        s->frac += n * 1e9 / rate;
++        const int64_t whole = (int64_t) s->frac;
++        s->frac -= whole;
++        s->next_ns += whole;
++    } else {
++        s->next_ns = now + SCALE_MS;
++    }
++    timer_mod(s->timer, s->next_ns);
++}
++
++static void esp32_i2s_update_run(Esp32I2sState *s)
++{
++    const bool on = s->link && (REG(R_CONF) & CONF_TX_START);
++    if (on == s->running) {
++        return;
++    }
++    s->running = on;
++    if (on) {
++        if (getenv("ESP32_I2S_LOG")) {
++            fprintf(stderr, "i2s%u: start, rate %.1f Hz | CLKM %08x SAMPLE_RATE %08x PDM %08x FREQ %08x FIFO %08x\n",
++                    s->index, esp32_i2s_rate(s), REG(R_CLKM_CONF), REG(R_SAMPLE_RATE_CONF), REG(R_PDM_CONF),
++                    REG(R_PDM_FREQ_CONF), REG(R_FIFO_CONF));
++        }
++        s->frac = 0;
++        s->eof_wait_ns = 0;
++        s->next_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
++        timer_mod(s->timer, s->next_ns);
++    } else {
++        timer_del(s->timer);
++    }
++}
++
++static uint64_t esp32_i2s_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32I2sState *s = ESP32_I2S(opaque);
++    switch (addr) {
++    case R_INT_ST:
++        return REG(R_INT_RAW) & REG(R_INT_ENA);
++    case R_INT_CLR:
++        return 0;
++    case R_STATE:
++        return s->running ? 0 : 1;      /* TX_IDLE */
++    case R_DATE:
++        return DATE_VALUE;
++    default:
++        return addr < ESP32_I2S_REGS_SIZE ? s->regs[addr / 4] : 0;
++    }
++}
++
++static void esp32_i2s_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32I2sState *s = ESP32_I2S(opaque);
++    uint32_t v = value;
++    switch (addr) {
++    case R_INT_CLR:
++        REG(R_INT_RAW) &= ~v;
++        esp32_i2s_update_irq(s);
++        return;
++    case R_INT_ENA:
++        REG(R_INT_ENA) = v;
++        esp32_i2s_update_irq(s);
++        return;
++    case R_INT_RAW:
++    case R_INT_ST:
++    case R_STATE:
++        return;
++    case R_CONF:
++        REG(R_CONF) = v;
++        esp32_i2s_update_run(s);
++        return;
++    case R_OUT_LINK:
++        if (v & OUT_LINK_STOP) {
++            s->link = false;
++        }
++        if (v & OUT_LINK_START) {
++            s->desc = DRAM_BASE | (v & OUT_LINK_ADDR);
++            s->link = true;
++        } else if ((v & OUT_LINK_RESTART) && !s->desc) {
++            s->link = true;
++        }
++        /* the control bits are self-clearing: the address stays */
++        REG(R_OUT_LINK) = v & OUT_LINK_ADDR;
++        esp32_i2s_update_run(s);
++        return;
++    case R_LC_CONF:
++        if (v & LC_CONF_OUT_RST) {
++            s->desc = 0;
++            s->link = false;
++        }
++        REG(R_LC_CONF) = v;
++        esp32_i2s_update_run(s);
++        return;
++    default:
++        if (addr < ESP32_I2S_REGS_SIZE) {
++            s->regs[addr / 4] = v;
++        }
++        return;
++    }
++}
++
++static const MemoryRegionOps esp32_i2s_ops = {
++    .read = esp32_i2s_read,
++    .write = esp32_i2s_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++static void esp32_i2s_reset(DeviceState *dev)
++{
++    Esp32I2sState *s = ESP32_I2S(dev);
++    memset(s->regs, 0, sizeof(s->regs));
++    /* reset values of the fields the driver reads back (i2s_reg.h) */
++    REG(R_CONF) = BIT(17) | BIT(16) | BIT(9) | BIT(8);         /* MSB_RIGHT, RIGHT_FIRST */
++    REG(R_FIFO_CONF) = BIT(12) | (32 << 6) | 32;                /* DSCR_EN, data_num 32 */
++    REG(R_LC_CONF) = BIT(8);                                    /* OUT_EOF_MODE */
++    REG(R_CLKM_CONF) = 4;
++    REG(R_SAMPLE_RATE_CONF) = (16 << 18) | (16 << 12) | (6 << 6) | 6;
++    REG(R_PDM_FREQ_CONF) = (960 << 10) | 480;
++    s->running = false;
++    s->link = false;
++    s->desc = 0;
++    s->next_ns = 0;
++    s->frac = 0;
++    s->eof_wait_ns = 0;
++    if (s->timer) {
++        timer_del(s->timer);
++    }
++    /* registers back to zero, and the line with them: after a software reset (a panic) the driver
++       would otherwise find an interrupt it can never clear, and the watchdog would fire at every boot */
++    qemu_set_irq(s->irq, 0);
++}
++
++static void esp32_i2s_realize(DeviceState *dev, Error **errp)
++{
++    Esp32I2sState *s = ESP32_I2S(dev);
++    memory_region_init_io(&s->iomem, OBJECT(dev), &esp32_i2s_ops, s, TYPE_ESP32_I2S, ESP32_I2S_REGS_SIZE);
++    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
++    sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
++    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp32_i2s_tick, s);
++}
++
++static Property esp32_i2s_properties[] = {
++    DEFINE_PROP_UINT32("index", Esp32I2sState, index, 0),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32_i2s_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    dc->realize = esp32_i2s_realize;
++    device_class_set_legacy_reset(dc, esp32_i2s_reset);
++    device_class_set_props(dc, esp32_i2s_properties);
++}
++
++static const TypeInfo esp32_i2s_info = {
++    .name = TYPE_ESP32_I2S,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32I2sState),
++    .class_init = esp32_i2s_class_init,
++};
++
++static void esp32_i2s_register_types(void)
++{
++    type_register_static(&esp32_i2s_info);
++}
++
++type_init(esp32_i2s_register_types)
 diff --git a/hw/audio/esp32s3_i2s.c b/hw/audio/esp32s3_i2s.c
 new file mode 100644
 index 0000000..ce436c2
@@ -367,14 +739,15 @@ index 0000000..ce436c2
 +
 +type_init(esp32s3_i2s_register_types)
 diff --git a/hw/audio/meson.build b/hw/audio/meson.build
-index 2990974..a720e22 100644
+index 2990974..a18fba5 100644
 --- a/hw/audio/meson.build
 +++ b/hw/audio/meson.build
-@@ -15,3 +15,4 @@ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
+@@ -15,3 +15,5 @@ system_ss.add(when: 'CONFIG_VT82C686', if_true: files('via-ac97.c'))
  system_ss.add(when: 'CONFIG_WM8750', if_true: files('wm8750.c'))
  system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO'], if_true: files('virtio-snd.c'))
  system_ss.add(when: ['CONFIG_VIRTIO_SND', 'CONFIG_VIRTIO', 'CONFIG_VIRTIO_PCI'], if_true: files('virtio-snd-pci.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('pwm_buzzer.c', 'esp32s3_i2s.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('pwm_buzzer.c', 'esp32_i2s.c'))
 diff --git a/hw/audio/pwm_buzzer.c b/hw/audio/pwm_buzzer.c
 new file mode 100644
 index 0000000..0db1160
@@ -919,10 +1292,10 @@ index 36a9ace..c5b8591 100644
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: [files('mipi_dcs_panel.c'), pixman])
 diff --git a/hw/display/mipi_dcs_panel.c b/hw/display/mipi_dcs_panel.c
 new file mode 100644
-index 0000000..91d0b06
+index 0000000..b02b763
 --- /dev/null
 +++ b/hw/display/mipi_dcs_panel.c
-@@ -0,0 +1,956 @@
+@@ -0,0 +1,1008 @@
 +/*
 + * MIPI DCS SPI TFT panel (ST7789 / JD9853 class controllers) emulation
 + *
@@ -1136,14 +1509,14 @@ index 0000000..91d0b06
 +    uint8_t *row = g_malloc(s->width * 3);
 +    for (uint32_t vy = 0; vy < s->height; vy++) {
 +        uint32_t gr = s->row_offset + vy;
-+        if (s->glass_mirror_y) {
++        if (s->glass_mirror_y != s->scan_gs) {
 +            gr = s->ram_height - 1 - gr;
 +        }
 +        for (uint32_t vx = 0; vx < s->width; vx++) {
 +            uint32_t c = 0;
 +            if (lit) {
 +                uint32_t gc = s->col_offset + vx;
-+                if (s->glass_mirror_x) {
++                if (s->glass_mirror_x != s->scan_ss) {
 +                    gc = s->ram_width - 1 - gc;
 +                }
 +                c = (gr < s->ram_height && gc < s->ram_width) ? s->shown[gr * s->ram_width + gc] : 0;
@@ -1182,10 +1555,54 @@ index 0000000..91d0b06
 +}
 +
 +/* Prepara i bit che il controller mettera' su SDA alla lettura che segue il comando */
++/*
++ * ILI9341 registers as a real module answers them (a LAFVIN 3.2", ID4 00 93 41): RDDID is all zero
++ * (the IDs are in D3h), RDDPM has the normal-mode bit from reset and the booster only after sleep
++ * out, and the readbacks of MADCTL, COLMOD (DBI bits), image mode and self-diagnosis work.
++ */
++static bool panel_prepare_read_ili9341(MipiDcsPanelState *s, uint8_t cmd)
++{
++    switch (cmd) {
++    case DCS_RDDID:
++        s->rd_bits = 0;
++        s->rd_nbits = 25;
++        return true;
++    case DCS_RDDPM:
++        s->rd_bits = (s->sleeping ? 0 : 0x90) | 0x08 | (s->display_on ? 0x04 : 0) | (s->idle_mode ? 0x40 : 0);
++        s->rd_nbits = 8;
++        return true;
++    case 0x0B:          /* RDDMADCTL */
++        s->rd_bits = s->madctl;
++        s->rd_nbits = 8;
++        return true;
++    case 0x0C:          /* RDDCOLMOD */
++        s->rd_bits = s->colmod & 0x07;
++        s->rd_nbits = 8;
++        return true;
++    case 0x0D:          /* RDDIM: bit 5 inversion */
++        s->rd_bits = s->inverted ? 0x20 : 0;
++        s->rd_nbits = 8;
++        return true;
++    case 0x0F:          /* RDDSDR: register loading and functionality checks pass after sleep out */
++        s->rd_bits = s->sleeping ? 0 : 0xC0;
++        s->rd_nbits = 8;
++        return true;
++    case 0xD3:          /* RDID4: a dummy byte, then the IC model */
++        s->rd_bits = ((uint64_t) (s->id[0] & 0xff) << 16) | ((s->id[1] & 0xff) << 8) | (s->id[2] & 0xff);
++        s->rd_nbits = 32;
++        return true;
++    default:
++        return false;
++    }
++}
++
 +static void panel_prepare_read(MipiDcsPanelState *s, uint8_t cmd)
 +{
 +    s->rd_nbits = 0;
 +    s->rd_bits = 0;
++    if (s->model && !strcmp(s->model, "ili9341") && panel_prepare_read_ili9341(s, cmd)) {
++        return;
++    }
 +    switch (cmd) {
 +    case DCS_RDDID:
 +        /* un ciclo di clock fittizio, poi 24 bit */
@@ -1259,6 +1676,7 @@ index 0000000..91d0b06
 +    s->ram_write = false;
 +    s->pix_count = 0;
 +    s->madctl = 0;
++    s->scan_gs = s->scan_ss = false;
 +    s->colmod = 0x66;
 +    s->sleeping = true;
 +    s->display_on = false;
@@ -1362,6 +1780,13 @@ index 0000000..91d0b06
 +    case DCS_MADCTL:
 +        if (s->nparams == 1) {
 +            s->madctl = p[0];
++        }
++        break;
++    case 0xB6:
++        /* ILI9341 display function control: GS and SS turn the scan itself around, after the GRAM */
++        if (s->nparams == 2 && s->model && !strcmp(s->model, "ili9341")) {
++            s->scan_gs = p[1] & 0x40;
++            s->scan_ss = p[1] & 0x20;
 +        }
 +        break;
 +    case DCS_COLMOD:
@@ -1610,14 +2035,14 @@ index 0000000..91d0b06
 +
 +    for (uint32_t vy = 0; vy < s->height; vy++) {
 +        uint32_t gr = s->row_offset + vy;
-+        if (s->glass_mirror_y) {
++        if (s->glass_mirror_y != s->scan_gs) {
 +            gr = s->ram_height - 1 - gr;
 +        }
 +        for (uint32_t vx = 0; vx < s->width; vx++) {
 +            uint32_t c = GLASS_OFF;
 +            if (lit) {
 +                uint32_t gc = s->col_offset + vx;
-+                if (s->glass_mirror_x) {
++                if (s->glass_mirror_x != s->scan_ss) {
 +                    gc = s->ram_width - 1 - gc;
 +                }
 +                c = (gr < s->ram_height && gc < s->ram_width) ? s->shown[gr * s->ram_width + gc] : 0;
@@ -1971,6 +2396,65 @@ index 5b778dd..c9bbef4 100644
  /**
   * @brief Write data to the guest RAM pointed by the linked list configured in the given DmaConfigState index.
   *        `size` bytes from `buffer` will be written to guest machine's RAM.
+diff --git a/hw/gpio/esp32_gpio.c b/hw/gpio/esp32_gpio.c
+index 5e25782..69e1be6 100644
+--- a/hw/gpio/esp32_gpio.c
++++ b/hw/gpio/esp32_gpio.c
+@@ -36,6 +36,7 @@ static uint64_t esp32_gpio_read(void *opaque, hwaddr addr, unsigned int size)
+         /* Output-enabled pins loop back; undriven pins reflect pull-up state */
+         r = (s->gpio_out & s->gpio_enable) |
+             (s->gpio_pullup & ~s->gpio_enable);
++        r = (r & ~s->in_force_mask) | (s->in_force_level & s->in_force_mask);
+     }
+ 
+     return r;
+@@ -45,6 +46,7 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+                        uint64_t value, unsigned int size)
+ {
+     Esp32GpioState *s = ESP32_GPIO(opaque);
++    const uint32_t old_out = s->gpio_out;
+ 
+     if (s->out_off && addr == s->out_off) {
+         s->gpio_out = (uint32_t)value;
+@@ -59,6 +61,38 @@ static void esp32_gpio_write(void *opaque, hwaddr addr,
+     } else if (s->enable_w1tc_off && addr == s->enable_w1tc_off) {
+         s->gpio_enable &= ~(uint32_t)value;
+     }
++    if (s->out_changed && s->gpio_out != old_out) {
++        s->out_changed(s->out_opaque, old_out, s->gpio_out);
++    }
++}
++
++void esp32_gpio_use_esp32_regs(Esp32GpioState *s)
++{
++    s->out_off = 0x04;
++    s->out_w1ts_off = 0x08;
++    s->out_w1tc_off = 0x0C;
++    s->enable_off = 0x20;
++    s->enable_w1ts_off = 0x24;
++    s->enable_w1tc_off = 0x28;
++    s->in_off = 0x3C;
++    s->num_gpios = ESP_GPIO_MAX_PINS;
++}
++
++void esp32_gpio_force_input(Esp32GpioState *s, int pin, bool driven, bool level)
++{
++    if (pin < 0 || pin > 31) {
++        return;
++    }
++    if (driven) {
++        s->in_force_mask |= 1u << pin;
++    } else {
++        s->in_force_mask &= ~(1u << pin);
++    }
++    if (level) {
++        s->in_force_level |= 1u << pin;
++    } else {
++        s->in_force_level &= ~(1u << pin);
++    }
+ }
+ 
+ static const MemoryRegionOps gpio_ops = {
 diff --git a/hw/gpio/esp32s3_gpio.c b/hw/gpio/esp32s3_gpio.c
 index 0a0e477..65bef0f 100644
 --- a/hw/gpio/esp32s3_gpio.c
@@ -3244,6 +3728,53 @@ index 90a2149..924ab67 100644
  
  system_ss.add(when: 'CONFIG_LASIPS2', if_true: files('lasips2.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('axs5106l.c'))
+diff --git a/hw/misc/esp32_dport.c b/hw/misc/esp32_dport.c
+index 1bb2435..580a2eb 100644
+--- a/hw/misc/esp32_dport.c
++++ b/hw/misc/esp32_dport.c
+@@ -122,6 +122,9 @@ static uint64_t esp32_dport_read(void *opaque, hwaddr addr, unsigned int size)
+     case A_DPORT_SLAVE_SPI_CONFIG:
+         r = s->slave_spi_config_reg;
+         break;
++    case A_DPORT_PERIP_RST_EN:
++        r = s->perip_rst_en_reg;
++        break;
+     }
+ 
+     return r;
+@@ -226,6 +229,16 @@ static void esp32_dport_write(void *opaque, hwaddr addr,
+         qemu_set_irq(s->flash_enc_en_gpio, FIELD_EX32(value, DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE));
+         qemu_set_irq(s->flash_dec_en_gpio, FIELD_EX32(value, DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_DECRYPT_ENABLE));
+         break;
++    case A_DPORT_PERIP_RST_EN:
++        /* the SoC resets the peripherals it models when their bit goes to 1 (esp32.c) */
++        old_val = s->perip_rst_en_reg;
++        s->perip_rst_en_reg = value;
++        for (int i = 0; i < 32; i++) {
++            if ((old_val ^ value) & (1u << i)) {
++                qemu_set_irq(s->perip_rst[i], (value >> i) & 1);
++            }
++        }
++        break;
+     }
+ }
+ 
+@@ -373,6 +386,7 @@ static void esp32_dport_reset_hold(Object *obj, ResetType type)
+     s->appcpu_reset_state = true;
+     s->appcpu_stall_state = false;
+     s->cache_ill_trap_en_reg = 0;
++    s->perip_rst_en_reg = 0;
+     esp32_cache_reset(&s->cache_state[0]);
+     esp32_cache_reset(&s->cache_state[1]);
+     qemu_irq_lower(s->appcpu_stall_req);
+@@ -443,6 +457,7 @@ static void esp32_dport_init(Object *obj)
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->cache_ill_irq, ESP32_DPORT_CACHE_ILL_IRQ_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_enc_en_gpio, ESP32_DPORT_FLASH_ENC_EN_GPIO, 1);
+     qdev_init_gpio_out_named(DEVICE(sbd), &s->flash_dec_en_gpio, ESP32_DPORT_FLASH_DEC_EN_GPIO, 1);
++    qdev_init_gpio_out_named(DEVICE(sbd), s->perip_rst, ESP32_DPORT_PERIP_RST_GPIO, 32);
+ }
+ 
+ static Property esp32_dport_properties[] = {
 diff --git a/hw/misc/esp32s3_ledc.c b/hw/misc/esp32s3_ledc.c
 new file mode 100644
 index 0000000..472301e
@@ -4362,6 +4893,62 @@ index 8fcc652..4ea649d 100644
      }
      return 0;
  }
+diff --git a/hw/sd/sd.c b/hw/sd/sd.c
+index f9bd03f..279eb9a 100644
+--- a/hw/sd/sd.c
++++ b/hw/sd/sd.c
+@@ -1577,7 +1577,9 @@ static sd_rsp_type_t emmc_cmd_SEND_EXT_CSD(SDState *sd, SDRequest req)
+ /* CMD9 */
+ static sd_rsp_type_t spi_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    /* In SPI mode SEND_OP_COND leaves the card in transfer state: it is there that
++       the host reads CID and CSD (there is no CMD2/CMD3/CMD7 in SPI mode) */
++    if (sd->state != sd_standby_state && sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+@@ -1596,7 +1598,9 @@ static sd_rsp_type_t sd_cmd_SEND_CSD(SDState *sd, SDRequest req)
+ /* CMD10 */
+ static sd_rsp_type_t spi_cmd_SEND_CID(SDState *sd, SDRequest req)
+ {
+-    if (sd->state != sd_standby_state) {
++    /* In SPI mode SEND_OP_COND leaves the card in transfer state: it is there that
++       the host reads CID and CSD (there is no CMD2/CMD3/CMD7 in SPI mode) */
++    if (sd->state != sd_standby_state && sd->state != sd_transfer_state) {
+         return sd_invalid_state_for_cmd(sd, req);
+     }
+     return sd_cmd_to_sendingdata(sd, req, sd_req_get_address(sd, req),
+@@ -1649,7 +1653,9 @@ static sd_rsp_type_t sd_cmd_SEND_STATUS(SDState *sd, SDRequest req)
+     }
+ 
+     if (sd_is_spi(sd)) {
+-        return sd_r2_s;
++        /* SPI R2 is R1 plus a second status byte: ssi-sd builds both from the card
++           status (a 16-byte CSD here made it answer "illegal command") */
++        return sd_r1;
+     }
+ 
+     return sd_req_rca_same(sd, req) ? sd_r1 : sd_r0;
+diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
+index 1594051..5b2737c 100644
+--- a/hw/sd/ssi-sd.c
++++ b/hw/sd/ssi-sd.c
+@@ -206,8 +206,12 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+                     status |= SSI_SDR_IDLE;
+                 if (cardstatus & ERASE_RESET)
+                     status |= SSI_SDR_ERASE_RESET;
+-                if (cardstatus & ILLEGAL_COMMAND)
+-                    status |= SSI_SDR_ILLEGAL_COMMAND;
++                /*
++                 * In SPI mode the R1 "illegal command" bit belongs to the command being
++                 * answered: an illegal one gets response 4 above. The card status keeps the
++                 * bit of the previous command (SD-mode semantics), e.g. after the CMD5 an
++                 * SDIO-aware host sends first, and must not taint this response.
++                 */
+                 if (cardstatus & COM_CRC_ERROR)
+                     status |= SSI_SDR_COM_CRC_ERROR;
+                 if (cardstatus & ERASE_SEQ_ERROR)
 diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
 index 420fdc3..17ab2cc 100644
 --- a/hw/sensor/meson.build
@@ -4688,6 +5275,478 @@ index 0000000..fb0fbc9
 +}
 +
 +type_init(qmi8658_register_types)
+diff --git a/hw/ssi/esp32_gpspi.c b/hw/ssi/esp32_gpspi.c
+new file mode 100644
+index 0000000..724559d
+--- /dev/null
++++ b/hw/ssi/esp32_gpspi.c
+@@ -0,0 +1,466 @@
++/*
++ * ESP32 (classic) general purpose SPI master (SPI2/HSPI, SPI3/VSPI) with its DMA
++ *
++ * Registers as in the ESP32 TRM and the ESP-IDF HAL (hal/esp32/include/hal/spi_ll.h):
++ * USER selects the phases, USER1/USER2 hold the address/dummy/command lengths and
++ * the command value, MOSI_DLEN/MISO_DLEN the data lengths, PIN the chip selects,
++ * SLAVE the trans_done flag and its interrupt enable. DMA_OUT_LINK/DMA_IN_LINK with
++ * START set before the transaction make the data come from (go to) a chain of
++ * lldesc_t in DRAM instead of W0..W15.
++ *
++ * The bytes reach the devices when the transaction starts; trans_done (and the
++ * interrupt) come when the bits would have left the pins at the programmed clock,
++ * so the CPU overlaps its work with the transfer as on the chip.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#include "qemu/osdep.h"
++#include "qemu/log.h"
++#include "qemu/module.h"
++#include "qapi/error.h"
++#include "hw/irq.h"
++#include "hw/qdev-properties.h"
++#include "hw/ssi/esp32_gpspi.h"
++#include "exec/address-spaces.h"
++
++#define R_CMD           (0x00 / 4)
++#define R_ADDR          (0x04 / 4)
++#define R_CTRL          (0x08 / 4)
++#define R_CLOCK         (0x18 / 4)
++#define R_USER          (0x1C / 4)
++#define R_USER1         (0x20 / 4)
++#define R_USER2         (0x24 / 4)
++#define R_MOSI_DLEN     (0x28 / 4)
++#define R_MISO_DLEN     (0x2C / 4)
++#define R_PIN           (0x34 / 4)
++#define R_SLAVE         (0x38 / 4)
++#define R_W0            (0x80 / 4)
++#define R_DMA_CONF      (0x100 / 4)
++#define R_DMA_OUT_LINK  (0x104 / 4)
++#define R_DMA_IN_LINK   (0x108 / 4)
++#define R_DMA_STATUS    (0x10C / 4)
++#define R_DMA_INT_ENA   (0x110 / 4)
++#define R_DMA_INT_RAW   (0x114 / 4)
++#define R_DMA_INT_ST    (0x118 / 4)
++#define R_DMA_INT_CLR   (0x11C / 4)
++#define R_DATE          (0x3FC / 4)
++
++#define CMD_USR             BIT(18)
++#define CTRL_RD_BIT_ORDER   BIT(25)
++#define CTRL_WR_BIT_ORDER   BIT(26)
++#define CLOCK_EQU_SYSCLK    BIT(31)
++#define USER_DOUTDIN        BIT(0)
++#define USER_MISO_HIGHPART  BIT(24)
++#define USER_MOSI_HIGHPART  BIT(25)
++#define USER_USR_MOSI       BIT(27)
++#define USER_USR_MISO       BIT(28)
++#define USER_USR_DUMMY      BIT(29)
++#define USER_USR_ADDR       BIT(30)
++#define USER_USR_COMMAND    BIT(31)
++#define PIN_CS_KEEP_ACTIVE  BIT(30)
++#define SLAVE_TRANS_DONE    BIT(4)
++#define SLAVE_TRANS_INTEN   BIT(9)
++#define LINK_ADDR_MASK      0xFFFFF
++#define LINK_STOP           BIT(28)
++#define LINK_START          BIT(29)
++#define DMA_CONF_IN_RST     BIT(2)
++#define DMA_CONF_OUT_RST    BIT(3)
++
++/* DMA interrupt bits (raw/ena/st/clr) */
++#define DMA_INT_IN_DONE     BIT(3)
++#define DMA_INT_IN_SUC_EOF  BIT(5)
++#define DMA_INT_OUT_DONE    BIT(6)
++#define DMA_INT_OUT_EOF     BIT(7)
++#define DMA_INT_OUT_TOTAL   BIT(8)
++
++#define APB_HZ              80000000ULL
++#define DESC_BASE           0x3FF00000      /* the link registers hold the low 20 bits of a DRAM address */
++
++#define REG(r) (s->regs[(r)])
++
++static uint8_t bitrev8(uint8_t b)
++{
++    b = (b & 0xF0) >> 4 | (b & 0x0F) << 4;
++    b = (b & 0xCC) >> 2 | (b & 0x33) << 2;
++    b = (b & 0xAA) >> 1 | (b & 0x55) << 1;
++    return b;
++}
++
++static void esp32_gpspi_update_irq(Esp32GpspiState *s)
++{
++    qemu_set_irq(s->irq, (REG(R_SLAVE) & SLAVE_TRANS_DONE) && (REG(R_SLAVE) & SLAVE_TRANS_INTEN));
++}
++
++static uint64_t esp32_gpspi_clock_hz(Esp32GpspiState *s)
++{
++    const uint32_t c = REG(R_CLOCK);
++    if (c & CLOCK_EQU_SYSCLK) {
++        return APB_HZ;
++    }
++    const uint32_t pre = (c >> 18) & 0x1FFF, n = (c >> 12) & 0x3F;
++    return APB_HZ / ((uint64_t) (pre + 1) * (n + 1));
++}
++
++static int esp32_gpspi_active_cs(Esp32GpspiState *s)
++{
++    for (int i = 0; i < 3; i++) {
++        if (!(REG(R_PIN) & BIT(i))) {
++            return i;
++        }
++    }
++    return -1;
++}
++
++static void esp32_gpspi_set_cs(Esp32GpspiState *s, int cs)
++{
++    if (cs == s->active_cs) {
++        return;
++    }
++    if (s->active_cs >= 0 && s->peer && s->peer->cs) {
++        s->peer->cs(s->peer->opaque, s->host, s->active_cs, false);
++    }
++    s->active_cs = cs;
++    if (cs >= 0 && s->peer && s->peer->cs) {
++        s->peer->cs(s->peer->opaque, s->host, cs, true);
++    }
++}
++
++static void esp32_gpspi_wire(Esp32GpspiState *s, const uint8_t *tx, uint8_t *rx, size_t len)
++{
++    if (len == 0) {
++        return;
++    }
++    if (s->peer && s->peer->transfer) {
++        s->peer->transfer(s->peer->opaque, s->host, s->active_cs, tx, rx, len);
++    } else if (rx) {
++        memset(rx, 0xff, len);      /* MISO pulled up, nobody answering */
++    }
++}
++
++/* lldesc_t: word0 = size[11:0] length[23:12] offset[28:24] sosf[29] eof[30] owner[31], buf, next */
++static bool desc_read(Esp32GpspiState *s, uint32_t addr, uint32_t d[3])
++{
++    return address_space_read(s->dma_as, addr, MEMTXATTRS_UNSPECIFIED, d, 12) == MEMTX_OK;
++}
++
++static size_t esp32_gpspi_dma_out(Esp32GpspiState *s, uint8_t *dst, size_t len)
++{
++    uint32_t addr = DESC_BASE | (s->out_link & LINK_ADDR_MASK);
++    size_t done = 0;
++    for (int guard = 0; done < len && addr && guard < 4096; guard++) {
++        uint32_t d[3];
++        if (!desc_read(s, addr, d)) {
++            break;
++        }
++        const uint32_t n = MIN((d[0] >> 12) & 0xFFF, len - done);
++        if (n && address_space_read(s->dma_as, d[1], MEMTXATTRS_UNSPECIFIED, dst + done, n) != MEMTX_OK) {
++            break;
++        }
++        done += n;
++        d[0] &= ~BIT(31);           /* back to the CPU */
++        address_space_write(s->dma_as, addr, MEMTXATTRS_UNSPECIFIED, &d[0], 4);
++        if (d[0] & BIT(30)) {
++            break;
++        }
++        addr = d[2];
++    }
++    return done;
++}
++
++static void esp32_gpspi_dma_in(Esp32GpspiState *s, const uint8_t *src, size_t len)
++{
++    uint32_t addr = DESC_BASE | (s->in_link & LINK_ADDR_MASK);
++    size_t done = 0;
++    for (int guard = 0; done < len && addr && guard < 4096; guard++) {
++        uint32_t d[3];
++        if (!desc_read(s, addr, d)) {
++            break;
++        }
++        const uint32_t size = d[0] & 0xFFF ? d[0] & 0xFFF : 4096;
++        const uint32_t n = MIN(size, len - done);
++        address_space_write(s->dma_as, d[1], MEMTXATTRS_UNSPECIFIED, src + done, n);
++        done += n;
++        d[0] = (d[0] & ~(0xFFF << 12) & ~BIT(31)) | (n << 12);
++        if (done >= len) {
++            d[0] |= BIT(30);        /* eof */
++        }
++        address_space_write(s->dma_as, addr, MEMTXATTRS_UNSPECIFIED, &d[0], 4);
++        addr = d[2];
++    }
++}
++
++static void esp32_gpspi_transaction(Esp32GpspiState *s)
++{
++    const uint32_t user = REG(R_USER), user1 = REG(R_USER1), user2 = REG(R_USER2);
++    const bool lsb_out = REG(R_CTRL) & CTRL_WR_BIT_ORDER;
++    const bool lsb_in = REG(R_CTRL) & CTRL_RD_BIT_ORDER;
++    const uint64_t hz = esp32_gpspi_clock_hz(s);
++    uint64_t bits = 0;
++    uint8_t hdr[8];
++    size_t hdr_len = 0;
++
++    esp32_gpspi_set_cs(s, esp32_gpspi_active_cs(s));
++    if (s->peer && s->peer->clock) {
++        s->peer->clock(s->peer->opaque, s->host, s->active_cs, hz);
++    }
++
++    /* Command: USR_COMMAND_VALUE bits [7:0] first, then [15:8] (the HAL swaps it for MSB first) */
++    if (user & USER_USR_COMMAND) {
++        const uint32_t nbits = ((user2 >> 28) & 0xF) + 1, val = user2 & 0xFFFF;
++        for (uint32_t i = 0; i < (nbits + 7) / 8; i++) {
++            hdr[hdr_len++] = (val >> (8 * i)) & 0xff;
++        }
++        bits += nbits;
++    }
++    /* Address: from bit 31 of ADDR down (MSB first) */
++    if (user & USER_USR_ADDR) {
++        const uint32_t nbits = ((user1 >> 26) & 0x3F) + 1, val = REG(R_ADDR);
++        for (uint32_t i = 0; i < (nbits + 7) / 8 && i < 4; i++) {
++            hdr[hdr_len++] = (val >> (24 - 8 * i)) & 0xff;
++        }
++        bits += nbits;
++    }
++    if (lsb_out) {
++        for (size_t i = 0; i < hdr_len; i++) {
++            hdr[i] = bitrev8(hdr[i]);
++        }
++    }
++    esp32_gpspi_wire(s, hdr, NULL, hdr_len);
++    const uint32_t dummy = (user & USER_USR_DUMMY) ? (user1 & 0xFF) + 1 : 0;
++    bits += dummy;
++
++    const bool mosi = user & USER_USR_MOSI, miso = user & USER_USR_MISO, full_duplex = user & USER_DOUTDIN;
++    const uint32_t mosi_bits = (REG(R_MOSI_DLEN) & 0xFFFFFF) + 1, miso_bits = (REG(R_MISO_DLEN) & 0xFFFFFF) + 1;
++    const size_t tx_len = MIN((mosi_bits + 7) / 8, ESP32_GPSPI_MAX_BYTES);
++    size_t rx_len = MIN((miso_bits + 7) / 8, ESP32_GPSPI_MAX_BYTES);
++
++    if (mosi) {
++        if (s->out_armed) {
++            const size_t got = esp32_gpspi_dma_out(s, s->tx_buf, tx_len);
++            if (got < tx_len) {
++                memset(s->tx_buf + got, 0, tx_len - got);
++            }
++        } else {
++            const uint8_t *w = (const uint8_t *) &REG(R_W0);
++            const size_t off = (user & USER_MOSI_HIGHPART) ? 32 : 0;
++            memset(s->tx_buf, 0, tx_len);
++            memcpy(s->tx_buf, w + off, MIN(tx_len, ESP32_GPSPI_BUF_SIZE - off));
++        }
++        if (lsb_out) {
++            for (size_t i = 0; i < tx_len; i++) {
++                s->tx_buf[i] = bitrev8(s->tx_buf[i]);
++            }
++        }
++    }
++
++    if (mosi && miso && full_duplex) {
++        /* full duplex: MISO is captured while MOSI goes out */
++        rx_len = tx_len;
++        esp32_gpspi_wire(s, s->tx_buf, s->rx_buf, tx_len);
++        bits += mosi_bits;
++    } else {
++        if (mosi) {
++            esp32_gpspi_wire(s, s->tx_buf, NULL, tx_len);
++            bits += mosi_bits;
++        }
++        if (miso) {
++            if (s->peer && s->peer->read) {
++                s->peer->read(s->peer->opaque, s->host, s->active_cs, dummy, s->rx_buf, rx_len, hz);
++            } else {
++                memset(s->rx_buf, 0xff, rx_len);
++            }
++            bits += miso_bits;
++        }
++    }
++
++    if (miso) {
++        if (lsb_in) {
++            for (size_t i = 0; i < rx_len; i++) {
++                s->rx_buf[i] = bitrev8(s->rx_buf[i]);
++            }
++        }
++        if (s->in_armed) {
++            esp32_gpspi_dma_in(s, s->rx_buf, rx_len);
++            REG(R_DMA_INT_RAW) |= DMA_INT_IN_DONE | DMA_INT_IN_SUC_EOF;
++        } else {
++            uint8_t *w = (uint8_t *) &REG(R_W0);
++            const size_t off = (user & USER_MISO_HIGHPART) ? 32 : 0;
++            memcpy(w + off, s->rx_buf, MIN(rx_len, ESP32_GPSPI_BUF_SIZE - off));
++        }
++    }
++    if (mosi && s->out_armed) {
++        REG(R_DMA_INT_RAW) |= DMA_INT_OUT_DONE | DMA_INT_OUT_EOF | DMA_INT_OUT_TOTAL;
++    }
++    s->out_armed = s->in_armed = false;
++
++    if (!(REG(R_PIN) & PIN_CS_KEEP_ACTIVE)) {
++        esp32_gpspi_set_cs(s, -1);
++    }
++
++    /* the bits at the programmed clock, plus the setup of the transaction (~10 APB cycles) */
++    const int64_t ns = (int64_t) (bits * 1000000000ULL / (hz ? hz : 1)) + 125;
++    s->busy = true;
++    timer_mod(s->done_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
++}
++
++static void esp32_gpspi_done(void *opaque)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(opaque);
++    s->busy = false;
++    REG(R_CMD) &= ~CMD_USR;
++    REG(R_SLAVE) |= SLAVE_TRANS_DONE;
++    esp32_gpspi_update_irq(s);
++}
++
++static uint64_t esp32_gpspi_read(void *opaque, hwaddr addr, unsigned int size)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(opaque);
++    const uint32_t r = addr / 4;
++    switch (r) {
++    case R_DMA_INT_ST:
++        return REG(R_DMA_INT_RAW) & REG(R_DMA_INT_ENA);
++    case R_DATE:
++        return 0x1604270;
++    default:
++        return r < ESP32_GPSPI_REGS_SIZE / 4 ? REG(r) : 0;
++    }
++}
++
++static void esp32_gpspi_write(void *opaque, hwaddr addr, uint64_t value, unsigned int size)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(opaque);
++    const uint32_t r = addr / 4;
++    if (r >= ESP32_GPSPI_REGS_SIZE / 4) {
++        return;
++    }
++    switch (r) {
++    case R_CMD:
++        REG(R_CMD) = value & ~CMD_USR;
++        if ((value & CMD_USR) && !s->busy) {
++            REG(R_CMD) |= CMD_USR;
++            esp32_gpspi_transaction(s);
++        }
++        break;
++    case R_SLAVE:
++        REG(R_SLAVE) = value;
++        esp32_gpspi_update_irq(s);
++        break;
++    case R_DMA_CONF:
++        REG(R_DMA_CONF) = value;
++        if (value & DMA_CONF_OUT_RST) {
++            s->out_armed = false;
++        }
++        if (value & DMA_CONF_IN_RST) {
++            s->in_armed = false;
++        }
++        break;
++    case R_DMA_OUT_LINK:
++        REG(R_DMA_OUT_LINK) = value & ~(LINK_START | LINK_STOP);
++        if (value & LINK_START) {
++            s->out_link = value & LINK_ADDR_MASK;
++            s->out_armed = true;
++        }
++        if (value & LINK_STOP) {
++            s->out_armed = false;
++        }
++        break;
++    case R_DMA_IN_LINK:
++        REG(R_DMA_IN_LINK) = value & ~(LINK_START | LINK_STOP);
++        if (value & LINK_START) {
++            s->in_link = value & LINK_ADDR_MASK;
++            s->in_armed = true;
++        }
++        if (value & LINK_STOP) {
++            s->in_armed = false;
++        }
++        break;
++    case R_DMA_INT_CLR:
++        REG(R_DMA_INT_RAW) &= ~value;
++        break;
++    case R_DMA_INT_ST:
++    case R_DATE:
++        break;
++    default:
++        REG(r) = value;
++        break;
++    }
++}
++
++static const MemoryRegionOps esp32_gpspi_ops = {
++    .read = esp32_gpspi_read,
++    .write = esp32_gpspi_write,
++    .endianness = DEVICE_LITTLE_ENDIAN,
++    .valid.min_access_size = 4,
++    .valid.max_access_size = 4,
++};
++
++void esp32_gpspi_set_peer(Esp32GpspiState *s, const Esp32GpspiPeer *peer)
++{
++    s->peer = peer;
++}
++
++static void esp32_gpspi_reset_hold(Object *obj, ResetType type)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(obj);
++    timer_del(s->done_timer);
++    memset(s->regs, 0, sizeof(s->regs));
++    REG(R_PIN) = 0x6;               /* CS1, CS2 disabled */
++    REG(R_USER1) = (23u << 26) | 7;
++    REG(R_USER2) = 7u << 28;
++    s->busy = false;
++    s->out_armed = s->in_armed = false;
++    s->active_cs = -1;
++    esp32_gpspi_update_irq(s);
++}
++
++static void esp32_gpspi_realize(DeviceState *dev, Error **errp)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(dev);
++    if (!s->dma_as) {
++        s->dma_as = &address_space_memory;
++    }
++}
++
++static void esp32_gpspi_init(Object *obj)
++{
++    Esp32GpspiState *s = ESP32_GPSPI(obj);
++    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
++    memory_region_init_io(&s->iomem, obj, &esp32_gpspi_ops, s, TYPE_ESP32_GPSPI, ESP32_GPSPI_REGS_SIZE);
++    sysbus_init_mmio(sbd, &s->iomem);
++    sysbus_init_irq(sbd, &s->irq);
++    s->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, esp32_gpspi_done, s);
++    s->tx_buf = g_malloc0(ESP32_GPSPI_MAX_BYTES);
++    s->rx_buf = g_malloc0(ESP32_GPSPI_MAX_BYTES);
++    s->active_cs = -1;
++}
++
++static Property esp32_gpspi_properties[] = {
++    DEFINE_PROP_UINT32("host", Esp32GpspiState, host, 2),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
++static void esp32_gpspi_class_init(ObjectClass *klass, void *data)
++{
++    DeviceClass *dc = DEVICE_CLASS(klass);
++    ResettableClass *rc = RESETTABLE_CLASS(klass);
++    rc->phases.hold = esp32_gpspi_reset_hold;
++    dc->realize = esp32_gpspi_realize;
++    device_class_set_props(dc, esp32_gpspi_properties);
++}
++
++static const TypeInfo esp32_gpspi_info = {
++    .name = TYPE_ESP32_GPSPI,
++    .parent = TYPE_SYS_BUS_DEVICE,
++    .instance_size = sizeof(Esp32GpspiState),
++    .instance_init = esp32_gpspi_init,
++    .class_init = esp32_gpspi_class_init,
++};
++
++static void esp32_gpspi_register_types(void)
++{
++    type_register_static(&esp32_gpspi_info);
++}
++
++type_init(esp32_gpspi_register_types)
 diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
 new file mode 100644
 index 0000000..79c407d
@@ -5130,19 +6189,104 @@ index 0000000..79c407d
 +
 +type_init(esp32s3_gpspi_register_types)
 diff --git a/hw/ssi/meson.build b/hw/ssi/meson.build
-index 4c12114..36d9274 100644
+index 4c12114..515f8db 100644
 --- a/hw/ssi/meson.build
 +++ b/hw/ssi/meson.build
+@@ -10,7 +10,7 @@ system_ss.add(when: 'CONFIG_XILINX_SPI', if_true: files('xilinx_spi.c'))
+ system_ss.add(when: 'CONFIG_XILINX_SPIPS', if_true: files('xilinx_spips.c'))
+ system_ss.add(when: 'CONFIG_XLNX_VERSAL', if_true: files('xlnx-versal-ospi.c'))
+ system_ss.add(when: 'CONFIG_IMX', if_true: files('imx_spi.c'))
+-system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c'))
++system_ss.add(when: 'CONFIG_XTENSA_ESP32', if_true: files('esp32_spi.c', 'esp32_gpspi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C3', if_true: files('esp32c3_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C5', if_true: files('esp32c3_spi.c', 'esp32c5_spi.c'))
+ system_ss.add(when: 'CONFIG_RISCV_ESP32C61', if_true: files('esp32c3_spi.c', 'esp32c61_spi.c'))
 @@ -22,3 +22,4 @@ system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_spi.c'))
  system_ss.add(when: 'CONFIG_IBEX', if_true: files('ibex_spi_host.c'))
  system_ss.add(when: 'CONFIG_BCM2835_SPI', if_true: files('bcm2835_spi.c'))
  system_ss.add(when: 'CONFIG_PNV_SPI', if_true: files('pnv_spi.c'))
 +system_ss.add(when: 'CONFIG_XTENSA_ESP32S3', if_true: files('esp32s3_gpspi.c'))
+diff --git a/hw/timer/esp32_timg.c b/hw/timer/esp32_timg.c
+index f0f0d64..fa4f922 100644
+--- a/hw/timer/esp32_timg.c
++++ b/hw/timer/esp32_timg.c
+@@ -18,6 +18,7 @@
+ #include "hw/irq.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/registerfields.h"
++#include "sysemu/cpu-timers.h"
+ #include "hw/boards.h"
+ #include "hw/timer/esp32_timg.h"
+ 
+@@ -314,6 +315,14 @@ static void esp32_timg_reset_hold(Object *obj, ResetType type)
+     esp32_timg_timer_reset(&s->t1);
+     esp32_timg_timer_reset(&s->lact);
+     esp32_timg_wdt_reset(&s->wdt);
++
++    /* interrupt registers back to zero, and the lines with them: a watchdog interrupt still
++       pending at a software reset (a panic) would otherwise come back as soon as the next boot
++       enables another interrupt of the group (esp_timer's LACT), and the task watchdog ISR would
++       run before its object exists: LoadProhibited at every boot */
++    s->int_ena = 0;
++    s->int_raw = 0;
++    esp32_timg_int_update(s);
+ }
+ 
+ static void esp32_timg_set_apb_freq(Object *obj, Visitor *v,
+@@ -558,7 +567,8 @@ static void esp32_timg_wdt_arm(Esp32TimgWdtState *ws, uint64_t ns_now)
+     uint64_t ns_to_timeout = muldiv64(count_to_timeout, 1000 * ws->prescale, ws->parent->apb_freq_hz / 1000000);
+     TIMG_DEBUG_LOG("%s: TG%d ns=0x%08llx stage %d count=0x%08x count_to_timeout=0x%08x ns_to_timeout=0x%08llx\n",
+                    __func__, ws->parent->id, ns_now, ws->cur_stage, cur_count, count_to_timeout, ns_to_timeout);
+-    timer_mod_anticipate_ns(&ws->stage_timer, ns_now + ns_to_timeout);
++    ws->deadline_ns = ns_now + ns_to_timeout;
++    timer_mod_anticipate_ns(&ws->stage_timer, ws->deadline_ns);
+ }
+ 
+ static void esp32_timg_wdt_cb(void *opaque)
+@@ -566,7 +576,22 @@ static void esp32_timg_wdt_cb(void *opaque)
+     Esp32TimgWdtState *ws = (Esp32TimgWdtState*) opaque;
+     Esp32TimgState *s = ws->parent;
+     Esp32TimgWdtStageMode mode = ws->mode[ws->cur_stage];
++    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     TIMG_DEBUG_LOG("%s: TG%d stage %d timeout mode %d\n", __func__, s->id, ws->cur_stage, mode);
++
++    /* In real time (no -icount) the host can stop the whole process for a while (macOS with the
++     * display off, App Nap, a busy moment): it comes back with every deadline already past, the
++     * tick that feeds the watchdog and the watchdog's own in the same batch, and the CPUs never had
++     * a chance to run. A deadline missed by more than 50 ms is such a stall, not a guest that
++     * stopped feeding: the stage starts again from now. With exact time the model stays the chip's.
++     */
++    if (!icount_enabled() && ns_now > ws->deadline_ns + 50 * SCALE_MS) {
++        ws->count_base = 0;
++        ws->ns_base = ns_now;
++        esp32_timg_wdt_arm(ws, ns_now);
++        return;
++    }
++
+     if (mode == WDT_MODE_INT) {
+         uint32_t mask = 1 << TIMG_WDT_INT;
+         if (ws->level_int_en) {
+@@ -587,7 +612,6 @@ static void esp32_timg_wdt_cb(void *opaque)
+     }
+ 
+     int next_stage = (ws->cur_stage + 1) % ESP32_TIMG_WDT_STAGE_COUNT;
+-    uint64_t ns_now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+     ws->count_base = 0;
+     ws->cur_stage = next_stage;
+     ws->ns_base = ns_now;
 diff --git a/hw/xtensa/Kconfig b/hw/xtensa/Kconfig
-index 5866207..c003675 100644
+index 5866207..022acc6 100644
 --- a/hw/xtensa/Kconfig
 +++ b/hw/xtensa/Kconfig
-@@ -32,6 +32,7 @@ config XTENSA_ESP32
+@@ -26,12 +26,15 @@ config XTENSA_ESP32
+     depends on XTENSA
+     select SSI
+     select SSI_M25P80
++    select SSI_SD
++    select SD
+     select UNIMP
+     select OPENCORES_ETH
+     select DWC_SDMMC
      select TMP105
      select LED
      select ESP_RGB
@@ -5150,13 +6294,487 @@ index 5866207..c003675 100644
  
  config XTENSA_ESP32S3
      bool
-@@ -44,5 +45,6 @@ config XTENSA_ESP32S3
+@@ -44,5 +47,6 @@ config XTENSA_ESP32S3
      select DWC_SDMMC
      select TMP105
      select ESP_RGB
 +    select I2C
  
  
+diff --git a/hw/xtensa/esp32.c b/hw/xtensa/esp32.c
+index c3cf32e..745ae12 100644
+--- a/hw/xtensa/esp32.c
++++ b/hw/xtensa/esp32.c
+@@ -121,6 +121,31 @@ static void esp32_cpu_reset(void* opaque, int n, int level)
+     }
+ }
+ 
++/*
++ * DPORT_PERIP_RST_EN: ESP-IDF resets a peripheral this way before using it. For the timer groups
++ * it matters: a software reset (a panic) leaves them as they were, and the reset done by
++ * esp_timer at boot is what clears a watchdog interrupt still pending from before. Without it,
++ * the task watchdog ISR runs before its object exists and every boot ends in LoadProhibited.
++ */
++#define ESP32_PERIP_RST_TIMERGROUP  13
++#define ESP32_PERIP_RST_TIMERGROUP1 15
++
++static void esp32_perip_reset(void *opaque, int n, int level)
++{
++    Esp32SocState *s = ESP32_SOC(opaque);
++    if (!level) {
++        return;
++    }
++    switch (n) {
++    case ESP32_PERIP_RST_TIMERGROUP:
++        device_cold_reset(DEVICE(&s->timg[0]));
++        break;
++    case ESP32_PERIP_RST_TIMERGROUP1:
++        device_cold_reset(DEVICE(&s->timg[1]));
++        break;
++    }
++}
++
+ static void esp32_timg_cpu_reset(void* opaque, int n, int level)
+ {
+     Esp32SocState *s = ESP32_SOC(opaque);
+@@ -135,6 +160,12 @@ static void esp32_timg_cpu_reset(void* opaque, int n, int level)
+     }
+ }
+ 
++/*
++ * Boards with their own SPI panel (esp32_ili9341.c.inc) leave out Espressif's virtual RGB
++ * framebuffer: its graphic console would be console 0, the one the window and screendump show
++ */
++static bool s_esp32_no_rgb;
++
+ static void esp32_timg_sys_reset(void* opaque, int n, int level)
+ {
+     Esp32SocState *s = ESP32_SOC(opaque);
+@@ -191,7 +222,9 @@ static void esp32_soc_reset(DeviceState *dev)
+             device_cold_reset(s->eth);
+         }
+ 
+-        device_cold_reset(DEVICE(&s->rgb));
++        if (!s_esp32_no_rgb) {
++            device_cold_reset(DEVICE(&s->rgb));
++        }
+     }
+     if (s->requested_reset & ESP32_SOC_RESET_PROCPU) {
+         xtensa_select_static_vectors(&s->cpu[0].env, s->rtc_cntl.stat_vector_sel[0]);
+@@ -347,6 +380,10 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+                                 qdev_get_gpio_in_named(dev, ESP32_RTC_CPU_STALL_GPIO, 1));
+     qdev_connect_gpio_out_named(DEVICE(&s->rtc_cntl), ESP32_DPORT_CLK_UPDATE_GPIO, 0,
+                                 qdev_get_gpio_in_named(dev, ESP32_RTC_CLK_UPDATE_GPIO, 0));
++    for (int i = 0; i < 32; i++) {
++        qdev_connect_gpio_out_named(DEVICE(&s->dport), ESP32_DPORT_PERIP_RST_GPIO, i,
++                                    qdev_get_gpio_in_named(dev, ESP32_DPORT_PERIP_RST_GPIO, i));
++    }
+ 
+     for (int i = 0; i < ESP32_CPU_COUNT; ++i) {
+         char name[16];
+@@ -520,10 +557,12 @@ static void esp32_soc_realize(DeviceState *dev, Error **errp)
+                        qdev_get_gpio_in(intmatrix_dev, ETS_SDIO_HOST_INTR_SOURCE));
+ 
+     /* Provide internal RAM MemoryRegion to the RGB display */
+-    s->rgb.intram = dram;
+-    qdev_realize(DEVICE(&s->rgb), &s->periph_bus, &error_abort);
+-    esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
+-    memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
++    if (!s_esp32_no_rgb) {
++        s->rgb.intram = dram;
++        qdev_realize(DEVICE(&s->rgb), &s->periph_bus, &error_abort);
++        esp32_soc_add_periph_device(sys_mem, &s->rgb, DR_REG_FRAMEBUF_BASE);
++        memory_region_add_subregion_overlap(sys_mem, esp32_memmap[ESP32_MEMREGION_FRAMEBUF].base, &s->rgb.vram, 0);
++    }
+ 
+     esp32_soc_add_unimp_device(sys_mem, "esp32.analog", DR_REG_ANA_BASE, 0x1000);
+     esp32_soc_add_unimp_device(sys_mem, "esp32.rtcio", DR_REG_RTCIO_BASE, 0x400);
+@@ -659,7 +698,9 @@ static void esp32_soc_init(Object *obj)
+ 
+     object_initialize_child(obj, "sdmmc", &s->sdmmc, TYPE_DWC_SDMMC);
+ 
+-    object_initialize_child(obj, "rgb", &s->rgb, TYPE_ESP_RGB);
++    if (!s_esp32_no_rgb) {
++        object_initialize_child(obj, "rgb", &s->rgb, TYPE_ESP_RGB);
++    }
+ 
+     qdev_init_gpio_in_named(DEVICE(s), esp32_dig_reset, ESP32_RTC_DIG_RESET_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_cpu_reset, ESP32_RTC_CPU_RESET_GPIO, ESP32_CPU_COUNT);
+@@ -667,6 +708,7 @@ static void esp32_soc_init(Object *obj)
+     qdev_init_gpio_in_named(DEVICE(s), esp32_clk_update, ESP32_RTC_CLK_UPDATE_GPIO, 1);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_cpu_reset, ESP32_TIMG_WDT_CPU_RESET_GPIO, 2);
+     qdev_init_gpio_in_named(DEVICE(s), esp32_timg_sys_reset, ESP32_TIMG_WDT_SYS_RESET_GPIO, 2);
++    qdev_init_gpio_in_named(DEVICE(s), esp32_perip_reset, ESP32_DPORT_PERIP_RST_GPIO, 32);
+ }
+ 
+ static Property esp32_soc_properties[] = {
+@@ -790,8 +832,14 @@ static void esp32_machine_init_openeth(Esp32SocState *ss)
+     memory_region_add_subregion(sys_mem, desc_base, sysbus_mmio_get_region(sbd, 1));
+ }
+ 
++/* Boards with the card on an SPI bus (esp32_ili9341.c.inc) take -drive if=sd themselves */
++static bool s_esp32_sd_on_spi;
++
+ static void esp32_machine_init_sd(Esp32SocState *ss)
+ {
++    if (s_esp32_sd_on_spi) {
++        return;
++    }
+     DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
+     if (dinfo) {
+         DeviceState *card;
+@@ -961,3 +1009,5 @@ static void esp32_machine_type_init(void)
+ }
+ 
+ type_init(esp32_machine_type_init);
++
++#include "esp32_ili9341.c.inc"
+diff --git a/hw/xtensa/esp32_ili9341.c.inc b/hw/xtensa/esp32_ili9341.c.inc
+new file mode 100644
+index 0000000..2806e46
+--- /dev/null
++++ b/hw/xtensa/esp32_ili9341.c.inc
+@@ -0,0 +1,340 @@
++/*
++ * ESP32 DevKit (WROOM-32, 4 MB flash, no PSRAM) + ILI9341 240x320 SPI module with XPT2046
++ * resistive touch and a microSD slot (the common 2.4"/2.8"/3.2" red boards).
++ * Included by esp32.c. Wiring as Nucleo's tools/esp32.sh pins:
++ *
++ *   display  VSPI (SPI3): SCK 18, MOSI 23, MISO 19; CS 27, D/C 26, RESET 33 as GPIOs
++ *   touch    HSPI (SPI2): CLK 14, DIN 13, DO 16; T_CS 25 = hardware CS0 of SPI2 (T_IRQ 32, unused)
++ *   microSD  HSPI (SPI2), same lines; SD_CS 4 as a GPIO (the ESP-IDF sdspi driver drives it)
++ *   BOOT     GPIO0 (key B or Space in the window)
++ *   audio    I2S0 in PDM mode on GPIO22 (an RC filter and an amplifier on the real board):
++ *            the samples play on the computer's audio (-M ...,audiodev=ID)
++ *
++ * The panel is mipi-dcs-panel as an ILI9341: 240x320 glass over the whole GRAM, mirrored in X
++ * like the module's glass (the firmware sets MADCTL MX), BGR, not inverted, 324 lines at 59 Hz.
++ * The backlight PWM (GPIO21) is not emulated: the backlight is always on.
++ */
++#include "hw/display/mipi_dcs_panel.h"
++#include "hw/ssi/esp32_gpspi.h"
++#include "hw/audio/esp32_i2s.h"
++#include "hw/audio/pwm_buzzer.h"
++#include "qemu/error-report.h"
++#include "hw/ssi/ssi.h"
++#include "hw/sd/sd.h"
++#include "qapi/qapi-types-ui.h"
++
++#define ILI_LCD_CS      27
++#define ILI_LCD_DC      26
++#define ILI_LCD_RST     33
++#define ILI_SD_CS       4
++#define ILI_BOOT        0
++#define ILI_TOUCH_HOST  2
++#define ILI_TOUCH_CS    0
++
++typedef struct Esp32IliBoard {
++    Esp32SocState *soc;
++    MipiDcsPanelState *panel;
++    Esp32GpspiState *spi2, *spi3;
++    MipiDcsPanelHooks hooks;
++    Esp32GpspiPeer peer;
++    /* XPT2046 */
++    bool tp_cs, tp_down;
++    int tp_x, tp_y;
++    uint8_t tp_out[2];
++    int tp_out_n;
++    /* microSD in SPI mode */
++    SSIBus *sd_bus;
++    qemu_irq sd_cs;
++    /* audio: I2S0 in PDM mode on GPIO22, through a filter to a speaker (here, the Mac's) */
++    Esp32I2sState *i2s0;
++    PwmBuzzerState *speaker;
++} Esp32IliBoard;
++
++static Esp32IliBoard s_ili;
++
++static bool ili_pin_low_output(Esp32IliBoard *b, int pin)
++{
++    const Esp32GpioState *g = &b->soc->gpio;
++    return (g->gpio_enable & BIT(pin)) && !(g->gpio_out & BIT(pin));
++}
++
++/* ---- GPIO outputs to the panel and the card ---- */
++
++static void ili_gpio_out(void *opaque, uint32_t old_out, uint32_t new_out)
++{
++    Esp32IliBoard *b = opaque;
++    const uint32_t ch = old_out ^ new_out;
++    DeviceState *panel = DEVICE(b->panel);
++    if (ch & BIT(ILI_LCD_DC)) {
++        qemu_set_irq(qdev_get_gpio_in_named(panel, MIPI_DCS_PANEL_DC, 0), !!(new_out & BIT(ILI_LCD_DC)));
++    }
++    if (ch & BIT(ILI_LCD_RST)) {
++        qemu_set_irq(qdev_get_gpio_in_named(panel, MIPI_DCS_PANEL_RST, 0), !!(new_out & BIT(ILI_LCD_RST)));
++    }
++    if (ch & BIT(ILI_LCD_CS)) {
++        mipi_dcs_panel_spi_cs(b->panel, !(new_out & BIT(ILI_LCD_CS)));
++    }
++    if ((ch & BIT(ILI_SD_CS)) && b->sd_cs) {
++        qemu_set_irq(b->sd_cs, !!(new_out & BIT(ILI_SD_CS)));
++    }
++}
++
++/* ---- XPT2046: 8-bit command, then the 12-bit result in the 16 clocks that follow ---- */
++
++static uint16_t ili_xpt_value(Esp32IliBoard *b, int channel)
++{
++    if (!b->tp_down) {
++        return channel == 4 ? 4095 : 0;     /* no pressure: Z1 = 0, Z2 = full scale */
++    }
++    switch (channel) {
++    case 5:     /* X+ : same raw range as Nucleo's default calibration (300..3800) */
++        return 300 + b->tp_x * (3800 - 300) / 239;
++    case 1:     /* Y+ : 250..3750, reversed like the module's film (a LAFVIN 3.2"): Nucleo sets TP_INVERT_Y */
++        return 250 + (319 - b->tp_y) * (3750 - 250) / 319;
++    case 3:     /* Z1 */
++        return 1200;
++    case 4:     /* Z2 */
++        return 2600;
++    default:
++        return 0;
++    }
++}
++
++static uint8_t ili_xpt_byte(Esp32IliBoard *b, uint8_t in)
++{
++    uint8_t out = 0;
++    if (b->tp_out_n > 0) {
++        out = b->tp_out[2 - b->tp_out_n];
++        b->tp_out_n--;
++    }
++    if (in & 0x80) {                        /* start bit: a new conversion */
++        const uint16_t w = ili_xpt_value(b, (in >> 4) & 7) << 3;
++        b->tp_out[0] = w >> 8;
++        b->tp_out[1] = w & 0xff;
++        b->tp_out_n = 2;
++    }
++    return out;
++}
++
++/* ---- SPI devices ---- */
++
++static void ili_spi_cs(void *opaque, int host, int cs, bool active)
++{
++    Esp32IliBoard *b = opaque;
++    if (host == ILI_TOUCH_HOST && cs == ILI_TOUCH_CS) {
++        b->tp_cs = active;
++        b->tp_out_n = 0;
++    }
++}
++
++static void ili_spi_transfer(void *opaque, int host, int cs, const uint8_t *tx, uint8_t *rx, size_t len)
++{
++    Esp32IliBoard *b = opaque;
++    if (host == 3) {
++        if (ili_pin_low_output(b, ILI_LCD_CS)) {
++            mipi_dcs_panel_spi_transfer(b->panel, tx, rx, len);
++        } else if (rx) {
++            memset(rx, 0xff, len);
++        }
++        return;
++    }
++    if (cs == ILI_TOUCH_CS && b->tp_cs) {
++        for (size_t i = 0; i < len; i++) {
++            const uint8_t o = ili_xpt_byte(b, tx ? tx[i] : 0);
++            if (rx) {
++                rx[i] = o;
++            }
++        }
++        return;
++    }
++    if (b->sd_bus && ili_pin_low_output(b, ILI_SD_CS)) {
++        for (size_t i = 0; i < len; i++) {
++            const uint32_t o = ssi_transfer(b->sd_bus, tx ? tx[i] : 0xff);
++            if (rx) {
++                rx[i] = o;
++            }
++        }
++        return;
++    }
++    if (rx) {
++        memset(rx, 0xff, len);
++    }
++}
++
++static void ili_spi_read(void *opaque, int host, int cs, uint32_t dummy, uint8_t *rx, size_t len, uint64_t hz)
++{
++    Esp32IliBoard *b = opaque;
++    if (host == 3 && ili_pin_low_output(b, ILI_LCD_CS)) {
++        mipi_dcs_panel_spi_dummy(b->panel, dummy);
++        mipi_dcs_panel_spi_read(b->panel, rx, len, hz);
++        return;
++    }
++    ili_spi_transfer(opaque, host, cs, NULL, rx, len);
++}
++
++static void ili_spi_clock(void *opaque, int host, int cs, uint64_t hz)
++{
++    Esp32IliBoard *b = opaque;
++    if (host == 3) {
++        mipi_dcs_panel_set_bus_hz(b->panel, hz);
++    }
++}
++
++/* ---- window: finger, BOOT key ---- */
++
++static void ili_pointer(void *opaque, int x, int y, bool pressed)
++{
++    Esp32IliBoard *b = opaque;
++    b->tp_x = x;
++    b->tp_y = y;
++    b->tp_down = pressed;
++}
++
++static void ili_key(void *opaque, int qcode, bool down)
++{
++    Esp32IliBoard *b = opaque;
++    if (qcode == Q_KEY_CODE_B || qcode == Q_KEY_CODE_SPC) {
++        esp32_gpio_force_input(&b->soc->gpio, ILI_BOOT, true, !down);     /* pressed = low */
++    }
++}
++
++/* A peripheral over the SoC's placeholder (unimplemented or flash-oriented), at both its addresses */
++static void ili_map_over(Esp32SocState *ss, DeviceState *dev, hwaddr base, int irq_source)
++{
++    MemoryRegion *sys_mem = get_system_memory();
++    MemoryRegion *mr = sysbus_mmio_get_region(SYS_BUS_DEVICE(dev), 0);
++    memory_region_add_subregion_overlap(sys_mem, base, mr, 1);
++    MemoryRegion *apb = g_new(MemoryRegion, 1);
++    memory_region_init_alias(apb, OBJECT(dev), "periph-apb", mr, 0, memory_region_size(mr));
++    memory_region_add_subregion_overlap(sys_mem, base - DR_REG_DPORT_APB_BASE + APB_REG_BASE, apb, 1);
++    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(DEVICE(&ss->intmatrix), irq_source));
++}
++
++static Esp32GpspiState *ili_add_spi(Esp32SocState *ss, int host, hwaddr base)
++{
++    DeviceState *dev = qdev_new(TYPE_ESP32_GPSPI);
++    qdev_prop_set_uint32(dev, "host", host);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
++    ili_map_over(ss, dev, base, ETS_SPI0_INTR_SOURCE + host);
++    return ESP32_GPSPI(dev);
++}
++
++static void ili_i2s0_sink(void *opaque, const int16_t *pcm, int n, int rate)
++{
++    Esp32IliBoard *b = opaque;
++    if (b->speaker) {
++        pwm_buzzer_push_pcm(b->speaker, pcm, n, rate);
++    }
++}
++
++static void esp32_ili9341_machine_init(MachineState *machine)
++{
++    Esp32IliBoard *b = &s_ili;
++    s_esp32_sd_on_spi = true;               /* -drive if=sd goes to the module's slot, not SDMMC */
++    s_esp32_no_rgb = true;                  /* the window shows the ILI9341, not the virtual framebuffer */
++    esp32_machine_init(machine);
++    Esp32MachineState *ms = ESP32_MACHINE(machine);
++    Esp32SocState *ss = ESP32_SOC(&ms->esp32);
++    b->soc = ss;
++
++    /* GPIO: the classic ESP32 registers, outputs to the board, BOOT released (pull-up) */
++    esp32_gpio_use_esp32_regs(&ss->gpio);
++    ss->gpio.out_changed = ili_gpio_out;
++    ss->gpio.out_opaque = b;
++    esp32_gpio_force_input(&ss->gpio, ILI_BOOT, true, true);
++
++    /* Display */
++    DeviceState *panel = qdev_new(TYPE_MIPI_DCS_PANEL);
++    object_property_add_child(OBJECT(machine), "lcd", OBJECT(panel));
++    qdev_prop_set_string(panel, "model", "ili9341");
++    qdev_prop_set_uint32(panel, "width", 240);
++    qdev_prop_set_uint32(panel, "height", 320);
++    qdev_prop_set_uint32(panel, "ram-width", 240);
++    qdev_prop_set_uint32(panel, "ram-height", 320);
++    qdev_prop_set_uint32(panel, "col-offset", 0);
++    qdev_prop_set_bit(panel, "glass-mirror-x", true);
++    qdev_prop_set_bit(panel, "glass-bgr", true);
++    qdev_prop_set_bit(panel, "glass-invert", false);
++    qdev_prop_set_uint32(panel, "scale", 2);
++    qdev_prop_set_uint32(panel, "overlay-height", 0);
++    qdev_prop_set_uint32(panel, "refresh-hz", 59);
++    qdev_prop_set_uint32(panel, "vsync-lines", 1);
++    qdev_prop_set_uint32(panel, "vbp-lines", 1);
++    qdev_prop_set_uint32(panel, "vfp-lines", 2);
++    qdev_prop_set_bit(panel, "finger", true);
++    qdev_prop_set_uint32(panel, "id1", 0x00);
++    qdev_prop_set_uint32(panel, "id2", 0x93);
++    qdev_prop_set_uint32(panel, "id3", 0x41);
++    qdev_realize_and_unref(panel, NULL, &error_fatal);
++    b->panel = MIPI_DCS_PANEL(panel);
++    b->hooks.pointer = ili_pointer;
++    b->hooks.key = ili_key;
++    b->hooks.opaque = b;
++    mipi_dcs_panel_set_hooks(b->panel, &b->hooks);
++
++    /* SPI2 (touch, microSD) and SPI3 (display) */
++    b->spi2 = ili_add_spi(ss, 2, DR_REG_SPI2_BASE);
++    b->spi3 = ili_add_spi(ss, 3, DR_REG_SPI3_BASE);
++    b->peer.cs = ili_spi_cs;
++    b->peer.transfer = ili_spi_transfer;
++    b->peer.read = ili_spi_read;
++    b->peer.clock = ili_spi_clock;
++    b->peer.opaque = b;
++    esp32_gpspi_set_peer(b->spi2, &b->peer);
++    esp32_gpspi_set_peer(b->spi3, &b->peer);
++
++    /* microSD of the module: an SD card in SPI mode, the image from -drive if=sd */
++    b->sd_bus = ssi_create_bus(DEVICE(b->spi2), "sdspi");
++    DeviceState *sd_dev = ssi_create_peripheral(b->sd_bus, "ssi-sd");
++    b->sd_cs = qdev_get_gpio_in_named(sd_dev, SSI_GPIO_CS, 0);
++    qemu_set_irq(b->sd_cs, 1);
++    DriveInfo *dinfo = drive_get(IF_SD, 0, 0);
++    DeviceState *card = qdev_new(TYPE_SD_CARD_SPI);
++    qdev_prop_set_drive_err(card, "drive", dinfo ? blk_by_legacy_dinfo(dinfo) : NULL, &error_fatal);
++    qdev_realize_and_unref(card, qdev_get_child_bus(sd_dev, "sd-bus"), &error_fatal);
++
++    /* I2S0 (Music plays through it in PDM mode): without it the audio task waits forever */
++    DeviceState *i2s = qdev_new(TYPE_ESP32_I2S);
++    qdev_prop_set_uint32(i2s, "index", 0);
++    sysbus_realize_and_unref(SYS_BUS_DEVICE(i2s), &error_fatal);
++    ili_map_over(ss, i2s, DR_REG_I2S_BASE, ETS_I2S0_INTR_SOURCE);
++    b->i2s0 = ESP32_I2S(i2s);
++
++    /* the sound comes out of the computer's audio */
++    DeviceState *sp = qdev_new(TYPE_PWM_BUZZER);
++    object_property_add_child(OBJECT(machine), "speaker", OBJECT(sp));
++    if (machine->audiodev) {
++        qdev_prop_set_string(sp, "audiodev", machine->audiodev);
++    }
++    Error *err = NULL;
++    if (qdev_realize_and_unref(sp, NULL, &err)) {
++        b->speaker = PWM_BUZZER(sp);
++        esp32_i2s_set_sink(b->i2s0, ili_i2s0_sink, b);
++    } else {
++        warn_report_err(err);       /* no sound: the board works all the same */
++    }
++}
++
++static void esp32_ili9341_machine_class_init(ObjectClass *oc, void *data)
++{
++    MachineClass *mc = MACHINE_CLASS(oc);
++    mc->desc = "ESP32 DevKit (WROOM-32) with an ILI9341 240x320 SPI display, XPT2046 touch and microSD";
++    mc->init = esp32_ili9341_machine_init;
++    mc->max_cpus = 2;
++    mc->default_cpus = 2;
++    mc->default_ram_size = 0;
++    machine_add_audiodev_property(mc);
++}
++
++static const TypeInfo esp32_ili9341_info = {
++    .name = MACHINE_TYPE_NAME("esp32-ili9341"),
++    .parent = TYPE_ESP32_MACHINE,
++    .class_init = esp32_ili9341_machine_class_init,
++};
++
++static void esp32_ili9341_type_init(void)
++{
++    type_register_static(&esp32_ili9341_info);
++}
++
++type_init(esp32_ili9341_type_init);
 diff --git a/hw/xtensa/esp32s3.c b/hw/xtensa/esp32s3.c
 index 5a60acf..23afc9d 100644
 --- a/hw/xtensa/esp32s3.c
@@ -6461,6 +8079,54 @@ index 0000000..e490081
 +        }
 +    }
 +}
+diff --git a/include/hw/audio/esp32_i2s.h b/include/hw/audio/esp32_i2s.h
+new file mode 100644
+index 0000000..7ab1422
+--- /dev/null
++++ b/include/hw/audio/esp32_i2s.h
+@@ -0,0 +1,42 @@
++/*
++ * ESP32 (classic) I2S controller: TX path with its own DMA (lldesc_t chains), standard and PDM modes
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++
++#define TYPE_ESP32_I2S "esp32.i2s"
++#define ESP32_I2S(obj) OBJECT_CHECK(Esp32I2sState, (obj), TYPE_ESP32_I2S)
++
++#define ESP32_I2S_REGS_SIZE 0x1000
++
++/* Mono 16-bit samples leaving the controller, `rate` samples per second */
++typedef void (*Esp32I2sSink)(void *opaque, const int16_t *pcm, int n, int rate);
++
++typedef struct Esp32I2sState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *timer;
++
++    uint32_t index;             /* 0 or 1 */
++    uint32_t regs[ESP32_I2S_REGS_SIZE / 4];
++
++    bool link;                  /* OUT_LINK started and not stopped */
++    bool running;               /* TX_START and a link: descriptors are being played */
++    uint32_t desc;              /* next descriptor to play, 0 at the end of the list */
++    int64_t next_ns;            /* exact deadline of the next buffer */
++    double frac;                /* fraction of a ns carried to the next step */
++    int64_t eof_wait_ns;        /* wait for the previous EOF to be served (real time only) */
++    uint8_t buf[4096];          /* one descriptor's data (the length field has 12 bits) */
++
++    Esp32I2sSink sink;
++    void *sink_opaque;
++} Esp32I2sState;
++
++void esp32_i2s_set_sink(Esp32I2sState *s, Esp32I2sSink sink, void *opaque);
 diff --git a/include/hw/audio/esp32s3_i2s.h b/include/hw/audio/esp32s3_i2s.h
 new file mode 100644
 index 0000000..3ce093c
@@ -6615,10 +8281,10 @@ index 0000000..474113b
 +} ESP32S3UsbSerialJtagState;
 diff --git a/include/hw/display/mipi_dcs_panel.h b/include/hw/display/mipi_dcs_panel.h
 new file mode 100644
-index 0000000..e024e51
+index 0000000..576ec2b
 --- /dev/null
 +++ b/include/hw/display/mipi_dcs_panel.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +/*
 + * MIPI DCS SPI TFT panel (ST7789 / JD9853 class controllers) emulation
 + *
@@ -6687,6 +8353,7 @@ index 0000000..e024e51
 +    bool sleeping;
 +    bool display_on;
 +    bool inverted;
++    bool scan_gs, scan_ss;      /* ILI9341 B6h: gate scan and source shift reversed (the glass turned 180) */
 +    bool idle_mode;
 +    bool little_endian;
 +    uint32_t *gram;     /* xRGB8888, ram_height rows of ram_width pixels */
@@ -6793,6 +8460,31 @@ index 406711d..9bf3e1e 100644
  bool esp_gdma_get_channel_periph(ESPGdmaState *s, GdmaPeripheral periph, int dir,
                                       uint32_t* chan);
  
+diff --git a/include/hw/gpio/esp32_gpio.h b/include/hw/gpio/esp32_gpio.h
+index 39d8733..7a499d6 100644
+--- a/include/hw/gpio/esp32_gpio.h
++++ b/include/hw/gpio/esp32_gpio.h
+@@ -44,8 +44,20 @@ typedef struct Esp32GpioState {
+     /* IO_MUX state */
+     uint32_t iomux_regs[ESP_GPIO_MAX_PINS];
+     uint32_t num_gpios;
++
++    /*
++     * Board hooks (optional): the board learns when output levels change (pins 0..31) and
++     * can drive inputs itself (a button, a chip select read back), overriding the loopback.
++     */
++    void (*out_changed)(void *opaque, uint32_t old_out, uint32_t new_out);
++    void *out_opaque;
++    uint32_t in_force_mask, in_force_level;
+ } Esp32GpioState;
+ 
++/* ESP32 (classic) GPIO register offsets, for boards that need outputs and inputs */
++void esp32_gpio_use_esp32_regs(Esp32GpioState *s);
++void esp32_gpio_force_input(Esp32GpioState *s, int pin, bool driven, bool level);
++
+ typedef struct Esp32GpioClass {
+     SysBusDeviceClass parent_class;
+ } Esp32GpioClass;
 diff --git a/include/hw/gpio/esp32s3_gpio.h b/include/hw/gpio/esp32s3_gpio.h
 index 7d6bb4b..2616507 100644
 --- a/include/hw/gpio/esp32s3_gpio.h
@@ -7023,6 +8715,43 @@ index 0000000..26f8b11
 +
 +#define AXS5106L_INT "int"
 +#define AXS5106L_RST "rst"
+diff --git a/include/hw/misc/esp32_dport.h b/include/hw/misc/esp32_dport.h
+index 3dfc0ab..dad306e 100644
+--- a/include/hw/misc/esp32_dport.h
++++ b/include/hw/misc/esp32_dport.h
+@@ -66,6 +66,7 @@ typedef struct Esp32DportState {
+     qemu_irq cache_ill_irq;
+     qemu_irq flash_enc_en_gpio;
+     qemu_irq flash_dec_en_gpio;
++    qemu_irq perip_rst[32];     /* one line per PERIP_RST_EN bit, high while the bit is set */
+ 
+     bool appcpu_reset_state;
+     bool appcpu_stall_state;
+@@ -74,6 +75,7 @@ typedef struct Esp32DportState {
+     uint32_t cpuperiod_sel;
+     uint32_t cache_ill_trap_en_reg;
+     uint32_t slave_spi_config_reg;
++    uint32_t perip_rst_en_reg;
+ 
+ } Esp32DportState;
+ 
+@@ -85,6 +87,7 @@ void esp32_dport_clear_ill_trap_state(Esp32DportState* s);
+ #define ESP32_DPORT_CACHE_ILL_IRQ_GPIO  "cache-ill-irq"
+ #define ESP32_DPORT_FLASH_ENC_EN_GPIO   "flash-enc-en"
+ #define ESP32_DPORT_FLASH_DEC_EN_GPIO   "flash-dec-en"
++#define ESP32_DPORT_PERIP_RST_GPIO      "perip-rst"
+ 
+ 
+ REG32(DPORT_APPCPU_RESET, 0x2c)
+@@ -123,6 +126,8 @@ REG32(DPORT_APP_CACHE_CTRL1, 0x5C)
+     FIELD(DPORT_APP_CACHE_CTRL1, MASK_IRAM1, 1, 1)
+     FIELD(DPORT_APP_CACHE_CTRL1, MASK_IRAM0, 0, 1)
+ 
++REG32(DPORT_PERIP_RST_EN, 0xC4)
++
+ REG32(DPORT_SLAVE_SPI_CONFIG, 0xC8)
+     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_ENCRYPT_ENABLE, 8, 1)
+     FIELD(DPORT_SLAVE_SPI_CONFIG, SLAVE_SPI_DECRYPT_ENABLE, 12, 1)
 diff --git a/include/hw/misc/esp32s3_ledc.h b/include/hw/misc/esp32s3_ledc.h
 new file mode 100644
 index 0000000..5491964
@@ -7242,6 +8971,72 @@ index 0000000..8dc9abb
 +} QMI8658State;
 +
 +void qmi8658_set_motion(QMI8658State *s, const double accel_g[3], const double gyro_dps[3]);
+diff --git a/include/hw/ssi/esp32_gpspi.h b/include/hw/ssi/esp32_gpspi.h
+new file mode 100644
+index 0000000..028a845
+--- /dev/null
++++ b/include/hw/ssi/esp32_gpspi.h
+@@ -0,0 +1,60 @@
++/*
++ * ESP32 (classic) general purpose SPI master (SPI2/HSPI, SPI3/VSPI) with its DMA
++ *
++ * Unlike esp32_spi.c, which serves the flash on SPI0/SPI1, this model runs user
++ * transactions the way the ESP-IDF spi_master driver programs them: command,
++ * address, dummy and data phases, full or half duplex, data from W0..W15 or from
++ * the peripheral's own DMA (lldesc_t chains in DRAM), the duration given by the
++ * clock register, then trans_done and the interrupt.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 or
++ * (at your option) any later version.
++ */
++#pragma once
++
++#include "hw/sysbus.h"
++#include "qemu/timer.h"
++#include "exec/memory.h"
++
++#define TYPE_ESP32_GPSPI "esp32.gpspi"
++#define ESP32_GPSPI(obj) OBJECT_CHECK(Esp32GpspiState, (obj), TYPE_ESP32_GPSPI)
++
++#define ESP32_GPSPI_REGS_SIZE   0x1000
++#define ESP32_GPSPI_BUF_SIZE    64
++#define ESP32_GPSPI_MAX_BYTES   (1 << 21)   /* 2^24 bits, the width of the length registers */
++
++/* Devices on the board, wired by the board itself (same contract as esp32s3_gpspi) */
++typedef struct Esp32GpspiPeer {
++    /* Hardware chip select `cs` of host `host` (2 or 3): active/inactive */
++    void (*cs)(void *opaque, int host, int cs, bool active);
++    /* Bytes clocked out on MOSI (MSB first); `rx` receives MISO (may be NULL). cs is -1 when every
++       hardware CS is disabled (CS driven as a GPIO by the software) */
++    void (*transfer)(void *opaque, int host, int cs, const uint8_t *tx, uint8_t *rx, size_t len);
++    /* Half-duplex read phase: `dummy` clock cycles, then `len` bytes */
++    void (*read)(void *opaque, int host, int cs, uint32_t dummy, uint8_t *rx, size_t len, uint64_t hz);
++    /* SCL frequency of the transaction about to run */
++    void (*clock)(void *opaque, int host, int cs, uint64_t hz);
++    void *opaque;
++} Esp32GpspiPeer;
++
++typedef struct Esp32GpspiState {
++    SysBusDevice parent_obj;
++    MemoryRegion iomem;
++    qemu_irq irq;
++    QEMUTimer *done_timer;
++
++    uint32_t host;          /* 2 (HSPI) or 3 (VSPI) */
++    const Esp32GpspiPeer *peer;
++    AddressSpace *dma_as;   /* where the descriptors and buffers live */
++
++    uint32_t regs[ESP32_GPSPI_REGS_SIZE / 4];
++    uint8_t *tx_buf;
++    uint8_t *rx_buf;
++    int active_cs;
++    bool busy;
++    bool out_armed, in_armed;   /* DMA_OUT_LINK / DMA_IN_LINK started for the next transaction */
++    uint32_t out_link, in_link; /* first descriptor */
++} Esp32GpspiState;
++
++void esp32_gpspi_set_peer(Esp32GpspiState *s, const Esp32GpspiPeer *peer);
 diff --git a/include/hw/ssi/esp32s3_gpspi.h b/include/hw/ssi/esp32s3_gpspi.h
 new file mode 100644
 index 0000000..3e48ecb
@@ -7306,6 +9101,18 @@ index 0000000..3e48ecb
 +} ESP32S3GpspiState;
 +
 +void esp32s3_gpspi_set_peer(ESP32S3GpspiState *s, const ESP32S3GpspiPeer *peer);
+diff --git a/include/hw/timer/esp32_timg.h b/include/hw/timer/esp32_timg.h
+index dbf554a..f352d6f 100644
+--- a/include/hw/timer/esp32_timg.h
++++ b/include/hw/timer/esp32_timg.h
+@@ -63,6 +63,7 @@ typedef struct Esp32TimgWdtState {
+     int timeout[ESP32_TIMG_WDT_STAGE_COUNT];
+     uint32_t count_base;
+     uint64_t ns_base;
++    uint64_t deadline_ns;       /* when the current stage expires (virtual clock) */
+     int cur_stage;
+     uint32_t protect_reg;
+     QEMUTimer stage_timer;
 diff --git a/target/xtensa/translate_tie_esp32s3.c b/target/xtensa/translate_tie_esp32s3.c
 index fe1e76d..6214a3f 100644
 --- a/target/xtensa/translate_tie_esp32s3.c
@@ -9427,6 +11234,130 @@ index fe1e76d..6214a3f 100644
      },
  };
  
+diff --git a/ui/cocoa.m b/ui/cocoa.m
+index dd88115..63ec139 100644
+--- a/ui/cocoa.m
++++ b/ui/cocoa.m
+@@ -100,6 +100,14 @@ static void cocoa_switch(DisplayChangeListener *dcl,
+ static bool swap_opt_cmd;
+ 
+ static CGInterpolationQuality zoom_interpolation = kCGInterpolationNone;
++/*
++ * ESP32S3_WINDOW_INCH=D: la finestra si apre grande quanto il display vero (diagonale D pollici),
++ * misurata sullo schermo del Mac in millimetri; View > Real Size (Cmd-0) la riporta li'.
++ */
++static double real_diag_mm;
++static int real_panel_w, real_panel_h;  /* ESP32S3_WINDOW_PANEL=LxA: il display dentro la finestra
++                                           (senza cornice), in pixel della finestra; se manca, tutta */
++static int real_w, real_h;          /* superficie per cui la misura vera e' gia' stata data */
+ static NSTextField *pauseLabel;
+ 
+ static bool allow_events;
+@@ -330,6 +338,7 @@ - (void) notifyMouseModeChange;
+ - (BOOL) isMouseGrabbed;
+ - (QEMUScreen) gscreen;
+ - (void) raiseAllKeys;
++- (void) applyRealSize;
+ @end
+ 
+ QemuCocoaView *cocoaView;
+@@ -619,11 +628,46 @@ - (NSSize) screenSafeAreaSize
+     return size;
+ }
+ 
++/* contenuto della finestra in punti perche' il display misuri real_diag_mm sullo schermo del Mac */
++- (NSSize) realSize
++{
++    NSScreen *s = [[self window] screen] ? [[self window] screen] : [NSScreen mainScreen];
++    CGDirectDisplayID did = [[[s deviceDescription] objectForKey:@"NSScreenNumber"] unsignedIntValue];
++    CGSize mm = CGDisplayScreenSize(did);
++    const double ppm = mm.width > 0 ? [s frame].size.width / mm.width : 72.0 / 25.4;
++    /* la diagonale vera e' quella del display; cornice e righe sotto crescono con lui */
++    const double d = real_panel_w > 0 ? hypot(real_panel_w, real_panel_h) : hypot(screen.width, screen.height);
++    const double k = real_diag_mm * ppm / d;      /* punti per pixel della finestra */
++    return NSMakeSize(screen.width * k, screen.height * k);
++}
++
++- (void) applyRealSize
++{
++    if (real_diag_mm <= 0 || screen.width <= 0 ||
++        !([[self window] styleMask] & NSWindowStyleMaskResizable) ||
++        ([[self window] styleMask] & NSWindowStyleMaskFullScreen)) {
++        return;
++    }
++    [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
++    const NSSize want = [self realSize];
++    [[self window] setContentSize:want];
++    const NSSize got = [[[self window] contentView] frame].size;
++    fprintf(stderr, "finestra: %dx%d pixel (display %dx%d) a %.2f\" sullo schermo: %.1fx%.1f punti\n",
++            screen.width, screen.height, real_panel_w, real_panel_h, real_diag_mm / 25.4, got.width, got.height);
++    real_w = screen.width;
++    real_h = screen.height;
++}
++
+ - (void) resizeWindow
+ {
+     [[self window] setContentAspectRatio:NSMakeSize(screen.width, screen.height)];
+ 
+-    if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
++    if (real_diag_mm > 0 && (real_w != screen.width || real_h != screen.height) &&
++        ([[self window] styleMask] & NSWindowStyleMaskResizable) &&
++        !([[self window] styleMask] & NSWindowStyleMaskFullScreen)) {
++        [self applyRealSize];
++        [[self window] center];
++    } else if (!([[self window] styleMask] & NSWindowStyleMaskResizable)) {
+         [[self window] setContentSize:NSMakeSize(screen.width, screen.height)];
+         [[self window] center];
+     } else if ([[self window] styleMask] & NSWindowStyleMaskFullScreen) {
+@@ -1259,6 +1303,7 @@ @interface QemuCocoaAppController : NSObject
+ - (void)doToggleFullScreen:(id)sender;
+ - (void)showQEMUDoc:(id)sender;
+ - (void)zoomToFit:(id) sender;
++- (void)realSize:(id) sender;
+ - (void)displayConsole:(id)sender;
+ - (void)pauseQEMU:(id)sender;
+ - (void)resumeQEMU:(id)sender;
+@@ -1482,6 +1527,12 @@ - (void)zoomToFit:(id) sender
+     [cocoaView resizeWindow];
+ }
+ 
++/* View > Real Size: di nuovo grande quanto il display vero (ESP32S3_WINDOW_INCH) */
++- (void)realSize:(id) sender
++{
++    [cocoaView applyRealSize];
++}
++
+ - (void)toggleZoomInterpolation:(id) sender
+ {
+     if (zoom_interpolation == kCGInterpolationNone) {
+@@ -1760,6 +1811,9 @@ static void create_initial_menus(void)
+     menuItem = [[[NSMenuItem alloc] initWithTitle:@"Zoom Interpolation" action:@selector(toggleZoomInterpolation:) keyEquivalent:@""] autorelease];
+     [menuItem setState: zoom_interpolation == kCGInterpolationLow ? NSControlStateValueOn : NSControlStateValueOff];
+     [menu addItem: menuItem];
++    if (real_diag_mm > 0) {
++        [menu addItem: [[[NSMenuItem alloc] initWithTitle:@"Real Size" action:@selector(realSize:) keyEquivalent:@"0"] autorelease]];
++    }
+     menuItem = [[[NSMenuItem alloc] initWithTitle:@"View" action:nil keyEquivalent:@""] autorelease];
+     [menuItem setSubmenu:menu];
+     [[NSApp mainMenu] addItem:menuItem];
+@@ -2165,6 +2219,17 @@ static void cocoa_display_init(DisplayState *ds, DisplayOptions *opts)
+         zoom_interpolation = kCGInterpolationLow;
+     }
+ 
++    if (getenv("ESP32S3_WINDOW_INCH")) {
++        real_diag_mm = atof(getenv("ESP32S3_WINDOW_INCH")) * 25.4;
++        if (getenv("ESP32S3_WINDOW_PANEL") &&
++            sscanf(getenv("ESP32S3_WINDOW_PANEL"), "%dx%d", &real_panel_w, &real_panel_h) != 2) {
++            real_panel_w = real_panel_h = 0;
++        }
++        if (real_diag_mm > 0) {
++            [cocoaView window].styleMask |= NSWindowStyleMaskResizable;
++        }
++    }
++
+     create_initial_menus();
+     /*
+      * Create the menu entries which depend on QEMU state (for consoles
 diff --git a/util/qemu-timer.c b/util/qemu-timer.c
 index ffe9a3c..4e43b6d 100644
 --- a/util/qemu-timer.c

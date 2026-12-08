@@ -24,14 +24,20 @@
 #include "storage.h"
 #include "runloop.h"
 #include "apps.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define M 8
 #define ROW_Y0 48.0f
 #define ROW_H 44.0f
 #define ROW_GAP 4.0f
+#if NUCLEO_FULL
 #define MAX_ENTRIES 400
+#else
+#define MAX_ENTRIES 128         /* senza PSRAM: fino a 14 KB di RAM interna, solo se la cartella e' cosi' grande */
+#endif
+#define FIRST_ENTRIES 16        /* la lista parte da qui e raddoppia quando serve */
 #define PATH_MAX_LEN 200
 
 typedef struct {
@@ -41,11 +47,13 @@ typedef struct {
     uint32_t mtime;
 } entry_t;
 
+enum { ERR_NONE, ERR_READ, ERR_MEMORY };
+
 typedef struct {
     char path[PATH_MAX_LEN];
     entry_t *e;
     int n;
-    bool error;
+    int error;
     uint32_t seq;
 } listing_t;
 
@@ -56,7 +64,10 @@ static struct {
     char path[PATH_MAX_LEN];        /* relativo alla scheda: "" e' la radice */
     entry_t *e;
     int n;
-    bool loading, error;
+    bool loading;
+    int error;                      /* ERR_*: non si riprova da soli, solo riaprendo o cambiando cartella */
+    bool keep_path;                 /* alla riapertura si torna nella cartella di prima */
+    char play[PATH_MAX_LEN + 110];  /* brano da far partire alla chiusura, quando la lista e' liberata */
     uint32_t seq;                   /* richiesta in corso: le risposte vecchie si buttano */
     float scroll_stack[8];
     int depth;
@@ -141,20 +152,34 @@ static void list_job(void *data)
     listing_t *l = *(listing_t **) data;
     char full[PATH_MAX_LEN + 8];
     snprintf(full, sizeof(full), "%s%s", SD_ROOT, l->path);
-    l->e = heap_caps_calloc(MAX_ENTRIES, sizeof(entry_t), MALLOC_CAP_SPIRAM);
-    DIR *d = l->e ? opendir(full[0] ? full : "/") : NULL;
+    DIR *d = opendir(full[0] ? full : "/");
     if (!d) {
-        l->error = true;
+        l->error = ERR_READ;
     } else {
         struct dirent *de;
+        int cap = 0;
         while ((de = readdir(d)) && l->n < MAX_ENTRIES) {
             /* niente file nascosti ne' cartelle di sistema */
             if (de->d_name[0] == '.' || !strcmp(de->d_name, "System Volume Information")) {
                 continue;
             }
+            if (l->n == cap) {
+                /* la lista cresce con la cartella: senza PSRAM, con un brano che suona, restano
+                   pochi KB e nessun blocco da 14 KB */
+                const int nc = cap ? (2 * cap < MAX_ENTRIES ? 2 * cap : MAX_ENTRIES) : FIRST_ENTRIES;
+                entry_t *ne = heap_caps_realloc_prefer(l->e, nc * sizeof(entry_t), 2, MALLOC_CAP_SPIRAM,
+                                                       MALLOC_CAP_8BIT);
+                if (!ne) {
+                    l->error = ERR_MEMORY;
+                    break;
+                }
+                l->e = ne;
+                cap = nc;
+            }
             entry_t *e = &l->e[l->n];
             snprintf(e->name, sizeof(e->name), "%.95s", de->d_name);
             e->dir = de->d_type == DT_DIR;
+            e->size = e->mtime = 0;
             char fp[PATH_MAX_LEN + 380];
             snprintf(fp, sizeof(fp), "%.207s/%.255s", full, de->d_name);
             struct stat st;
@@ -166,7 +191,13 @@ static void list_job(void *data)
             l->n++;
         }
         closedir(d);
-        qsort(l->e, l->n, sizeof(entry_t), cmp_entry);
+        if (l->error) {
+            heap_caps_free(l->e);
+            l->e = NULL;
+            l->n = 0;
+        } else if (l->n) {
+            qsort(l->e, l->n, sizeof(entry_t), cmp_entry);
+        }
     }
     if (!rl_main_async(apply_listing, &l, sizeof(l))) {
         heap_caps_free(l->e);
@@ -187,7 +218,7 @@ static void load(void)
     if (!rl_async(QOS_UTILITY, list_job, &l, sizeof(l))) {
         free(l);
         F.loading = false;
-        F.error = true;
+        F.error = ERR_READ;
     }
 }
 
@@ -278,7 +309,7 @@ static void files_draw(float ox, float oy)
         small = "";
     } else if (F.error) {
         big = "ERROR";
-        small = "Cannot read this folder";
+        small = F.error == ERR_MEMORY ? "Not enough free memory" : "Cannot read this folder";
     } else if (!F.n) {
         big = "EMPTY";
         small = F.depth ? "This folder is empty" : "The card is empty";
@@ -347,10 +378,11 @@ static void files_draw(float ox, float oy)
 
 static void files_open(void)
 {
-    if (!F.e) {
+    if (!F.keep_path) {
         F.path[0] = 0;
         F.depth = 0;
     }
+    F.error = ERR_NONE;
     const float keep = F.list.pos;
     scroller_init(&F.list, 0, 0);
     F.list.pos = keep;
@@ -371,13 +403,28 @@ static void files_open(void)
 static void files_close(void)
 {
     F.g = G_NONE;
+    F.keep_path = F.e != NULL;
+#if !NUCLEO_FULL
+    /* senza PSRAM la lista non resta in memoria ad app chiusa: un brano che parte dopo vuole
+       28 KB contigui per il decoder MP3. Alla riapertura si rilegge la stessa cartella */
+    heap_caps_free(F.e);
+    F.e = NULL;
+    F.n = 0;
+    F.loading = false;
+    F.seq++;                        /* una lettura ancora in corso si butta */
+#endif
+    if (F.play[0]) {
+        media_play_path(F.play);
+        F.play[0] = 0;
+    }
 }
 
 static void files_frame(float now, float dt)
 {
     F.now = now;
     /* la scheda e' cambiata (sincronizzazione) o e' appena pronta: si rilegge */
-    if (F.lib_ver != media_library_version() || (!F.e && !F.loading && storage_state() == SD_READY)) {
+    if (F.lib_ver != media_library_version() ||
+        (!F.e && !F.loading && !F.error && storage_state() == SD_READY)) {
         F.lib_ver = media_library_version();
         load();
     }
@@ -413,15 +460,18 @@ static void open_entry(int i)
     int kind = -1;
     const bool in_lib = media_find(full, &kind) >= 0;
     if (k == K_MUSIC && in_lib && kind == 0) {
-        media_play_path(full);
+        /* parte quando File si chiude (il frame dopo): prima si libera la lista */
+        snprintf(F.play, sizeof(F.play), "%s", full);
         music_show_player();
         ui_switch_app(&app_music);
+#if NUCLEO_FULL
     } else if (k == K_VIDEO && in_lib && kind == 1) {
         video_open_path(full);
         ui_switch_app(&app_video);
     } else if (k == K_PHOTO && in_lib && kind == 2) {
         photos_open_path(full);
         ui_switch_app(&app_photos);
+#endif
     } else {
         /* fuori dalle cartelle della libreria, o un altro tipo: si aprono i dettagli */
         F.info = F.info == i ? -1 : i;

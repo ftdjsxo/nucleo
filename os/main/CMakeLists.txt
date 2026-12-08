@@ -1,14 +1,38 @@
+# Sorgenti per scheda:
+# - ESP32-S3 (Waveshare 1.47"): driver bare-metal del JD9853 e kernel vettoriali PIE.
+# - ESP32 (WROOM-32) + ILI9341: driver SPI di ESP-IDF, codice scalare, versione leggera (niente
+#   PSRAM: niente Video, Photos, Spotify, Sync). -D NUCLEO_LITE=1 da' la versione leggera anche
+#   sull'S3, per provarla nell'emulatore (con -D NUCLEO_GLASS_240=1 -D NUCLEO_NO_PIE=1).
+set(srcs "main.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
+         "autopilot.c" "vsync.c" "runloop.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c")
+if(IDF_TARGET STREQUAL "esp32")
+    list(APPEND srcs "lcd_ili9341.c")
+    set(nucleo_lite TRUE)
+else()
+    list(APPEND srcs "lcd.c" "pie.S")
+    set(nucleo_lite FALSE)
+    if(NUCLEO_LITE)
+        set(nucleo_lite TRUE)
+    endif()
+endif()
+if(nucleo_lite)
+    list(APPEND srcs "lite.c")
+else()
+    list(APPEND srcs "mp4.c" "video.c" "gallery.c" "net.c" "sync.c" "syncui.c" "spotify.c" "spotapp.c" "speaker.c"
+                     "${CMAKE_CURRENT_BINARY_DIR}/web_assets.c")
+endif()
+
 idf_component_register(
-    SRCS "main.c" "lcd.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "autopilot.c" "vsync.c" "runloop.c" "pie.S" "audio.c" "storage.c" "media.c" "mp4.c" "music.c" "video.c" "gallery.c" "files.c" "net.c" "sync.c" "syncui.c" "spotify.c" "spotapp.c" "speaker.c" "lock.c"
-         "${CMAKE_CURRENT_BINARY_DIR}/web_assets.c"
+    SRCS ${srcs}
     INCLUDE_DIRS "."
-    REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_i2s esp_driver_sdmmc fatfs sdmmc vfs esp_driver_i2c esp_driver_tsens esp_adc esp_timer hal soc esp_hw_support
+    REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_i2s esp_driver_sdmmc esp_driver_sdspi esp_driver_spi fatfs sdmmc vfs
+             esp_driver_i2c esp_driver_tsens esp_adc esp_timer hal soc esp_hw_support esp_rom
              esp_event esp_netif esp_wifi esp_eth esp_http_server nvs_flash esp_http_client esp-tls mbedtls json
 )
 
 # Webapp della sincronizzazione: ogni file di os/web compresso con gzip e messo in flash,
 # con una tabella percorso -> dati (web_assets.c). I file nuovi si vedono alla build dopo.
-if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+if(NOT CMAKE_BUILD_EARLY_EXPANSION AND NOT nucleo_lite)
 idf_build_get_property(python PYTHON)
 set(WEB_DIR "${CMAKE_CURRENT_LIST_DIR}/../web")
 file(GLOB_RECURSE WEB_FILES CONFIGURE_DEPENDS RELATIVE "${WEB_DIR}" "${WEB_DIR}/*")
@@ -52,6 +76,19 @@ endif()
 # Spotify contro tools/spotsim.py invece dei server veri: -D NUCLEO_SPOTIFY_MOCK=http://10.0.2.2:8099
 if(NUCLEO_SPOTIFY_MOCK)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SPOTIFY_MOCK="${NUCLEO_SPOTIFY_MOCK}")
+endif()
+# Misura della RAM che chiede il Wi-Fi sulla versione leggera (prova, non per l'uso)
+if(NUCLEO_WIFI_PROBE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_WIFI_PROBE=1)
+endif()
+if(NUCLEO_LITE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_LITE=1)
+endif()
+if(NUCLEO_GLASS_240)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_GLASS_240=1)
+endif()
+if(NUCLEO_NO_PIE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_NO_PIE=1)
 endif()
 if(NUCLEO_DIRTY_LOG)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_DIRTY_LOG=1)

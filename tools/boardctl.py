@@ -2,7 +2,8 @@
 """
 Control an emulated Waveshare ESP32-S3 1.47" board through QMP.
 
-  boardctl.py SOCKET touch X Y [HOLD_MS]     finger on panel pixel (X, Y) of the 172x320 glass
+  boardctl.py SOCKET touch X Y [HOLD_MS]     finger on panel pixel (X, Y) of the glass (172x320, or 240x320 with
+                                            --glass 240 and on the ESP32 + ILI9341)
   boardctl.py SOCKET swipe X0 Y0 X1 Y1 [MS]  drag the finger
   boardctl.py SOCKET doubletap X Y          two quick taps (one connection: real timing)
   boardctl.py SOCKET boot [HOLD_MS]          press the BOOT button
@@ -55,6 +56,28 @@ class Qmp:
         return r.get("return")
 
 
+def use_panel_geometry(q):
+    """Geometria letta dal pannello: vetro 172, 240 (--glass 240 o ESP32 + ILI9341) e striscia di
+    stato sotto il display (40 px sulle schede S3, nessuna sulla ESP32 + ILI9341)"""
+    global LCD_W, LCD_H, OVERLAY, SURF_W, SURF_H
+
+    def prop(name):
+        try:
+            return int(q.cmd("qom-get", path="/machine/lcd", property=name))
+        except (RuntimeError, ValueError, TypeError):
+            return None
+
+    w, h, ov = prop("width"), prop("height"), prop("overlay-height")
+    if w:
+        LCD_W = w
+    if h:
+        LCD_H = h
+    if ov is not None:
+        OVERLAY = ov
+    SURF_W = LCD_W * SCALE + 2 * BEZEL
+    SURF_H = LCD_H * SCALE + 2 * BEZEL + OVERLAY
+
+
 def abs_events(x, y):
     sx = BEZEL + x * SCALE + SCALE // 2
     sy = BEZEL + y * SCALE + SCALE // 2
@@ -77,6 +100,7 @@ def main():
         print(__doc__)
         sys.exit(1)
     q = Qmp(sys.argv[1])
+    use_panel_geometry(q)
     op, a = sys.argv[2], sys.argv[3:]
 
     if op == "touch":

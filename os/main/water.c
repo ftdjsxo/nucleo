@@ -23,18 +23,49 @@
 #include "freertos/semphr.h"
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
+#include "esp_log.h"
 #include "fastmath.h"
 #include "motion.h"
 #include "font.h"
 #include "apps.h"
 #include "runloop.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
-#define SW (W / 2)
-#define SH (H / 2)
+#define W LCD_W
+#define H LCD_H
+/*
+ * Lato della cella in pixel: 2 con la PSRAM. Senza, si sceglie all'apertura: 4 (tre buffer da 10 KB
+ * invece che da 39) se la RAM interna basta; se no 5 (6,6 KB) o 8 (2,7 KB), come quando Music suona
+ * e i suoi buffer lasciano meno di 30 KB. Le onde sono piu' grezze ma ci sono.
+ */
+#if NUCLEO_FULL
+#define CS 2
+#define SW (W / CS)
+#define SH (H / CS)
 #define ST (SW + 2)                 /* bordo di una cella a zero tutto intorno */
 #define CELLS (ST * (SH + 2))
+#else
+/* solo i lati che dividono il vetro senza avanzi (240x320: tutti; 172x320: solo 4) */
+static const uint8_t CS_TRY[] = {
+    4,
+#if LCD_W % 5 == 0 && LCD_H % 5 == 0
+    5,
+#endif
+#if LCD_W % 8 == 0 && LCD_H % 8 == 0
+    8,
+#endif
+};
+_Static_assert(LCD_W % 4 == 0 && LCD_H % 4 == 0, "celle di 4 pixel senza avanzi");
+static struct {
+    int cs, sw, sh, st, cells;
+    uint16_t bt[LCD_W / 4];         /* celle grandi: per blocco di 4 px, cella a sinistra << 8 | peso */
+} G;
+#define CS (G.cs)
+#define SW (G.sw)
+#define SH (G.sh)
+#define ST (G.st)
+#define CELLS (G.cells)
+#endif
 #define CALM 3                      /* sotto questa altezza la superficie e' ferma */
 #define REFRACT 6                   /* spostamento = pendenza >> REFRACT */
 #define SHINE 4                     /* luce = pendenza >> SHINE */
@@ -81,7 +112,7 @@ static struct {
 static void drop_apply(const drop_t *dp)
 {
     int16_t *h = S.buf[S.cur];
-    const float cx = dp->x * 0.5f, cy = dp->y * 0.5f, r = dp->r * 0.5f;
+    const float cx = dp->x / CS, cy = dp->y / CS, r = dp->r / CS < 1.5f ? 1.5f : dp->r / CS;
     const int x0 = (int) ffloor(cx - r), x1 = (int) fceil(cx + r);
     const int y0 = (int) ffloor(cy - r), y1 = (int) fceil(cy + r);
     for (int j = y0; j <= y1; j++) {
@@ -249,6 +280,164 @@ static inline uint16_t shade(uint16_t v, uint32_t k, uint32_t add)
     return bswap((uint16_t) (o | (o >> 16)));
 }
 
+#if !NUCLEO_FULL
+/*
+ * Versione senza PSRAM: celle di cs x cs pixel, una riga alla volta. La luce si calcola dalla foto in
+ * flash (ordine del pannello), senza la copia nell'ordine nativo. Con cs costante (4, il caso
+ * normale) il compilatore ne fa una versione apposta: copie di 8 byte e divisione con uno shift.
+ */
+static inline __attribute__((always_inline)) void raster_cells(const int cs, uint16_t *buf, int stride, int bx0,
+                                                               int by0, int x0, int y0, int x1, int y1)
+{
+    const int16_t *h = S.buf[S.cur];
+    const uint16_t *be = S.ph;
+    uint16_t l0[W];
+    for (int y = y0; y < y1; y++) {
+        const int py = y - S.oy;
+        if (py < 0 || py >= H) {
+            continue;
+        }
+        const int16_t *r = h + (py / cs + 1) * ST + 1;
+        const uint16_t *p0 = be + py * W;
+        for (int ci = 0; ci < SW; ci++) {
+            const int gx = r[ci - 1] - r[ci + 1];
+            const int gy = r[ci - ST] - r[ci + ST];
+            const int px = ci * cs;
+            if ((gx | gy) == 0) {
+                memcpy(&l0[px], &p0[px], cs * 2);
+                continue;
+            }
+            int qx = px + (gx >> REFRACT), qy = py + (gy >> REFRACT);
+            qx = qx < 0 ? 0 : (qx > W - cs ? W - cs : qx);
+            qy = qy < 0 ? 0 : (qy > H - 1 ? H - 1 : qy);
+            const uint16_t *q = be + qy * W + qx;
+            int a = (gx + gy) >> SHINE;
+            if (a == 0) {
+                memcpy(&l0[px], q, cs * 2);
+                continue;
+            }
+            a = a > 20 ? 20 : (a < -14 ? -14 : a);
+            const uint32_t k = a > 0 ? 32 - a : 32 + a;
+            const uint32_t add = a > 0 ? MASK * (uint32_t) a : 0;
+            for (int i = 0; i < cs; i++) {
+                l0[px + i] = shade(bswap(q[i]), k, add);
+            }
+        }
+        put_row(buf + (y - by0) * stride - bx0, l0, x0, x1);
+    }
+}
+
+/*
+ * Celle grandi (5 o 8 px, quando la RAM non basta per le 4): a pendenza costante per cella si
+ * vedrebbero quadretti da 8. La superficie si disegna invece a blocchi di 4x4 px, come nel modo
+ * normale: la pendenza di ogni blocco si interpola fra i centri delle celle, una volta per gruppo
+ * di 4 righe, e il ciclo sui pixel e' quello delle celle da 4. Stesso costo, stesso aspetto.
+ */
+static bool IRAM_ATTR smooth_group(int g, int *gbx, int *gby)
+{
+    const int cs = G.cs, sw = G.sw, sh = G.sh, st = G.st;
+    const int16_t *h = S.buf[S.cur];
+    /* centro del gruppo in unita' di cella rispetto ai centri, in 1/256: due righe di celle e peso */
+    const int u = (2 * (g * 4 + 2)) * 128 / cs - 128;
+    int c0 = u < 0 ? 0 : u >> 8, c1 = c0 + 1;
+    const int t = u < 0 ? 0 : u & 255;
+    c1 = c1 > sh - 1 ? sh - 1 : c1;
+    const int16_t *r0 = h + (c0 + 1) * st + 1, *r1 = h + (c1 + 1) * st + 1;
+    int gxa[W / 4], gya[W / 4];
+    int any = 0;
+    for (int ci = 0; ci < sw; ci++) {
+        const int gx0 = r0[ci - 1] - r0[ci + 1], gy0 = r0[ci - st] - r0[ci + st];
+        const int gx1 = r1[ci - 1] - r1[ci + 1], gy1 = r1[ci - st] - r1[ci + st];
+        gxa[ci] = gx0 + (((gx1 - gx0) * t) >> 8);
+        gya[ci] = gy0 + (((gy1 - gy0) * t) >> 8);
+        any |= gxa[ci] | gya[ci];
+    }
+    if (!any) {
+        return false;
+    }
+    for (int bk = 0; bk < W / 4; bk++) {
+        const int ca = G.bt[bk] >> 8, w = G.bt[bk] & 255;
+        const int cb = ca + 1 < sw ? ca + 1 : ca;
+        gbx[bk] = gxa[ca] + (((gxa[cb] - gxa[ca]) * w) >> 8);
+        gby[bk] = gya[ca] + (((gya[cb] - gya[ca]) * w) >> 8);
+    }
+    return true;
+}
+
+static void IRAM_ATTR raster_smooth(uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1, int y1)
+{
+    const uint16_t *be = S.ph;
+    uint16_t l0[W];
+    int gbx[W / 4], gby[W / 4];
+    const int pa = x0 - S.ox < 0 ? 0 : x0 - S.ox, pb = x1 - S.ox > W ? W : x1 - S.ox;
+    if (pa >= pb) {
+        return;
+    }
+    const int ba = pa >> 2, bb = (pb + 3) >> 2;
+    int group = -1;
+    bool live = false;
+    for (int y = y0; y < y1; y++) {
+        const int py = y - S.oy;
+        if (py < 0 || py >= H) {
+            continue;
+        }
+        if (py >> 2 != group) {
+            group = py >> 2;
+            live = smooth_group(group, gbx, gby);
+        }
+        const uint16_t *p0 = be + py * W;
+        if (!live) {
+            put_row(buf + (y - by0) * stride - bx0, p0, x0, x1);
+            continue;
+        }
+        for (int bk = ba; bk < bb; bk++) {
+            const int gx = gbx[bk], gy = gby[bk];
+            const int px = bk * 4;
+            if ((gx | gy) == 0) {
+                memcpy(&l0[px], &p0[px], 8);
+                continue;
+            }
+            int qx = px + (gx >> REFRACT), qy = py + (gy >> REFRACT);
+            qx = qx < 0 ? 0 : (qx > W - 4 ? W - 4 : qx);
+            qy = qy < 0 ? 0 : (qy > H - 1 ? H - 1 : qy);
+            const uint16_t *q = be + qy * W + qx;
+            int a = (gx + gy) >> SHINE;
+            if (a == 0) {
+                memcpy(&l0[px], q, 8);
+                continue;
+            }
+            a = a > 20 ? 20 : (a < -14 ? -14 : a);
+            const uint32_t k = a > 0 ? 32 - a : 32 + a;
+            const uint32_t add = a > 0 ? MASK * (uint32_t) a : 0;
+            for (int i = 0; i < 4; i++) {
+                l0[px + i] = shade(bswap(q[i]), k, add);
+            }
+        }
+        put_row(buf + (y - by0) * stride - bx0, l0, x0, x1);
+    }
+}
+
+/* Per ogni blocco di 4 px: la cella il cui centro sta a sinistra del centro del blocco e il peso
+   della successiva, in 1/256 */
+static void bt_init(void)
+{
+    for (int bk = 0; bk < W / 4; bk++) {
+        const int v = (2 * (bk * 4 + 2)) * 128 / G.cs - 128;
+        G.bt[bk] = (uint16_t) (v < 0 ? 0 : (((v >> 8) << 8) | (v & 255)));
+    }
+}
+
+static void IRAM_ATTR water_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+                                   int y1)
+{
+    (void) ctx;
+    if (G.cs == 4) {
+        raster_cells(4, buf, stride, bx0, by0, x0, y0, x1, y1);
+    } else {
+        raster_smooth(buf, stride, bx0, by0, x0, y0, x1, y1);
+    }
+}
+#else
 /*
  * Foto vista attraverso l'acqua. Una cella copre 2x2 pixel: pendenza,
  * spostamento e luce si calcolano una volta per cella e servono due righe.
@@ -322,22 +511,65 @@ static void IRAM_ATTR water_raster(void *ctx, uint16_t *buf, int stride, int bx0
         }
     }
 }
+#endif
 
 /* ---------------------------------------------------------------- app */
+
+static void bufs_free(void)
+{
+    for (int k = 0; k < 3; k++) {
+        heap_caps_free(S.buf[k]);
+        S.buf[k] = NULL;
+    }
+}
+
+/* I tre buffer della superficie, tutti o nessuno: con uno solo mancante l'acqua resterebbe ferma */
+static bool bufs_alloc(void)
+{
+#if NUCLEO_FULL
+    for (int k = 0; k < 3; k++) {
+        S.buf[k] = heap_caps_malloc(CELLS * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+        if (!S.buf[k]) {
+            S.buf[k] = heap_caps_malloc(CELLS * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+        }
+        if (!S.buf[k]) {
+            bufs_free();
+            return false;
+        }
+    }
+    return true;
+#else
+    for (size_t t = 0; t < sizeof(CS_TRY); t++) {
+        G.cs = CS_TRY[t];
+        G.sw = W / G.cs;
+        G.sh = H / G.cs;
+        G.st = G.sw + 2;
+        G.cells = G.st * (G.sh + 2);
+        int k = 0;
+        while (k < 3 && (S.buf[k] = heap_caps_malloc(CELLS * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT))) {
+            k++;
+        }
+        if (k == 3) {
+            bt_init();
+            if (t > 0) {
+                ESP_LOGI("water", "celle %dx%d: la RAM libera non basta per quelle da 4", G.cs, G.cs);
+            }
+            return true;
+        }
+        bufs_free();
+    }
+    ESP_LOGW("water", "niente RAM per la superficie: la foto resta ferma");
+    return false;
+#endif
+}
 
 static void water_open(void)
 {
     if (!J.done) {
         J.done = xSemaphoreCreateBinary();
     }
-    for (int k = 0; k < 3; k++) {
-        if (!S.buf[k]) {
-            S.buf[k] = heap_caps_malloc(CELLS * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-            if (!S.buf[k]) {
-                S.buf[k] = heap_caps_malloc(CELLS * sizeof(int16_t), MALLOC_CAP_SPIRAM);
-            }
-        }
-        if (S.buf[k]) {
+    if (!S.buf[0] && bufs_alloc()) {
+        for (int k = 0; k < 3; k++) {
             memset(S.buf[k], 0, CELLS * sizeof(int16_t));
         }
     }
@@ -354,10 +586,7 @@ static void water_open(void)
 static void water_close(void)
 {
     sim_sync();
-    for (int k = 0; k < 3; k++) {
-        heap_caps_free(S.buf[k]);
-        S.buf[k] = NULL;
-    }
+    bufs_free();
 }
 
 /*
@@ -418,8 +647,8 @@ static void water_draw(float ox, float oy)
     gfx_custom(S.ox, S.oy, W, H, photo_raster, NULL, 1);
     if (S.buf[0] && S.row0 < S.row1) {
         /* ogni cella copre due righe; le pendenze leggono anche la riga sopra e sotto */
-        S.wy0 = S.oy + (S.row0 - 1) * 2;
-        S.wy1 = S.oy + (S.row1 + 1) * 2;
+        S.wy0 = S.oy + (S.row0 - 1) * CS;
+        S.wy1 = S.oy + (S.row1 + 1) * CS;
         gfx_custom(S.ox, S.wy0, W, S.wy1 - S.wy0, water_raster, NULL, S.version);
     }
     if (la < 0.999f) {

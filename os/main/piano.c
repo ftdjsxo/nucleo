@@ -15,14 +15,15 @@
 #include "motion.h"
 #include "font.h"
 #include "apps.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define M 8
 #define KEYS_TOP 96.0f
 #define KEYS_BOTTOM 298.0f
 #define KH ((KEYS_BOTTOM - KEYS_TOP) / 8)
-#define BLACK_W 86.0f
+#define BLACK_W (W / 2.0f)
 #define BLACK_H (KH * 0.62f)
 #define OCT_MIN 3
 #define OCT_MAX 6
@@ -205,8 +206,9 @@ static void piano_draw(float ox, float oy)
     gfx_text(ox + W / 2, oy + 66, &font_label, hz, C_TEXT2, 1, ALIGN_CENTER, 1.6f);
 
     /* Onda: una fila di punti che vibra con la nota e si spegne con lei */
-    for (int i = 0; i < 17; i++) {
-        const float x = ox + 14 + i * 9.0f;
+    const int nw = (int) ((W - 28) / 9.0f) + 1;     /* 17 punti a 172, 24 a 240 */
+    for (int i = 0; i < nw; i++) {
+        const float x = ox + (W - (nw - 1) * 9.0f) / 2 + i * 9.0f;
         const float a = P.env;
         const float y = oy + 82 + fsin(i * 0.9f - P.wave_ph * 6.2831853f) * 5.0f * a;
         gfx_dot(x, y, 2.2f + 1.4f * a, a > 0.02f ? gfx_mix(C_TEXT3, acc, clampf(a * 1.6f, 0, 1)) : C_TEXT3, 1);

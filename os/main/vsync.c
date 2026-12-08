@@ -205,6 +205,15 @@ bool vsync_init(void)
     if (!calibrate()) {
         return false;
     }
+#if NUCLEO_BOARD_ILI9341
+    /* l'oscillatore del pannello varia da modulo a modulo: si regola verso 60 Hz e si rimisura */
+    if (lcd_tune_refresh(1e6 / (V.line_us * V.total))) {
+        vTaskDelay(pdMS_TO_TICKS(40));
+        if (!calibrate()) {
+            return false;
+        }
+    }
+#endif
     V.w_row = 40;           /* prima stima: 34 us di bus a 80 MHz e un po' di rendering */
     V.lat_us = 800;
     V.lat_hi = 800;

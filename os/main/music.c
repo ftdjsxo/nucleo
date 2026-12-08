@@ -20,9 +20,10 @@
 #include "media.h"
 #include "storage.h"
 #include "apps.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define M 8
 #define ROW_Y0 46.0f
 #define ROW_H 50.0f
@@ -30,7 +31,7 @@
 #define VIS_COLS MEDIA_BANDS
 #define VIS_ROWS 9
 #define VIS_X0 14.0f
-#define VIS_X1 158.0f
+#define VIS_X1 (W - 14.0f)
 #define VIS_Y0 44.0f
 #define VIS_PITCH 12.0f
 #define BAR_Y 222.0f
@@ -380,8 +381,14 @@ static void draw_player(float ox, float oy)
     char a[24], b[24];
     fmt_time(a, sizeof(a), pos, false);
     fmt_time(b, sizeof(b), dur - pos, true);
-    gfx_text(ox + BAR_X0, oy + BAR_Y + 20, &font_label, a, C_TEXT2, 1, ALIGN_LEFT, 0.4f);
-    gfx_text(ox + BAR_X1, oy + BAR_Y + 20, &font_label, b, C_TEXT2, 1, ALIGN_RIGHT, 0.4f);
+    if (U.st.nomem && U.st.state == MEDIA_IDLE) {
+        /* il brano non e' partito: senza PSRAM il decoder MP3 vuole 28 KB contigui */
+        gfx_text(ox + (BAR_X0 + BAR_X1) / 2, oy + BAR_Y + 20, &font_label, "Not enough free memory",
+                 acc, 1, ALIGN_CENTER, 0.4f);
+    } else {
+        gfx_text(ox + BAR_X0, oy + BAR_Y + 20, &font_label, a, C_TEXT2, 1, ALIGN_LEFT, 0.4f);
+        gfx_text(ox + BAR_X1, oy + BAR_Y + 20, &font_label, b, C_TEXT2, 1, ALIGN_RIGHT, 0.4f);
+    }
 
     /* comandi */
     for (int i = 0; i < 3; i++) {

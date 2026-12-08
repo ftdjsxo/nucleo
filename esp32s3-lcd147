@@ -7,11 +7,18 @@
 #           `esptool merge_bin`), oppure una cartella build/ di ESP-IDF (contiene flash_args).
 #
 # Opzioni:
-#   -b, --board  b|touch    scheda: b = ESP32-S3-LCD-1.47B (default), touch = ESP32-S3-Touch-LCD-1.47
+#   -b, --board  b|touch|esp32
+#                           scheda: b = ESP32-S3-LCD-1.47B (default), touch = ESP32-S3-Touch-LCD-1.47,
+#                           esp32 = ESP32 DevKit (WROOM-32, 4 MB) con modulo ILI9341 240x320 SPI, touch
+#                           XPT2046 e microSD in modo SPI (i collegamenti di tools/esp32.sh pins)
 #   --sd IMG                immagine della scheda microSD (raw FAT, dimensione potenza di 2)
 #   --fresh                 riparti da flash pulita (cancella NVS, calibrazioni, file salvati); senza,
 #                           un firmware nuovo riscrive solo le sue zone, come idf.py flash
 #   --headless              nessuna finestra (log su terminale, screenshot via boardctl)
+#   --glass 240             vetro 240x320 con i tempi dell'ILI9341 (324 righe, 59 Hz): per provare la
+#                           build per ESP32 + ILI9341 nella sua versione S3 (tools/esp32.sh emu)
+#   --real-size             finestra grande quanto il display vero (1,47" di diagonale, misurati sullo
+#                           schermo del Mac), ridimensionabile; View > Real Size (Cmd-0) la riporta li'
 #   --cpu-mhz N             tempi guidati dal conteggio istruzioni (-icount) per ~N MHz
 #   --bench                 con --cpu-mhz: tempo virtuale esatto (l'inattivita' salta al prossimo
 #                           evento invece di dormire sul Mac); per misure, non per l'uso interattivo
@@ -50,6 +57,8 @@ board=b
 sd=""
 fresh=0
 headless=0
+real_size=0
+glass=172
 cpu_mhz=""
 bench=0
 battery=""
@@ -73,6 +82,8 @@ while [ $# -gt 0 ]; do
         --sd)         sd="$2"; shift 2 ;;
         --fresh)      fresh=1; shift ;;
         --headless)   headless=1; shift ;;
+        --real-size)  real_size=1; shift ;;
+        --glass)      glass="$2"; shift 2 ;;
         --cpu-mhz)    cpu_mhz="$2"; shift 2 ;;
         --bench)      bench=1; shift ;;
         --battery)    battery="$2"; shift 2 ;;
@@ -96,10 +107,16 @@ done
 [ -n "$fw" ] || usage 1
 [ -x "$QEMU" ] || { echo "QEMU non compilato: $QEMU" >&2; exit 1; }
 
+chip=esp32s3
+flash_mb=16
 case "$board" in
     b|147b|lcd147b)          machine=esp32s3-lcd147b ;;
     touch|t|touch-lcd147)    machine=esp32s3-touch-lcd147 ;;
-    *) echo "Scheda sconosciuta: $board (usa b oppure touch)" >&2; exit 1 ;;
+    esp32|ili9341|esp32-ili9341)
+        machine=esp32-ili9341; chip=esp32; flash_mb=4
+        console=uart        # l'ESP32 non ha l'USB-Serial-JTAG: la console e' la UART0
+        glass=172 ;;        # il vetro 240x320 e' gia' quello della scheda
+    *) echo "Scheda sconosciuta: $board (usa b, touch oppure esp32)" >&2; exit 1 ;;
 esac
 
 # Flash di lavoro persistente per scheda+firmware: il firmware originale non viene toccato
@@ -112,7 +129,7 @@ src_stamp="$state/source"
 if [ -d "$fw" ]; then
     [ -f "$fw/flash_args" ] || { echo "$fw non contiene flash_args (build ESP-IDF)" >&2; exit 1; }
     merged="$state/merged.bin"
-    ( cd "$fw" && python3 -m esptool --chip esp32s3 merge_bin -o "$merged" @flash_args >/dev/null ) || {
+    ( cd "$fw" && python3 -m esptool --chip "$chip" merge_bin -o "$merged" @flash_args >/dev/null ) || {
         echo "Serve esptool (attiva ESP-IDF: . tools/idfenv.sh)" >&2; exit 1; }
     fw_file="$merged"
 else
@@ -140,17 +157,17 @@ PYEOF
     echo "Firmware aggiornato nella flash (NVS e dati conservati; --fresh per ripartire da zero)"
 fi
 if [ "$fresh" = 1 ] || [ ! -f "$flash" ] || [ "$(cat "$src_stamp" 2>/dev/null)" != "$sum" ]; then
-    python3 - "$fw_file" "$flash" <<'EOF'
+    python3 - "$fw_file" "$flash" "$flash_mb" <<'EOF'
 import sys
 data = open(sys.argv[1], 'rb').read()
-size = 16 * 1024 * 1024
+size = int(sys.argv[3]) * 1024 * 1024
 if len(data) > size:
-    sys.exit("Il firmware supera i 16 MB della flash")
+    sys.exit("Il firmware supera i %s MB della flash" % sys.argv[3])
 # Flash cancellata = 0xFF, come un chip nuovo
 open(sys.argv[2], 'wb').write(data + b'\xff' * (size - len(data)))
 EOF
     echo "$sum" > "$src_stamp"
-    echo "Flash da 16 MB preparata da $(basename "$fw_file")"
+    echo "Flash da $flash_mb MB preparata da $(basename "$fw_file")"
 fi
 
 # Socket QMP per tools/boardctl.py (i path unix su macOS stanno entro 104 caratteri)
@@ -158,11 +175,13 @@ qmp_sock="$STATE_ROOT/qmp-$machine${instance:+-$instance}.sock"
 rm -f "$qmp_sock"
 
 mopts="$machine"
-[ -n "$battery" ] && mopts="$mopts,battery-mv=$battery"
-[ -n "$mac" ] && mopts="$mopts,mac=$mac"
-[ -n "$buzzer_pin" ] && mopts="$mopts,buzzer-pin=$buzzer_pin"
+if [ "$chip" = esp32s3 ]; then
+    [ -n "$battery" ] && mopts="$mopts,battery-mv=$battery"
+    [ -n "$mac" ] && mopts="$mopts,mac=$mac"
+    [ -n "$buzzer_pin" ] && mopts="$mopts,buzzer-pin=$buzzer_pin"
+fi
 
-# Audio del buzzer: CoreAudio sul Mac; muto senza finestra (misure ripetibili)
+# Audio (buzzer, o I2S sulla ESP32): CoreAudio sul Mac; muto senza finestra (misure ripetibili)
 if [ -n "$wav" ]; then
     audiodev="wav,id=snd0,path=$wav"
 elif [ "$mute" = 1 ] || [ "$headless" = 1 ] || [ "$(uname)" != Darwin ]; then
@@ -170,11 +189,36 @@ elif [ "$mute" = 1 ] || [ "$headless" = 1 ] || [ "$(uname)" != Darwin ]; then
 else
     audiodev="coreaudio,id=snd0"
 fi
+# (sulla ESP32 + ILI9341 suona l'I2S0 in PDM del GPIO25)
 mopts="$mopts,audiodev=snd0"
+args=(-M "$mopts" -audiodev "$audiodev")
+args+=(-drive "file=$flash,if=mtd,format=raw"
+       -qmp "unix:$qmp_sock,server=on,wait=off")
 
-args=(-M "$mopts" -audiodev "$audiodev"
-      -drive "file=$flash,if=mtd,format=raw"
-      -qmp "unix:$qmp_sock,server=on,wait=off")
+if [ "$chip" = esp32 ]; then
+    # eFuse di un ESP32-D0WD-V3 (revisione v3.0, come la scheda) con un MAC e il suo CRC
+    efuse="$state/efuse.bin"
+    if [ ! -f "$efuse" ] || [ "$fresh" = 1 ]; then
+        python3 - "$efuse" "${mac:-02:4e:55:43:4c:30}" <<'EOF'
+import struct, sys
+mac = bytes(int(x, 16) for x in sys.argv[2].split(':'))
+def crc8(data):                         # CRC-8 Dallas/Maxim, come la ROM dell'ESP32
+    c = 0
+    for b in data:
+        c ^= b
+        for _ in range(8):
+            c = (c >> 1) ^ 0x8C if c & 1 else c >> 1
+    return c
+blk0 = [0] * 7
+blk0[1] = mac[5] | mac[4] << 8 | mac[3] << 16 | mac[2] << 24
+blk0[2] = mac[1] | mac[0] << 8 | crc8(mac) << 16
+blk0[3] = 1 << 15                       # CHIP_VER_REV1
+blk0[5] = 1 << 20                       # CHIP_VER_REV2 (con APB_CTRL_DATE: v3)
+open(sys.argv[1], 'wb').write(struct.pack('<31I', *(blk0 + [0] * 24)))
+EOF
+    fi
+    args+=(-drive "file=$efuse,if=none,format=raw,id=efuse" -global "driver=nvram.esp32.efuse,property=drive,value=efuse")
+fi
 
 if [ -n "$serial_tcp" ]; then
     term="socket,host=127.0.0.1,port=$serial_tcp,server=on,wait=off,mux=on"
@@ -199,10 +243,26 @@ fi
 
 if [ "$headless" = 1 ]; then
     args+=(-display none)
+elif [ "$(uname)" = Darwin ] && [ "$real_size" = 1 ]; then
+    # finestra che scala l'immagine (con sfumatura: 172 px diventano ~210 pixel dello schermo)
+    export ESP32S3_WINDOW_INCH=1.47
+    export ESP32S3_WINDOW_PANEL=344x640     # il vetro nella finestra: 172x320 a scala 2, senza cornice
+    if [ "$glass" = 240 ] || [ "$chip" = esp32 ]; then
+        export ESP32S3_WINDOW_INCH=2.8      # i moduli ILI9341 piu' comuni
+        export ESP32S3_WINDOW_PANEL=480x640
+    fi
+    args+=(-display cocoa,show-cursor=on,zoom-to-fit=on,zoom-interpolation=on)
 elif [ "$(uname)" = Darwin ]; then
     args+=(-display cocoa,show-cursor=on)    # cursore del Mac visibile sopra la finestra
 else
     args+=(-display sdl)
+fi
+
+if [ "$glass" = 240 ]; then
+    # come il modulo ILI9341: vetro 240x320 senza margini nella GRAM, 1+1+320+2 = 324 righe a 59 Hz
+    args+=(-global mipi-dcs-panel.width=240 -global mipi-dcs-panel.col-offset=0 -global axs5106l.x-max=240
+           -global mipi-dcs-panel.refresh-hz=59 -global mipi-dcs-panel.vsync-lines=1
+           -global mipi-dcs-panel.vbp-lines=1 -global mipi-dcs-panel.vfp-lines=2)
 fi
 
 if [ -n "$cpu_mhz" ]; then
@@ -218,6 +278,7 @@ fi
 
 # Rete: la scheda vede una LAN (DHCP 10.0.2.15), il Mac raggiunge il suo server web da localhost
 port_free() { python3 -c "import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(sys.argv[1])))" "$1" 2>/dev/null; }
+[ "$chip" = esp32 ] && http=0     # la versione per ESP32 non ha rete
 if [ -z "$http" ] && [ "$headless" = 0 ]; then
     if port_free 8080; then http=8080; else http=0; echo "Porta 8080 occupata: niente rete (usa --http PORTA)"; fi
 fi

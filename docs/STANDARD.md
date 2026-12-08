@@ -21,6 +21,10 @@ The numbers below come from the code in `os/main` and from the reference benchma
 
 Ports to other ESP32-S3 boards keep the same rules. Only the numbers tied to the panel (resolution, bus speed, refresh) change.
 
+**Light profile: ESP32 + ILI9341.** The classic ESP32 without PSRAM, with a 240 × 320 ILI9341 SPI module, runs the same shell without Video, Photos, Spotify and Sync.
+- **Bus:** a full frame takes 15.4 ms of SPI at 80 MHz, 92% of a 59.3 Hz refresh. So full-screen updates may take longer than one frame from start to finish, as long as no refresh is lost: the next scene is built while the last strips are on the bus.
+- **Measured on the chip:** 0 lost frames in every benchmark scene except Water (see the README).
+
 ## 2. Fluidity requirements
 
 **F1. Frame cadence.** The UI **must** run at 60 frames per second, locked to the panel's refresh, with a budget of 16.67 ms per frame. A frame is presented only when it fits the scan: the changed rows are sent ahead of or behind the beam, never across it (on the reference board the beam position comes from the panel's `45h` command; a TE pin works the same way).

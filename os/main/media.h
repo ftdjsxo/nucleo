@@ -13,8 +13,16 @@
 #include <stdint.h>
 
 #define MEDIA_BANDS 12
+#include "nucleo_cfg.h"
+#if NUCLEO_FULL
 #define MEDIA_MAX   64
+#define MEDIA_MAX_VIDEO MEDIA_MAX
 #define MEDIA_MAX_PHOTOS 256
+#else
+#define MEDIA_MAX   24          /* senza PSRAM le liste stanno in RAM interna: niente video ne' foto */
+#define MEDIA_MAX_VIDEO 1
+#define MEDIA_MAX_PHOTOS 1
+#endif
 
 /* Sorgente audio: decodifica in PCM mono, salta a un istante */
 typedef struct asrc asrc_t;
@@ -24,6 +32,7 @@ struct asrc {
     int (*decode)(asrc_t *s, int16_t *mono, int max);   /* campioni, 0 a fine brano, <0 errore */
     bool (*seek)(asrc_t *s, double t);
     void (*close)(asrc_t *s);
+    bool nomem;             /* il decoder non ha trovato la RAM: e' inutile passare al brano dopo */
 };
 
 typedef struct {
@@ -42,6 +51,7 @@ typedef struct {
     int track;              /* indice del brano (anche fermo: l'ultimo scelto) */
     double pos, duration;   /* secondi */
     bool buffering;         /* in riproduzione ma il decoder non tiene il passo */
+    bool nomem;             /* l'ultimo brano non e' partito: RAM interna insufficiente */
 } media_status_t;
 
 void media_init(void);

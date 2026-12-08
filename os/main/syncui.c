@@ -19,8 +19,9 @@
 #include "sync.h"
 #include "apps.h"
 #include "syncui.h"
+#include "lcd.h"
 
-#define W 172
+#define W LCD_W
 #define M 8
 #define COLS 13
 #define ROWS 11

@@ -30,6 +30,16 @@ Sopra la versione Touch gira **Nucleo** (`os/`), il sistema operativo di questo 
 
 ![App web Sync: la libreria musicale](docs/media/web-music.png)
 
+Il sito di prodotto è `docs/index.html` (GitHub Pages: Settings › Pages, ramo `main`, cartella
+`/docs`). Ha lo stesso aspetto del sistema: font, matrice di punti, colori e molle. Le animazioni
+sono il codice del firmware portato nel browser:
+- la schermata di blocco che si sblocca davvero (codice 1234) con la sua nuvola (`lock.c`);
+- le tre pagine 3D in WebGL (`app3d.c`);
+- l'equazione delle onde in interi dell'acqua (`water.c`);
+- le app che si aprono dal loro riquadro con le molle di `motion.c`.
+
+Il grafico usa i risultati veri del benchmark. Il testo è in inglese e in italiano.
+
 Ogni fotogramma del video e degli screenshot viene dal pannello emulato, a tempo virtuale esatto a
 240 MHz: un fotogramma per refresh (60 al secondo), a piena luminosità, niente di ritoccato. Nel
 giro registrato nessun frame ha superato i 16,7 ms e nessuno è andato perso. Spotify risponde da un
@@ -68,6 +78,11 @@ Nella finestra:
 | `R` | scheda in piano |
 
 La striscia sotto il display mostra il LED RGB, lo stato di BOOT, la retroilluminazione e l'inclinazione.
+
+Con `--real-size` la finestra si apre grande quanto la scheda vera: il display misura 1,47" di
+diagonale sullo schermo del Mac (calcolati dalle sue dimensioni fisiche), cornice e striscia crescono
+in proporzione. La finestra si può ridimensionare (l'immagine segue, sfumata), e View › Real Size
+(Cmd-0) la riporta alla misura vera. Il tocco resta preciso a qualsiasi dimensione.
 
 Nel terminale compare la USB-Serial-JTAG, cioè quello che vedresti col cavo nella porta USB-C.
 UART0 va in `state/.../uart0.log`; `--console uart` le scambia. `Ctrl-A C` apre il monitor QEMU,
@@ -371,11 +386,11 @@ costa 2-3 ms in piu'), i cicli in piu' di load, salti e moltiplicazioni, e i "24
 compila lo stesso benchmark per la scheda vera, lo carica dalla USB e raccoglie la stessa tabella; la
 build del benchmark misura anche sul chip la velocita' di PSRAM e flash (riga `memoria:`).
 
-Ultimo giro (`tools/bench.sh`, tempo esatto, 52 scene con Music, Video e Photos): a 240 MHz 0 frame
-in ritardo e 0 persi in tutte le scene, 0 strappi su 6641 refresh. A 125 MHz la riproduzione video,
-con e senza comandi, e tutto Photos restano a 0 persi; si perde qualcosa solo nelle animazioni di
-apertura e chiusura delle app (2 frame aprendo Video, 10 nelle chiusure, gia' cosi' prima), con 2
-strappi. Restano fuori dal modello: la banda della PSRAM, il carico dello stack Wi-Fi durante la
+Ultimo giro (`tools/bench.sh`, tempo esatto, 47 scene con Music, Video, Photos e blocco): a 240 MHz
+0 frame in ritardo e 0 persi in tutte le scene, 0 strappi su 7102 refresh. A 125 MHz la riproduzione
+video, con e senza comandi, e tutto Photos restano a 0 persi; si perde qualcosa solo nelle transizioni
+a schermo intero (5 frame nelle chiusure delle app, 1 aprendo Video, 1 alla comparsa del blocco), con
+3 strappi. Restano fuori dal modello: la banda della PSRAM, il carico dello stack Wi-Fi durante la
 sincronizzazione e la velocita' vera della microSD.
 
 - **PDM a 52 083 Hz.** In PDM TX ESP-IDF tiene solo la parte intera del divisore di MCLK: chiedendo
@@ -419,6 +434,142 @@ La foto di Water è *Turquoise Waters in the Bahamas* (NASA, ISS069-E-60929, pub
 Per usarne un'altra: `python3 tools/mkphoto.py FOTO.jpg [--crop X Y W H] [--credit TESTO]` e
 ricompila.
 
+## ESP32 + ILI9341 (versione leggera)
+
+Nucleo gira anche su un **ESP32** classico (WROOM-32, 4 MB di flash, niente PSRAM) con un comune
+**modulo ILI9341 240 × 320 SPI da 2,4"/2,8"/3,2"** (touch resistivo XPT2046, slot microSD). Shell, molle
+e matrice di punti sono gli stessi, disposti per 240 × 320.
+- **Ci sono:** schermata di blocco, 3D, Water, Piano, Music, Files, Glyph, Timer, System e Settings.
+- **Restano fuori:** Video, Photos, Spotify e Sync. Vogliono la PSRAM. Solo includere il Wi-Fi costa 20 KB di RAM
+  statica, e accenderlo con la shell in funzione fallisce (misurato sulla scheda).
+
+```bash
+tools/esp32.sh pins            # come collegare il modulo
+tools/esp32.sh flash           # compila e carica (la prima /dev/cu.usbserial-*)
+tools/esp32.sh bench           # benchmark a copione sulla scheda: tabella per scena in run/esp32-bench.txt
+tools/esp32.sh emu             # lo stesso firmware nell'emulatore (macchina esp32-ili9341, sotto)
+tools/esp32.sh restore FILE    # riscrive un'immagine intera della flash (per tornare al firmware di prima)
+```
+
+Collegamenti:
+- **Display:** SCK → 18, SDI → 23, SDO → 19, CS → 27, DC → 26, RESET → 33, LED → 21 (PWM: sul modulo
+  va alla base di un transistor tramite 1 kΩ), VCC → VIN (5 V: con J1 aperto il modulo ha il suo
+  regolatore a 3,3 V).
+- **Touch e microSD**, sullo stesso bus: CLK → 14, DIN/MOSI → 13, DO/MISO → 16, T_CS → 25, SD_CS → 4.
+  Il DO della scheda non ha pull-up sul modulo: serve un pin col pull-up interno (non 34-39).
+  T_IRQ → 32, non usato. Il display ha il VSPI tutto per sé.
+- **Audio PDM (facoltativo):** 22.
+
+SCK e SDI devono stare su 18 e 23, i pin IOMUX del VSPI: solo lì l'SPI arriva a 80 MHz. Con l'SDO
+collegato Nucleo legge la riga di scansione del pannello e scrive davanti o dietro al fascio, mai
+attraverso. Senza, va al ritmo del timer. Pin, clock SPI (80 o 40 MHz), refresh (59,3 o 61 Hz) e
+orientamento del touch sono in `menuconfig` › Nucleo; lì c'è anche il pin della retroilluminazione.
+
+**Misurato su un ESP32-D0WD-V3 vero** a 240 MHz, SPI a 80 MHz, senza pannello collegato (ritmo dal timer):
+- **0 frame persi in tutte le scene del benchmark tranne Water.** Water ne perde 15 in 4,5 s di onde
+  (circa 56 fps): i suoi frame sono a schermo intero e la foto si legge dalla flash.
+- **Le animazioni continue stanno fra 7 e 14 ms per frame:** 3D, nuvola del blocco, piano, scorrimenti.
+- **Le transizioni a schermo intero sono al limite del bus.** Uno schermo intero è 153,6 KB, cioè
+  15,4 ms a 80 MHz, contro i 16,9 ms di un refresh a 59,3 Hz. La scena del frame dopo si costruisce
+  mentre le ultime strisce sono ancora sul bus, e il ritmo regge.
+- **Durante l'uso restano circa 50 KB di RAM interna liberi**, anche con la microSD montata. Water simula su celle di 4 × 4 pixel
+  invece che 2 × 2 per starci.
+
+**Con un modulo vero** (un LAFVIN 3,2", la scheda MSP3218 di lcdwiki) e fili volanti, Nucleo va a 60 fps senza
+frame persi nelle scene stabili. Gli 80 MHz reggono, la riga di scansione si legge 47 volte su 47, e il touch non
+ha avuto bisogno di calibrazione. Il display si può montare capovolto: lo imposta `sdkconfig.esp32.board`, solo
+per la build della scheda; l'emulatore tiene il modulo nel suo verso.
+
+Il modulo ha scoperto tre cose che l'emulatore non poteva mostrare:
+- **Bastava una lettura per far diventare bianco lo schermo.** Nucleo tiene basso il CS del pannello, quindi il
+  controller conta i bit senza interruzioni. Le letture con il ciclo fittizio (04h, 09h, 45h) durano un clock
+  più dei 24 che Nucleo fornisce. Il comando seguente arriva sfasato di un bit, e da lì ogni comando e ogni
+  pixel è spazzatura. Ora il CS sale e riscende dopo ogni lettura, e il conteggio riparte da zero.
+- **Il divisore del frame rate deve restare a 1.** Con l'oscillatore diviso per 2 (B1h 01 ..) il controller dice
+  display acceso, sonno finito e booster a posto, ma il vetro resta bianco. Ora Nucleo usa l'oscillatore pieno.
+- **L'oscillatore del pannello è più veloce del 16%.** Rinfrescava a 71 Hz invece di 61, e a quel ritmo lo
+  schermo intero (15,4 ms di bus a 80 MHz) non sta più in un refresh. All'avvio Nucleo misura il ritmo vero e
+  allunga la pausa verticale (B5h) per portarlo a 60 Hz. Una pausa più lunga lascia anche più tempo per
+  scrivere senza strappi.
+
+La retroilluminazione si regola dal GPIO21, che sul modulo comanda un transistor. Lo slider della luminosità si
+ferma al 20%, circa il 4% della luce, così lo schermo non si spegne per sbaglio. Il pannello emulato ora risponde
+alle letture dei registri (0Ah, 0Bh, 0Ch, 0Dh, 0Fh, D3h) come questo modulo. Non modella ancora lo sfasamento di un
+bit né l'oscillatore dimezzato.
+
+### L'emulatore ESP32 + ILI9341
+
+`tools/esp32.sh emu` fa girare il firmware per ESP32 così com'è, lo stesso binario che va sulla scheda,
+in una nuova macchina QEMU, `esp32-ili9341` (`hw/xtensa/esp32_ili9341.c.inc`). È l'ESP32 di Espressif con quello che aggiunge il modulo:
+- **i controller SPI generici** SPI2 e SPI3 con il loro DMA (`hw/ssi/esp32_gpspi.c`), come li programma il
+  driver `spi_master` di ESP-IDF. Ogni transazione dura quanto dice il registro del clock: un frame a
+  80 MHz prende 15,4 ms, come sulla scheda;
+- **l'ILI9341** su SPI3: refresh a 59 Hz, riga di scansione leggibile col comando 45h, ID 00 93 41, BGR e
+  MADCTL come sul modulo;
+- **il touch XPT2046** su SPI2: il mouse è il dito;
+- **la microSD in modalità SPI** sullo stesso bus (`--sd IMG`). Al modello di scheda di QEMU sono servite
+  tre correzioni per rispondere al driver `sdspi` di ESP-IDF come una scheda vera (`hw/sd/sd.c`,
+  `hw/sd/ssi-sd.c`);
+- **l'I2S0** con il suo DMA, in modalità PDM su GPIO25 (`hw/audio/esp32_i2s.c`): Music e Piano suonano
+  dagli altoparlanti del Mac, alla frequenza che danno i divisori del clock (44.102,8 Hz per 44,1 kHz, come
+  sul chip);
+- **il tasto BOOT** su GPIO0: B o Spazio;
+- **gli eFuse** di un ESP32-D0WD-V3 (revisione 3.0) e un indirizzo MAC suo.
+
+```bash
+tools/esp32.sh emu --sd run/media.img           # finestra, 240 × 320 a 2×
+tools/esp32.sh emu --real-size                  # finestra grande quanto un modulo da 2,8"
+tools/esp32.sh emu --bench --headless --fresh   # benchmark a copione a 240 MHz, tempo virtuale esatto
+tools/esp32.sh emu-s3                           # la build leggera compilata per l'S3, su un vetro 240 × 320
+```
+
+**Misurato nell'emulatore** (`--bench --sd run/media.img`, 240 MHz, tempo virtuale esatto, 34 scene con Music e
+Water mentre suona un brano):
+- **Nessun frame perso su 4.937 refresh, nessuno strappato.**
+- **Water qui non perde frame, sulla scheda vera ne perde 15:** i suoi frame prendono 16–18 ms e il ritmo
+  regge solo costruendo la scena dopo durante le ultime strisce. L'emulatore non fa pagare la lettura della
+  foto dalla flash. Glyph, il cui campo di punti ora copre tutti i 240 px di larghezza, è nella stessa
+  situazione: frame da 16,4 ms, quindi anche lui potrebbe perderne qualcuno sulla scheda.
+- **La rotazione dei punti 3D prende 6,8 ms per frame, 7,4 sul chip vero.** L'emulatore è un po'
+  ottimista, come per l'S3.
+
+L'emulatore ha anche trovato un difetto che la scheda senza microSD non poteva mostrare. Con la scheda
+montata il FAT teneva buffer da 4 KB per ogni file apribile e lasciava 13 KB di RAM: Water non partiva e gli
+MP3 non si aprivano. Ora i buffer sono della misura dei settori della scheda (512 byte) e restano liberi 49 KB.
+
+**Water mentre suona la musica.** Durante un brano il lettore MP3 tiene 39 KB, 28 dei quali per lo stato del
+decoder di Espressif, che non si può ridurre. Restano liberi 15 KB, non abbastanza per le tre superfici da
+10 KB di Water. Allora Water simula su celle 8 × 8 (5 × 5 se c'è posto) ma disegna comunque a blocchi 4 × 4,
+con la pendenza interpolata fra i centri delle celle: l'aspetto è quello del modo normale. Nell'emulatore
+quella scena disegna in 12,2 ms, non perde frame e l'audio non ha buchi. Sulla scheda, dove Water è già al
+limite, resta da misurare.
+
+**Files e Music si contendono gli stessi pochi KB.** Files riservava 14 KB per la lista di qualunque
+cartella e li teneva anche ad app chiusa. Mentre suonava un brano non trovava un blocco così grande e restava
+su READING. Aperto prima del brano, lasciava il decoder MP3 senza i suoi 28 KB contigui, e Music saltava tutti
+i brani in silenzio. Ora la lista cresce con la cartella (meno di 2 KB per pochi file) e si libera quando l'app
+si chiude. Se il decoder non trova comunque la memoria, Music si ferma su quel brano e lo dice.
+
+**Interrupt SPI e core.** Nell'emulatore il firmware a volte andava in crash all'avvio, subito dopo il
+montaggio della scheda (LoadProhibited in `spi_bus_lock_bg_exit`). Il blocco del bus di ESP-IDF passa il bus
+fra l'interrupt e un task che fa transazioni sincrone. Se il task gira sull'altro core, può rilasciare il bus
+mentre l'interrupt sta ancora uscendo, e l'interrupt legge un dispositivo che non c'è più. Il display fa questo
+scambio a ogni striscia, la microSD a ogni lettura. Ora entrambi i bus hanno l'interrupt sul core 1, con la UI e
+il decoder, e tutto ciò che li usa gira lì, compreso l'avvio del display. L'emulazione allarga la finestra, ma
+la gara è del chip: ora 10 avvii su 10 sono puliti, prima ne andava in crash circa uno su tre. Un crash lasciava
+anche alto l'interrupt I2S dell'emulatore, e il firmware si riavviava in ciclo: era colpa del modello, ed è
+corretto.
+
+**Un Mac che mette in pausa l'emulatore.** Lasciata aperta due ore con lo schermo spento, la finestra è finita a
+riavviarsi in ciclo. macOS aveva fermato QEMU per un attimo: la scadenza del watchdog degli interrupt è passata
+prima che le CPU potessero alimentarlo, e il firmware è andato in panic. Il riavvio ha poi scoperto due lacune
+nei modelli di Espressif. Il timer group conservava un interrupt del watchdog di prima del panic, e il registro
+DPORT con cui ESP-IDF resetta le periferiche all'avvio (`PERIP_RST_EN`) non faceva nulla. Sul chip quel reset
+cancella l'interrupt; nell'emulatore il gestore del watchdog dei task partiva prima di esistere, a ogni avvio.
+Ora entrambe sono corrette. In tempo reale, inoltre, i watchdog ripartono quando la loro scadenza è passata da
+più di 50 ms: vuol dire che si è fermato il Mac, non il firmware. Un firmware bloccato davvero li fa scattare
+come prima, e il benchmark a tempo esatto non cambia.
+
 ## Struttura
 
 ```
@@ -427,6 +578,7 @@ tools/boardctl.py     controllo da script (touch, BOOT, batteria, inclinazione, 
 tools/qbt.sh          backtrace GDB dei due core (emulatore avviato con --gdb)
 tools/idfenv.sh       attiva ESP-IDF v5.5 (~/esp/esp-idf, toolchain in ~/.espressif)
 tools/apps.sh, stress.sh, demo.sh   prove e giri guidati di Nucleo
+tools/esp32.sh        ESP32 + ILI9341: collegamenti, build, caricamento, benchmark, emulatore
 tools/demo-video.sh   video e screenshot del prodotto (build NUCLEO_DEMO, registrazione del pannello)
 tools/web-screens.sh  screenshot dell'app web Sync (Chrome senza finestra su tools/websim.py)
 tools/mkphoto.py      foto per l'app Water (172×320 RGB565 con dithering)

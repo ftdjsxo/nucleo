@@ -11,6 +11,7 @@
 #include "esp_timer.h"
 #include "gfx.h"
 #include "lcd.h"
+#include "esp_heap_caps.h"
 #include "motion.h"
 #include "ui.h"
 #include "fastmath.h"
@@ -27,8 +28,8 @@
 #define expf(x)  fexp(x)
 #define sqrtf(x) fsqrt(x)
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 
 /* ---------------------------------------------------------------- tema */
 
@@ -47,15 +48,23 @@ enum { APP_SETTINGS, APP_TIMER, APP_SYSTEM, APP_GLYPH, APP_3D, APP_WATER, APP_PI
        APP_FILES, APP_SPOTIFY, APP_COUNT };
 static const char *APP_NAMES[APP_COUNT] = { "Settings", "Timer", "System", "Glyph" };
 static const uint8_t *APP_ICONS[APP_COUNT] = { ICON_SETTINGS, ICON_TIMER, ICON_SYSTEM, ICON_GLYPH };
-/* App nei loro file, con l'interfaccia di apps.h */
+/* App nei loro file, con l'interfaccia di apps.h, e ordine dei tile nella home */
+/* (le coordinate dei tocchi di autopilot.c dipendono da quest'ordine: aggiornarle insieme) */
+#if NUCLEO_FULL
 static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
                                              [APP_MUSIC] = &app_music, [APP_VIDEO] = &app_video,
                                              [APP_PHOTOS] = &app_photos, [APP_FILES] = &app_files,
                                              [APP_SPOTIFY] = &app_spotify };
-/* Ordine dei tile delle app nella home */
-/* (le coordinate dei tocchi di autopilot.c dipendono da quest'ordine: aggiornarle insieme) */
-static const uint8_t TILE_APP[APP_COUNT] = { APP_3D, APP_WATER, APP_PIANO, APP_PHOTOS, APP_FILES, APP_SPOTIFY,
-                                             APP_MUSIC, APP_VIDEO, APP_GLYPH, APP_TIMER, APP_SYSTEM, APP_SETTINGS };
+static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_PHOTOS, APP_FILES, APP_SPOTIFY,
+                                    APP_MUSIC, APP_VIDEO, APP_GLYPH, APP_TIMER, APP_SYSTEM, APP_SETTINGS };
+#else
+/* versione leggera (senza PSRAM): niente Video, Photos e Spotify */
+static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
+                                             [APP_MUSIC] = &app_music, [APP_FILES] = &app_files };
+static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_FILES, APP_MUSIC, APP_GLYPH,
+                                    APP_TIMER, APP_SYSTEM, APP_SETTINGS };
+#endif
+#define N_TILE_APPS ((int) sizeof(TILE_APP))
 
 static const char *app_name(int a)
 {
@@ -92,7 +101,7 @@ enum {
 };
 
 /* Tile della home: 0 batteria, 1 core, 2..8 app, 9 uptime */
-#define TILE_UPTIME (2 + APP_COUNT)
+#define TILE_UPTIME (2 + N_TILE_APPS)
 #define TILE_COUNT (TILE_UPTIME + 1)
 
 static struct {
@@ -219,7 +228,7 @@ static void clock_hm(int *hh, int *mm, int *ss)
 
 #define HOME_TOP    0
 #define M           8
-#define TW          74
+#define TW          ((W - 2 * M - GAP) / 2)   /* due colonne: 74 a 172, 108 a 240 */
 #define GAP         8
 
 static frect_t home_tile_rect(int i)
@@ -233,7 +242,7 @@ static frect_t home_tile_rect(int i)
     return (frect_t) { M + (k % 2) * (TW + GAP), y1 + (k / 2) * 74, TW, 66 };
 }
 
-#define HOME_ROWS       ((APP_COUNT + 2) / 2)       /* app e uptime, due per riga */
+#define HOME_ROWS       ((N_TILE_APPS + 2) / 2)     /* app e uptime, due per riga */
 #define HOME_CONTENT_H  (116 + 86 + (HOME_ROWS - 1) * 74 + 66 + 18)
 
 /* Tile sullo schermo, con lo scroll e la scala della pressione */
@@ -291,6 +300,10 @@ static void draw_status_bar(float alpha, bool opaque)
     }
     gfx_dot(14, 12, 6, accent(), alpha);
     gfx_text(22, 16, &font_label, "NUCLEO", C_TEXT, alpha, ALIGN_LEFT, 1.4f);
+    if (board_battery_v() < 0) {
+        gfx_text(W - 12, 16, &font_label, "USB", C_TEXT, alpha, ALIGN_RIGHT, 1.4f);     /* niente batteria */
+        return;
+    }
     char b[8];
     const float pct = battery_pct();
     snprintf(b, sizeof(b), "%d", (int) lroundf(pct));
@@ -357,7 +370,22 @@ static void draw_home(float alpha)
         const float s = U.tile_scale[i].x;
         const float px = r.x + 11 * s, py = r.y;
         char b[16];
-        if (i == 0) {
+        if (i < 2 && board_battery_v() < 0) {
+            /* niente batteria ne' sensore: memoria interna libera e frame al secondo */
+            const bool ram = i == 0;
+            const size_t total = heap_caps_get_total_size(MALLOC_CAP_INTERNAL);
+            const float v = ram ? heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024.0f : U.perf.fps;
+            gfx_text(px, py + 19, &font_label, ram ? "RAM" : "FPS", C_TEXT2, 1, ALIGN_LEFT, 1.2f);
+            snprintf(b, sizeof(b), "%d", (int) lroundf(v));
+            gfx_dottext(px, py + 28, 4.0f * s, 3.1f * s, b, C_TEXT, 1, 0.06f, ALIGN_LEFT, 1);
+            gfx_text(px + gfx_dottext_width(b, 4.0f * s) + 3 * s, py + 38 * s, &font_label, ram ? "KB" : "", C_TEXT2, 1,
+                     ALIGN_LEFT, 0);
+            const int lit = (int) lroundf(ram ? clampf(v * 1024.0f / (total ? total : 1) * 10, 0, 10) : clampf(v / 6, 0, 10));
+            for (int d = 0; d < 10; d++) {
+                gfx_dot(px + 2 + d * 5.4f * s, py + 66 * s + (r.h - 78 * s) / 2, 3.2f * s, d < lit ? (ram ? C_TEXT : accent()) : C_TEXT3,
+                        1);
+            }
+        } else if (i == 0) {
             const float pct = battery_pct();
             gfx_text(px, py + 19, &font_label, "BATTERY", C_TEXT2, 1, ALIGN_LEFT, 1.2f);
             snprintf(b, sizeof(b), "%d", (int) lroundf(pct));
@@ -431,7 +459,18 @@ static void fmt_sw(char *b, size_t n, float t)
 
 /* Righe delle impostazioni, in coordinate della finestra */
 #define SET_ROW_Y(i)   (66 + (i) * 58)
-#define SET_ROWS        9
+/* Luminosita' minima dello slider: la luce segue il quadrato (circa 4% qui), lo schermo resta leggibile
+   e non si puo' spegnere per sbaglio */
+#define BRIGHT_MIN  0.2f
+
+/* righe delle impostazioni: 0 accento, 1 prestazioni, 2 meno movimento, 3 luminosita', 4 Sync,
+   5 codice, 6 blocco automatico, 7 display, 8 versione. Senza rete (build leggera) niente Sync */
+#if NUCLEO_FULL
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+#else
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 7, 8 };
+#endif
+#define SET_ROWS        ((int) sizeof(SET_IDS))
 #define SETTINGS_H      (SET_ROW_Y(SET_ROWS) + 12)
 
 static void draw_settings_list(float ox, float oy);
@@ -472,12 +511,12 @@ static void draw_settings_list(float ox, float oy)
         }
         gfx_rect(ox + M, y, W - 2 * M, 50, 18, C_TILE, 1);
         const float tx = ox + M + 14, ty = y + 30;
-        switch (i) {
+        switch (SET_IDS[i]) {
         case 0:
             gfx_text(tx, y + 20, &font_body, "Accent", C_TEXT, 1, ALIGN_LEFT, 0);
             gfx_text(tx, y + 38, &font_label, ACCENT_NAMES[U.accent], C_TEXT2, 1, ALIGN_LEFT, 1);
             for (int k = 0; k < 3; k++) {
-                const float cx = ox + 96 + k * 22, cy = y + 25;
+                const float cx = ox + W - 76 + k * 22, cy = y + 25;
                 if (k == U.accent) {
                     gfx_dot(cx, cy, 20, C_TEXT, 1);
                     gfx_dot(cx, cy, 16.5f, C_TILE, 1);
@@ -537,7 +576,7 @@ static void draw_settings_list(float ox, float oy)
         }
         case 7:
             gfx_text(tx, y + 20, &font_body, "Display", C_TEXT, 1, ALIGN_LEFT, 0);
-            gfx_text(tx, y + 38, &font_label, "JD9853  172X320", C_TEXT2, 1, ALIGN_LEFT, 0.8f);
+            gfx_text(tx, y + 38, &font_label, LCD_NAME, C_TEXT2, 1, ALIGN_LEFT, 0.8f);
             break;
         default: {
             char b[28];
@@ -612,12 +651,21 @@ static void draw_app_system(float ox, float oy)
     char rows[11][2][24];
     int n = 0;
 #define ROW(k, ...) do { snprintf(rows[n][0], 24, "%s", k); snprintf(rows[n][1], 24, __VA_ARGS__); n++; } while (0)
+#if NUCLEO_BOARD_ILI9341
+    ROW("CHIP", "ESP32");
+    ROW("CPU", "2 x 240 MHz");
+    ROW("RAM", "%u KB FREE", (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    ROW("FLASH", "4 MB");
+    ROW("DISPLAY", "ILI9341 %d MHZ", LCD_SPI_HZ / 1000000);
+    ROW("TOUCH", "XPT2046");
+#else
     ROW("CHIP", "ESP32-S3");
     ROW("CPU", "2 x 240 MHz");
     ROW("PSRAM", "8 MB OCTAL");
     ROW("FLASH", "16 MB");
     ROW("CORE", "%.1f \x7f" "C", board_temp_c());
     ROW("BATTERY", "%.2f V", board_battery_v());
+#endif
     const int up = (int) uptime();
     ROW("UPTIME", "%02d:%02d:%02d", up / 3600, (up / 60) % 60, up % 60);
     ROW("FPS", "%.1f", p.fps);
@@ -637,9 +685,10 @@ static void draw_app_system(float ox, float oy)
 
 static void draw_app_glyph(float ox, float oy)
 {
-    /* Campo di punti che reagisce al tocco con onde concentriche: ogni frame cambia tutto lo schermo */
-    const int cols = 11, rows = 20;
-    const float px = 15.6f, py = 16.0f;
+    /* Campo di punti che reagisce al tocco con onde concentriche: ogni frame cambia tutto lo schermo.
+     * Passo di circa 16 px su qualunque display (11x20 sul 172x320, 15x20 sul 240x320) */
+    enum { cols = (W * 10 + 78) / 156, rows = (H + 8) / 16 };
+    const float px = (float) W / cols, py = (float) H / rows;
     const float t = U.now;
     /* Per onda: raggio del fronte e attenuazione, calcolati una volta per frame */
     float front[8], amp[8];
@@ -980,11 +1029,12 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
         }
         const float yy = y + U.settings.pos;
         if (phase == 2) {
-            for (int i = 0; i < SET_ROWS; i++) {
-                if (yy >= SET_ROW_Y(i) && yy < SET_ROW_Y(i) + 50) {
+            for (int r = 0; r < SET_ROWS; r++) {
+                if (yy >= SET_ROW_Y(r) && yy < SET_ROW_Y(r) + 50) {
+                    const int i = SET_IDS[r];
                     if (i == 0) {
                         for (int k = 0; k < 3; k++) {
-                            if (fabsf(x - (96 + k * 22)) < 11) {
+                            if (fabsf(x - (W - 76 + k * 22)) < 11) {
                                 set_accent(k);
                             }
                         }
@@ -994,9 +1044,11 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
                         set_toggle(5, U.reduce_motion);
                     } else if (i == 3) {
                         tune(&U.bright_s, 0.3f, 1.0f);
-                        spring_to(&U.bright_s, clampf((x - (M + 14) - 3) / (W - 2 * M - 28 - 6), 0.04f, 1));
+                        spring_to(&U.bright_s, clampf((x - (M + 14) - 3) / (W - 2 * M - 28 - 6), BRIGHT_MIN, 1));
+#if NUCLEO_FULL
                     } else if (i == 4) {
                         sync_page(true);
+#endif
                     } else if (i == 5) {
                         lock_setup();
                     } else if (i == 6) {
@@ -1179,7 +1231,7 @@ static void touch_move(float x, float y)
     }
     case G_CC_SLIDER: {
         const frect_t sl = CC_SLIDER;
-        spring_set(&U.bright_s, clampf((x - sl.x - sl.h / 2) / (sl.w - sl.h), 0.04f, 1));
+        spring_set(&U.bright_s, clampf((x - sl.x - sl.h / 2) / (sl.w - sl.h), BRIGHT_MIN, 1));
         break;
     }
     case G_APP_DISMISS_UP:
@@ -1199,7 +1251,7 @@ static void touch_move(float x, float y)
     case G_SLIDER: {
         /* relativo: il valore si sposta quanto il dito, senza salti */
         const float bw = W - 2 * M - 28 - 6;
-        spring_set(&U.bright_s, clampf(U.slider_v0 + (x - U.slider_x0) / bw, 0.04f, 1));
+        spring_set(&U.bright_s, clampf(U.slider_v0 + (x - U.slider_x0) / bw, BRIGHT_MIN, 1));
         break;
     }
     case G_APP:
@@ -1480,13 +1532,16 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         U.last_seq = t->seq;
         const float ts = t->t_us / 1e6f;
         if (t->down && !U.down) {
+            /* il gesto parte da dove il dito si e' appoggiato, non da dove e' arrivato al frame */
             U.down = true;
-            U.x0 = U.x = t->x;
-            U.y0 = U.y = t->y;
+            U.x0 = t->x0;
+            U.y0 = t->y0;
+            U.x = t->x;
+            U.y = t->y;
             U.t0 = ts;
             vtrack_reset(&U.vt);
             vtrack_add(&U.vt, ts, t->x, t->y);
-            touch_begin(t->x, t->y);
+            touch_begin(t->x0, t->y0);
         } else if (t->down) {
             /* i campioni grezzi servono alla velocita' del lancio */
             U.x = t->x;
@@ -1507,7 +1562,7 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         if (U.app >= 0 && U.app != a && EXT[U.app]) {
             EXT[U.app]->close();
         }
-        for (int k = 0; k < APP_COUNT; k++) {
+        for (int k = 0; k < N_TILE_APPS; k++) {
             if (TILE_APP[k] == a) {
                 U.app_tile = 2 + k;
             }

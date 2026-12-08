@@ -24,7 +24,11 @@
 #include "lcd.h"
 #include "runloop.h"
 
+#if NUCLEO_FULL
 #define GFX_MAX_CMDS    512
+#else
+#define GFX_MAX_CMDS    400     /* senza PSRAM: 13 KB di RAM interna in piu' (il frame piu' fitto ne usa 339) */
+#endif
 #define POOL_BYTES      4096    /* testi e bitmap dei comandi di un frame */
 #define TEXT_MAX        28
 #define CORNER_EXT      1.25f   /* l'angolo continuo si estende oltre il raggio nominale */
@@ -208,12 +212,14 @@ static inline void IRAM_ATTR blend_px(uint16_t *p, uint32_t fgx, uint32_t a5)
     *p = __builtin_bswap16((uint16_t) (r | (r >> 16)));
 }
 
+#if NUCLEO_HAS_PIE
 /* Kernel vettoriali PIE (pie.S): 8 pixel per istruzione, indirizzi allineati a 16 byte */
 extern void pie_fill_blocks(uint16_t *dst, uint32_t blocks8, uint32_t pattern);
 extern void pie_blend_blocks(uint16_t *dst, uint32_t blocks16, const uint8_t *k);
 extern void pie_shade_blocks(uint16_t *dst, uint32_t blocks16, const uint8_t *alpha, const uint8_t *k);
 
 static const uint8_t s_shade_k[2] __attribute__((aligned(4))) = { 0x1F, 0x07 };
+#endif
 
 static inline void IRAM_ATTR shade_px(uint16_t *p, uint32_t a5)
 {
@@ -229,10 +235,12 @@ static inline void IRAM_ATTR shade_px(uint16_t *p, uint32_t a5)
  */
 void IRAM_ATTR gfx_shade_span(uint16_t *p, int n, const uint8_t *a5)
 {
+#if NUCLEO_HAS_PIE
     if (!(((uintptr_t) p) & 7) && !(n & 15) && !(((uintptr_t) a5) & 15)) {
         pie_shade_blocks(p, (uint32_t) n >> 4, a5, s_shade_k);
         return;
     }
+#endif
     for (int i = 0; i < n; i++) {
         if (a5[i]) {
             shade_px(&p[i], a5[i]);
@@ -245,6 +253,7 @@ static inline void IRAM_ATTR fill_row(uint16_t *p, int n, uint16_t csw)
     if (n <= 0) {
         return;
     }
+#if NUCLEO_HAS_PIE
     if (n >= 24) {
         while (((uintptr_t) p) & 15) {
             *p++ = csw;
@@ -259,6 +268,7 @@ static inline void IRAM_ATTR fill_row(uint16_t *p, int n, uint16_t csw)
         }
         return;
     }
+#endif
     if (((uintptr_t) p) & 2) {
         *p++ = csw;
         n--;
@@ -277,6 +287,7 @@ static inline void IRAM_ATTR fill_row(uint16_t *p, int n, uint16_t csw)
 /* Colore costante (non scambiato) con alfa a5 = 0..32 su n pixel del buffer */
 static void IRAM_ATTR blend_span(uint16_t *p, int n, uint16_t color, uint32_t fgx, uint32_t a5)
 {
+#if NUCLEO_HAS_PIE
     if (n >= 32) {
         while (((uintptr_t) p) & 15) {
             blend_px(p++, fgx, a5);
@@ -290,12 +301,16 @@ static void IRAM_ATTR blend_span(uint16_t *p, int n, uint16_t color, uint32_t fg
         p += blk << 4;
         n &= 15;
     }
+#else
+    (void) color;
+#endif
     for (int i = 0; i < n; i++) {
         blend_px(&p[i], fgx, a5);
     }
 }
 
 /* All'avvio: i kernel vettoriali devono dare gli stessi pixel del codice scalare */
+#if NUCLEO_HAS_PIE
 static void pie_selftest(void)
 {
     static uint16_t a[64] __attribute__((aligned(16))), b[64];
@@ -353,6 +368,8 @@ static void pie_selftest(void)
 
 /* ---------------------------------------------------------------- costruzione della lista */
 
+#endif
+
 static void start_worker(void);
 
 void gfx_init(void)
@@ -363,7 +380,9 @@ void gfx_init(void)
         s_prof[i] = 1.0f - powf(1.0f - powf(v, CORNER_N), 1.0f / CORNER_N);
     }
     start_worker();
+#if NUCLEO_HAS_PIE
     pie_selftest();
+#endif
 }
 
 void gfx_begin(void)
@@ -1258,7 +1277,7 @@ static void gfx_worker(void *arg)
 static void start_worker(void)
 {
     for (int k = 0; k < 2; k++) {
-        s_scratch[k] = heap_caps_malloc(LCD_STRIP_PIX * 2, MALLOC_CAP_SPIRAM);
+        s_scratch[k] = heap_caps_malloc(LCD_STRIP_PIX * 2, MALLOC_CAP_SPIRAM);     /* senza PSRAM: niente (opaco) */
     }
     s_w.go = xSemaphoreCreateBinary();
     s_w.done = xSemaphoreCreateBinary();

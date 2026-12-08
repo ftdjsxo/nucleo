@@ -22,13 +22,27 @@
 #include "storage.h"
 #include "runloop.h"
 #include "media.h"
+#if NUCLEO_FULL
 #include "mp4.h"
+#endif
 
 static const char *TAG = "media";
 
+#if NUCLEO_FULL
 #define PCM_MAX     4096            /* campioni mono per giro di decodifica */
 #define OUT_BYTES   9216            /* uscita del decoder: 2048 campioni stereo a 16 bit */
 #define MP3_BUF     8192
+#else
+/*
+ * Senza PSRAM, quanto serve a un frame MP3 e niente di piu' (14,5 KB di RAM interna in meno, che
+ * con la musica accesa servono a Water): ogni giro di decodifica e' un frame, al massimo 1152
+ * campioni (MPEG-1 layer II e III); l'uscita e' un frame stereo a 16 bit; l'ingresso tiene almeno
+ * un frame, che e' lungo al piu' 1728 byte, perche' si ricarica quando ne restano meno di 2048.
+ */
+#define PCM_MAX     1152
+#define OUT_BYTES   (1152 * 2 * 2)
+#define MP3_BUF     4096
+#endif
 #define HIST        256             /* bande dei blocchi in coda: ~6 s di musica */
 #define PRIO_MEDIA  10
 
@@ -309,7 +323,13 @@ typedef struct {
     uint32_t in_len, in_pos, file_pos;      /* in[0] e' il byte file_pos del file */
     uint8_t *out;
     uint32_t out_len;
+    bool ok;                                /* almeno un frame decodificato */
+    bool tried;                             /* il decoder ha gia' visto un frame */
 } mp3src_t;
+
+/* Il decoder MP3 di Espressif si alloca al primo frame: 28,4 KB contigui di RAM interna */
+#define MP3_DEC_RAM (29 * 1024)
+static bool s_open_nomem;                   /* l'ultima mp3_open e' fallita per la RAM */
 
 static bool mp3_refill(mp3src_t *s)
 {
@@ -373,11 +393,21 @@ static int mp3_decode(asrc_t *a, int16_t *mono, int max)
         }
         esp_audio_dec_in_raw_t raw = { .buffer = s->in + s->in_pos, .len = (uint32_t) h.len };
         esp_audio_dec_out_frame_t out = { .buffer = s->out, .len = s->out_len };
+        /* il primo frame alloca lo stato del decoder: se il blocco non c'era, il fallimento e' la RAM */
+        const bool first = !s->tried;
+        const size_t room = first ? heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : 0;
+        s->tried = true;
         const esp_audio_err_t e = esp_audio_dec_process(s->dec, &raw, &out);
         s->in_pos += (uint32_t) h.len;
+        if (e != ESP_AUDIO_ERR_OK && !s->ok && (e == ESP_AUDIO_ERR_MEM_LACK || (first && room < MP3_DEC_RAM))) {
+            /* il decoder non si e' potuto inizializzare: fallirebbe uguale a ogni frame */
+            s->base.nomem = true;
+            return -1;
+        }
         if (e != ESP_AUDIO_ERR_OK || !out.decoded_size) {
             continue;       /* frame rovinato o riserva di bit mancante dopo un salto: il prossimo */
         }
+        s->ok = true;
         const int frames = (int) (out.decoded_size / (2 * h.ch));
         return downmix((const int16_t *) s->out, frames < max ? frames : max, h.ch, mono);
     }
@@ -421,6 +451,7 @@ static void mp3_close(asrc_t *a)
 static asrc_t *mp3_open(const char *path)
 {
     mp3src_t *s = calloc(1, sizeof(*s));
+    s_open_nomem = !s;
     if (!s) {
         return NULL;
     }
@@ -429,9 +460,11 @@ static asrc_t *mp3_open(const char *path)
     s->out = heap_caps_malloc(OUT_BYTES, MALLOC_CAP_INTERNAL);
     s->out_len = OUT_BYTES;
     esp_audio_dec_cfg_t cfg = { .type = ESP_AUDIO_TYPE_MP3 };
+    esp_audio_err_t de = ESP_AUDIO_ERR_FAIL;
     if (s->fd < 0 || !s->in || !s->out || !mp3_probe(s->fd, &s->mi, NULL) ||
-        esp_audio_dec_open(&cfg, &s->dec) != ESP_AUDIO_ERR_OK) {
-        ESP_LOGW(TAG, "MP3 non apribile: %s", path);
+        (de = esp_audio_dec_open(&cfg, &s->dec)) != ESP_AUDIO_ERR_OK) {
+        s_open_nomem = (s->fd >= 0 && (!s->in || !s->out)) || de == ESP_AUDIO_ERR_MEM_LACK;
+        ESP_LOGW(TAG, "MP3 non apribile%s: %s", s_open_nomem ? " (RAM)" : "", path);
         if (s->fd >= 0) {
             close(s->fd);
         }
@@ -483,6 +516,7 @@ static struct {
 
     asrc_t *src;
     bool src_music;
+    volatile bool nomem;            /* l'ultimo brano non e' partito per la RAM (lo mostra Music) */
     volatile int track;
     volatile media_state_t state;
     portMUX_TYPE lock;              /* base e apertura del flusso cambiano insieme */
@@ -593,6 +627,7 @@ static void start_track(int i)
     }
     E.track = i;
     E.src = mp3_open(E.music[i].path);
+    E.nomem = !E.src && s_open_nomem;
     if (!E.src) {
         return;
     }
@@ -748,7 +783,9 @@ static void scan_dir(const char *dir, const char *ext, media_track_t *list, int 
         if (!strcmp(ext, ".mp4")) {
             const int fd = open(t->path, O_RDONLY);
             if (fd >= 0) {
+#if NUCLEO_FULL
                 t->duration = mp4_probe_duration(fd);
+#endif
                 close(fd);
             }
         }
@@ -766,7 +803,7 @@ static void scan(void)
     media_track_t *mu = E.spare_music, *vi = E.spare_video, *ph = E.spare_photos;
     int nm = 0, nv = 0, np = 0;
     scan_dir(SD_ROOT "/music", ".mp3", mu, &nm, MEDIA_MAX);
-    scan_dir(SD_ROOT "/video", ".mp4", vi, &nv, MEDIA_MAX);
+    scan_dir(SD_ROOT "/video", ".mp4", vi, &nv, MEDIA_MAX_VIDEO);
     scan_dir(SD_ROOT "/photos", ".jpg", ph, &np, MEDIA_MAX_PHOTOS);
     if (!nm) {
         scan_dir(SD_ROOT, ".mp3", mu, &nm, MEDIA_MAX);
@@ -842,6 +879,17 @@ static void media_task(void *arg)
         if (!E.eof) {
             if (!E.pend_n) {
                 const int n = E.src->decode(E.src, E.pcm, PCM_MAX);
+                if (n < 0 && E.src->nomem) {
+                    /* niente RAM per il decoder: ci si ferma qui, senza provare i brani dopo
+                       (fallirebbero tutti); Music lo dice e un tocco su play riprova */
+                    ESP_LOGW(TAG, "decoder senza RAM: servono %d KB contigui, il blocco piu' grande e' %u KB",
+                             MP3_DEC_RAM / 1024,
+                             (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL |
+                                                                          MALLOC_CAP_8BIT) / 1024));
+                    close_src();
+                    E.nomem = true;
+                    continue;
+                }
                 if (n <= 0) {
                     E.eof = true;
                     continue;
@@ -873,13 +921,13 @@ static void media_task(void *arg)
 void media_init(void)
 {
     E.q = xQueueCreate(8, sizeof(cmd_t));
-    E.music = heap_caps_calloc(MEDIA_MAX, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.video = heap_caps_calloc(MEDIA_MAX, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.photos = heap_caps_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.spare_music = heap_caps_calloc(MEDIA_MAX, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.spare_video = heap_caps_calloc(MEDIA_MAX, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.spare_photos = heap_caps_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t), MALLOC_CAP_SPIRAM);
-    E.hist = heap_caps_calloc(HIST, sizeof(hist_t), MALLOC_CAP_SPIRAM);
+    E.music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
+    E.video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
+    E.photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
+    E.spare_music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
+    E.spare_video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
+    E.spare_photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
+    E.hist = big_calloc(HIST, sizeof(hist_t));
     E.pcm = heap_caps_malloc(PCM_MAX * sizeof(int16_t), MALLOC_CAP_INTERNAL);
     esp_mp3_dec_register();
     esp_aac_dec_register();
@@ -1022,6 +1070,7 @@ void media_status(media_status_t *st)
     st->state = E.state;
     st->music = E.src_music && E.state != MEDIA_IDLE;
     st->track = E.track;
+    st->nomem = E.nomem;
     st->duration = E.duration;
     st->pos = st->state == MEDIA_IDLE ? 0 : position();
     portEXIT_CRITICAL(&E.lock);

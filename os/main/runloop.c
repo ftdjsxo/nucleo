@@ -18,7 +18,14 @@ typedef struct {
 static QueueHandle_t s_q[QOS_COUNT], s_main;
 static const UBaseType_t PRIO[QOS_COUNT] = { RL_PRIO_INTERACTIVE, RL_PRIO_UTILITY, RL_PRIO_BACKGROUND };
 static const char *NAME[QOS_COUNT] = { "q-interactive", "q-utility", "q-background" };
+#include "nucleo_cfg.h"
+#if NUCLEO_FULL
 static const UBaseType_t DEPTH[QOS_COUNT] = { 8, 8, 32 };
+#define MAIN_DEPTH 16
+#else
+static const UBaseType_t DEPTH[QOS_COUNT] = { 8, 8, 12 };    /* senza PSRAM: 5 KB in meno di code */
+#define MAIN_DEPTH 12
+#endif
 
 static void worker(void *arg)
 {
@@ -35,9 +42,15 @@ void rl_init(void)
 {
     for (int k = 0; k < QOS_COUNT; k++) {
         s_q[k] = xQueueCreate(DEPTH[k], sizeof(item_t));
+#if NUCLEO_FULL
         xTaskCreatePinnedToCore(worker, NAME[k], 4096, s_q[k], PRIO[k], NULL, 0);
+#else
+        /* la coda utility legge la microSD (File): sullo stesso core dell'interrupt del suo bus
+           (board.c), sotto la UI e il decoder */
+        xTaskCreatePinnedToCore(worker, NAME[k], 4096, s_q[k], PRIO[k], NULL, k == QOS_UTILITY ? 1 : 0);
+#endif
     }
-    s_main = xQueueCreate(16, sizeof(item_t));
+    s_main = xQueueCreate(MAIN_DEPTH, sizeof(item_t));
 }
 
 static bool post(QueueHandle_t q, rl_fn fn, const void *data, size_t size)
@@ -86,5 +99,9 @@ void rl_log(const char *fmt, ...)
     n = n < 0 ? 0 : (n > (int) sizeof(b) - 2 ? (int) sizeof(b) - 2 : n);
     b[n] = '\n';
     b[n + 1] = 0;
-    rl_async(QOS_BACKGROUND, print_line, b, n + 2);
+    if (!rl_async(QOS_BACKGROUND, print_line, b, n + 2)) {
+        /* coda piena (una raffica, come la tabella del benchmark): meglio un attimo di attesa che
+           una riga persa */
+        fputs(b, stdout);
+    }
 }

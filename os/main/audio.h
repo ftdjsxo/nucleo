@@ -19,8 +19,14 @@
  * il campionamento vale 160 MHz / (N * 1024): con N = 3 sono 52083,3 Hz esatti.
  * Chiedere 44100 darebbe comunque 52083 Hz, e la musica suonerebbe il 18% piu' acuta.
  */
+#include "nucleo_cfg.h"
+#if NUCLEO_BOARD_ILI9341
+#define AUDIO_RATE_HZ 44100     /* ESP32: PDM TX dell'I2S0 con i divisori del driver */
+#define AUDIO_RATE 44100.0f
+#else
 #define AUDIO_RATE_HZ 52083
 #define AUDIO_RATE (160000000.0f / (3 * 1024))
+#endif
 
 void audio_init(void);
 void audio_set_mute(bool mute);

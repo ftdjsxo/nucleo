@@ -10,9 +10,10 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "font.h"
+#include "lcd.h"
 
-#define GFX_W 172
-#define GFX_H 320
+#define GFX_W LCD_W
+#define GFX_H LCD_H
 
 /* RGB565 nativo */
 #define RGB(r, g, b) ((uint16_t) ((((r) & 0xF8) << 8) | (((g) & 0xFC) << 3) | ((b) >> 3)))

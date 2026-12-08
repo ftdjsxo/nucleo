@@ -85,18 +85,20 @@ static struct {
     double sum_ms, max_ms, render_ms;
 } s_scene[AUTOPILOT_MAX_SCENES];
 
+/* la tabella si stampa subito e in ordine: chi legge la console si ferma su "pilota: fine" */
+#define REPORT_LOG(fmt, ...) printf("I (%lu) %s: " fmt "\n", (unsigned long) (esp_timer_get_time() / 1000), TAG, ##__VA_ARGS__)
 static void autopilot_report(void)
 {
-    UI_LOG("pilota: risultati per scena");
-    UI_LOG("pilota: %-26s %6s %6s %8s %8s %8s %6s %6s", "scena", "frame", "ridis.", "medio", "max",
+    REPORT_LOG("pilota: risultati per scena");
+    REPORT_LOG("pilota: %-26s %6s %6s %8s %8s %8s %6s %6s", "scena", "frame", "ridis.", "medio", "max",
              "render", ">16.7", "persi");
     for (int k = 0; k < autopilot_scene_count(); k++) {
         const int n = s_scene[k].presented;
-        UI_LOG("pilota: %-26s %6d %6d %5.2f ms %5.2f ms %5.2f ms %6d %6d", autopilot_scene_name(k),
+        REPORT_LOG("pilota: %-26s %6d %6d %5.2f ms %5.2f ms %5.2f ms %6d %6d", autopilot_scene_name(k),
                  s_scene[k].frames, n, n ? s_scene[k].sum_ms / n : 0, s_scene[k].max_ms,
                  n ? s_scene[k].render_ms / n : 0, s_scene[k].late, s_scene[k].dropped);
     }
-    UI_LOG("pilota: fine");
+    REPORT_LOG("pilota: fine");
 }
 #endif
 
@@ -209,7 +211,18 @@ static void memory_benchmark(void)
     const size_t big = 256 * 1024, small = 32 * 1024;
     uint8_t *ps_a = heap_caps_malloc(big, MALLOC_CAP_SPIRAM), *ps_b = heap_caps_malloc(big, MALLOC_CAP_SPIRAM);
     uint8_t *in_a = heap_caps_malloc(small, MALLOC_CAP_INTERNAL), *in_b = heap_caps_malloc(small, MALLOC_CAP_INTERNAL);
-    if (!ps_a || !ps_b || !in_a || !in_b) {
+    if (in_a && in_b && (!ps_a || !ps_b)) {
+        /* senza PSRAM: solo RAM interna e flash */
+        memset(in_a, 3, small);
+        const double i2i = copy_mbs(in_b, in_a, small, 16);
+        const int64_t t2 = esp_timer_get_time();
+        for (size_t o = 0; o + small <= LCD_W * LCD_H * 2; o += small) {
+            memcpy(in_b, (const uint8_t *) photo_px + o, small);
+        }
+        const double f2i = (double) (LCD_W * LCD_H * 2 / small * small) / (esp_timer_get_time() - t2);
+        UI_LOG("memoria: interna->interna %.0f MB/s | flash->interna %.0f (MB/s) | niente PSRAM | heap interno libero %u KB",
+               i2i, f2i, (unsigned) (heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    } else if (!ps_a || !ps_b || !in_a || !in_b) {
         UI_LOG("memoria: niente buffer per la prova");
     } else {
         memset(ps_a, 1, big);
@@ -231,10 +244,10 @@ static void memory_benchmark(void)
         const double i2i = copy_mbs(in_b, in_a, small, 16);
         /* flash: la foto di Water (110 KB in rodata), la prima volta fuori dalla cache */
         const int64_t t2 = esp_timer_get_time();
-        for (size_t o = 0; o + small <= 172 * 320 * 2; o += small) {
+        for (size_t o = 0; o + small <= LCD_W * LCD_H * 2; o += small) {
             memcpy(in_b, (const uint8_t *) photo_px + o, small);
         }
-        const double f2i = (double) (172 * 320 * 2 / small * small) / (esp_timer_get_time() - t2);
+        const double f2i = (double) (LCD_W * LCD_H * 2 / small * small) / (esp_timer_get_time() - t2);
         UI_LOG("memoria: interna->interna %.0f MB/s | PSRAM->interna %.0f | interna->PSRAM %.0f | PSRAM->PSRAM %.0f | "
                "flash->interna %.0f (MB/s, veri solo sulla scheda)",
                i2i, p2i, i2p, p2p, f2i);
@@ -332,6 +345,12 @@ static void ui_task(void *arg)
         ui_cycles += esp_cpu_get_cycle_count() - cu;
 
         gfx_stats_t st;
+        if (!vsync_ok() && P.pending) {
+            /* senza sincronizzazione il conto del frame prima si chiude qui: la scena di questo
+               si e' costruita mentre le sue ultime strisce erano ancora sul bus */
+            lcd_wait_idle();
+            finish_pending();
+        }
         const int64_t tp = esp_timer_get_time();
         gfx_present(false, &st);
         const int64_t tq = esp_timer_get_time();
@@ -357,11 +376,6 @@ static void ui_task(void *arg)
 #ifdef NUCLEO_AUTOPILOT
             P.sc = (ap && sc >= 0) ? sc : -1;
 #endif
-            if (!vsync_ok()) {
-                /* senza sincronizzazione nessun frame successivo chiude il conto: si chiude qui */
-                lcd_wait_idle();
-                finish_pending();
-            }
         } else if (!lcd_busy()) {
             finish_pending();
             /* frame senza scrittura e bus libero: la linea letta corregge la fase */
@@ -381,9 +395,11 @@ static void ui_task(void *arg)
             perf.dropped = dropped;
             perf.cmds = st.cmds;
             ui_set_perf(&perf);
-            UI_LOG("fps %.1f | ridisegnati %d | frame %.2f ms (max %.2f) | render %.2f ms | spi %.0f%% | persi %d | oltre 16.7ms %d | cmd %d",
+            UI_LOG("fps %.1f | ridisegnati %d | frame %.2f ms (max %.2f) | render %.2f ms | spi %.0f%% | persi %d | oltre 16.7ms %d | cmd %d"
+                   " | RAM libera %u KB (blocco %u)",
                      perf.fps, F.presented, perf.frame_ms, F.frame_max, perf.render_ms, perf.spi_pct, dropped, F.late,
-                     (int) st.cmds);
+                     (int) st.cmds, (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024),
+                     (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
             /* Profilo in migliaia di cicli per frame */
             const double nf = frames ? frames : 1;
             UI_LOG("kcicli/frame: ui %.0f diff %.0f | rect %.0f dot %.0f text %.0f dottext %.0f icon %.0f",
@@ -420,14 +436,109 @@ static void ui_task(void *arg)
     }
 }
 
+/* RAM interna libera dopo ogni passo dell'avvio: senza PSRAM e' la risorsa che finisce prima */
+static void heap_step(const char *what)
+{
+#if !NUCLEO_FULL
+    ESP_LOGI(TAG, "RAM dopo %s: libera %u KB, blocco massimo %u KB", what,
+             (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024),
+             (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
+#else
+    (void) what;
+#endif
+}
+
+#if NUCLEO_BOARD_ILI9341
+/*
+ * ESP32 (ILI9341 e microSD sul driver SPI di ESP-IDF): ogni bus ha l'interrupt sul core 1 e
+ * va usato solo da li'. Il blocco del bus passa il turno fra l'ISR e un task che fa transazioni
+ * sincrone; se il task gira sull'altro core puo' rilasciare il bus mentre l'ISR sta ancora
+ * uscendo, e l'ISR legge un dispositivo azzerato (LoadProhibited in spi_bus_lock_bg_exit).
+ * La UI imposta la finestra con transazioni sincrone a ogni striscia: anche l'avvio del
+ * display e la calibrazione della scansione girano quindi sul core 1.
+ */
+typedef struct {
+    void (*fn)(void);
+    bool (*fn_b)(void);
+    bool ret;
+    SemaphoreHandle_t done;
+} core1_job_t;
+
+static void core1_task(void *arg)
+{
+    core1_job_t *j = arg;
+    if (j->fn) {
+        j->fn();
+    } else {
+        j->ret = j->fn_b();
+    }
+    xSemaphoreGive(j->done);
+    vTaskDelete(NULL);
+}
+
+static bool on_core1(void (*fn)(void), bool (*fn_b)(void))
+{
+    core1_job_t j = { .fn = fn, .fn_b = fn_b, .done = xSemaphoreCreateBinary() };
+    xTaskCreatePinnedToCore(core1_task, "init-c1", 6144, &j, uxTaskPriorityGet(NULL), NULL, 1);
+    xSemaphoreTake(j.done, portMAX_DELAY);
+    vSemaphoreDelete(j.done);
+    return j.ret;
+}
+#endif
+
+#if NUCLEO_WIFI_PROBE
+#include "esp_wifi.h"
+#include "esp_netif.h"
+#include "esp_event.h"
+/* Prova: quanta RAM interna chiede il Wi-Fi (stazione, una scansione), sopra Nucleo che gira */
+static void wifi_probe(void)
+{
+    heap_step("prima del Wi-Fi");
+    esp_netif_init();
+    esp_event_loop_create_default();
+    esp_netif_create_default_wifi_sta();
+    heap_step("netif");
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t e = esp_wifi_init(&cfg);
+    ESP_LOGI(TAG, "esp_wifi_init: %s", esp_err_to_name(e));
+    heap_step("esp_wifi_init");
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    e = esp_wifi_start();
+    ESP_LOGI(TAG, "esp_wifi_start: %s", esp_err_to_name(e));
+    heap_step("esp_wifi_start");
+    e = esp_wifi_scan_start(NULL, true);
+    uint16_t n = 0;
+    esp_wifi_scan_get_ap_num(&n);
+    wifi_ap_record_t rec[6];
+    uint16_t m = 6;
+    esp_wifi_scan_get_ap_records(&m, rec);
+    ESP_LOGI(TAG, "scansione: %s, %u reti", esp_err_to_name(e), n);
+    for (int i = 0; i < m; i++) {
+        ESP_LOGI(TAG, "  rete %d: %d dBm, canale %d", i + 1, rec[i].rssi, rec[i].primary);   /* niente nomi */
+    }
+    heap_step("scansione");
+    ESP_LOGI(TAG, "RAM minima dall'avvio: %u KB",
+             (unsigned) (heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
+}
+#endif
+
 void app_main(void)
 {
     ESP_LOGI(TAG, "Nucleo 0.1");
+    heap_step("l'avvio");
     rl_init();
+    heap_step("runloop");
+#if NUCLEO_BOARD_ILI9341
+    on_core1(lcd_init, NULL);       /* il display e' del core 1, come la UI (vedi on_core1) */
+#else
     /* Driver video e touch dal core 0: i loro interrupt restano qui */
     lcd_init();
+#endif
+    heap_step("display");
     board_init();
+    heap_step("touch");
     audio_init();
+    heap_step("audio");
 
     s_tick = xSemaphoreCreateCounting(16, 0);
     const esp_timer_create_args_t targs = {
@@ -437,6 +548,8 @@ void app_main(void)
     };
 #ifdef NUCLEO_NO_VSYNC
     if (false) {
+#elif NUCLEO_BOARD_ILI9341
+    if (on_core1(NULL, vsync_init)) {
 #else
     if (vsync_init()) {
 #endif
@@ -452,4 +565,10 @@ void app_main(void)
     /* scheda, libreria e decoder in background, dopo la misura della scansione: la
      * calibrazione legge il pannello a raffica e non deve dividere il tempo con altro */
     media_init();
+    heap_step("media");
+    vTaskDelay(pdMS_TO_TICKS(3000));
+    heap_step("3 s");
+#if NUCLEO_WIFI_PROBE
+    wifi_probe();
+#endif
 }

@@ -12,11 +12,20 @@
 #include "audio.h"
 #include "runloop.h"
 
+#include "nucleo_cfg.h"
+#if NUCLEO_BOARD_ILI9341
+#define BUZZER_GPIO     CONFIG_NUCLEO_PIN_AUDIO
+#else
 #define BUZZER_GPIO     2
+#endif
 #define BLOCK           256             /* campioni per giro del mixer (5.8 ms) */
 #define DMA_DESC        6
 #define DMA_FRAMES      240             /* latenza della DMA: 6 x 240 campioni = 33 ms */
+#if NUCLEO_FULL
 #define RING            (48000 * 2)     /* 2 s di flusso alla frequenza massima */
+#else
+#define RING            (8192)          /* senza PSRAM: 186 ms a 44,1 kHz, 16 KB di RAM interna */
+#endif
 #define SINE_N          1024
 
 static const char *TAG = "audio";
@@ -166,7 +175,7 @@ void audio_init(void)
     for (int i = 0; i < SINE_N; i++) {
         s_sine[i] = (int16_t) (sinf(i * 6.2831853f / SINE_N) * 32767);
     }
-    A.ring = heap_caps_malloc(RING * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+    A.ring = big_malloc(RING * sizeof(int16_t));
     A.space = xSemaphoreCreateBinary();
 
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);

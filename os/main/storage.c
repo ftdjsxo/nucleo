@@ -7,7 +7,13 @@
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
 #include "sdmmc_cmd.h"
+#include "lcd.h"
+#if NUCLEO_BOARD_ILI9341
+#include "driver/sdspi_host.h"
+#include "board.h"
+#else
 #include "driver/sdmmc_host.h"
+#endif
 #include "runloop.h"
 #include "storage.h"
 
@@ -30,6 +36,24 @@ static void notify(void *data)
 static void mount_task(void *arg)
 {
     (void) arg;
+    const esp_vfs_fat_sdmmc_mount_config_t mc = {
+        .format_if_mount_failed = false,
+        .max_files = 6,
+        .allocation_unit_size = 16 * 1024,
+    };
+#if NUCLEO_BOARD_ILI9341
+    /* microSD del modulo in modo SPI, sul bus del touch (board.c); a 20 MHz: ~1,5 MB/s, la musica ne usa 16 KB/s */
+    esp_err_t err = ESP_ERR_NOT_FOUND;
+    if (CONFIG_NUCLEO_PIN_SD_CS >= 0) {
+        sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+        host.slot = board_sd_spi_host();
+        host.max_freq_khz = 20000;
+        sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+        slot.gpio_cs = CONFIG_NUCLEO_PIN_SD_CS;
+        slot.host_id = host.slot;
+        err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mc, &s_card);
+    }
+#else
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
     host.max_freq_khz = SDMMC_FREQ_HIGHSPEED;       /* 40 MHz x 4 bit: ~15 MB/s, il video ne usa 0,2 */
     sdmmc_slot_config_t slot = SDMMC_SLOT_CONFIG_DEFAULT();
@@ -41,12 +65,8 @@ static void mount_task(void *arg)
     slot.d2 = 13;
     slot.d3 = 14;
     slot.flags |= SDMMC_SLOT_FLAG_INTERNAL_PULLUP;
-    const esp_vfs_fat_sdmmc_mount_config_t mc = {
-        .format_if_mount_failed = false,
-        .max_files = 6,
-        .allocation_unit_size = 16 * 1024,
-    };
     const esp_err_t err = esp_vfs_fat_sdmmc_mount(SD_ROOT, &host, &slot, &mc, &s_card);
+#endif
     if (err == ESP_OK) {
         ESP_LOGI(TAG, "%s, %llu MB, %u kHz", s_card->cid.name,
                  (unsigned long long) s_card->csd.capacity * s_card->csd.sector_size >> 20,

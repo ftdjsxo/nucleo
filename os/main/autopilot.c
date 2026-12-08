@@ -10,6 +10,7 @@
 #include <stddef.h>
 #include "autopilot.h"
 #include "lock.h"
+#include "lcd.h"
 
 enum { SCENE, TAP, SWIPE, LOCK, END };
 
@@ -26,7 +27,129 @@ typedef struct {
 #define SWIPE_(t, x0, y0, x1, y1, d) { t, SWIPE, x0, y0, x1, y1, d, NULL }
 #define LOCK_(t)                     { t, LOCK, 0, 0, 0, 0, 0, NULL }  /* come il pulsante BOOT */
 
-#ifndef NUCLEO_DEMO
+#if !defined(NUCLEO_DEMO) && !NUCLEO_FULL
+/*
+ * Versione leggera (ESP32 + ILI9341, 240x320; nell'emulatore la build lite240): le stesse scene
+ * senza Video e Photos. Dentro le app le x scalano con lo schermo (X: il tastierino e i gesti
+ * sono in proporzione); i tile della home stanno a meta' di ciascuna colonna (CL, CR).
+ * Home con 9 app: in cima 3D e Water a y 235, Piano e Files a y 300; in fondo (scorsa di 262 px)
+ * Music e Glyph a y 121, Timer e System a 195, Settings a 269.
+ */
+#define X(v) ((v) * (float) LCD_W / 172.0f)
+#define CM (LCD_W / 2.0f)
+#define CL (8 + (LCD_W - 24) / 4.0f)
+#define CR (LCD_W - 8 - (LCD_W - 24) / 4.0f)
+static const step_t SCRIPT[] = {
+    S_(0.0f, "avvio"),
+    S_(2.5f, "home: lancio e rimbalzo"),
+    SWIPE_(2.6f, CM, 280, CM, 60, 0.14f),
+    SWIPE_(4.2f, CM, 60, CM, 300, 0.12f),
+
+    S_(6.0f, "3D: apertura"),
+    TAP_(6.0f, CL, 235, 0.08f),
+    S_(7.0f, "3D punti: rotazione"),
+    SWIPE_(7.6f, X(40), 200, X(130), 230, 0.40f),
+    S_(9.5f, "3D punti: cambio forma"),
+    TAP_(9.5f, CM, 170, 0.08f),
+    S_(11.5f, "3D: pagina"),
+    SWIPE_(11.5f, X(150), 200, X(20), 205, 0.11f),
+    S_(12.5f, "3D solido"),
+    TAP_(13.6f, CM, 170, 0.08f),
+    SWIPE_(14.3f, X(30), 220, X(110), 200, 0.30f),
+    S_(15.5f, "3D: pagina"),
+    SWIPE_(15.5f, X(150), 200, X(20), 205, 0.11f),
+    S_(16.5f, "3D onde"),
+    TAP_(16.7f, X(60), 230, 0.08f),
+    TAP_(17.4f, X(120), 150, 0.08f),
+    S_(19.5f, "chiusura app"),
+    SWIPE_(19.5f, CM, 316, CM, 120, 0.26f),
+
+    S_(21.0f, "Water: apertura"),
+    TAP_(21.0f, CR, 235, 0.08f),
+    S_(22.2f, "Water: goccia"),
+    TAP_(22.2f, X(70), 120, 0.08f),
+    S_(23.7f, "Water: scia"),
+    SWIPE_(23.7f, X(20), 200, X(150), 260, 0.50f),
+    S_(25.7f, "Water: ritorno alla calma"),
+    S_(29.0f, "chiusura app"),
+    SWIPE_(29.0f, CM, 316, CM, 120, 0.26f),
+
+    S_(30.5f, "Piano: apertura"),
+    TAP_(30.5f, CL, 300, 0.08f),
+    S_(31.5f, "Piano: note e glissando"),
+    TAP_(31.6f, X(50), 285, 0.35f),
+    TAP_(32.1f, X(50), 235, 0.35f),
+    TAP_(32.6f, X(50), 184, 0.35f),
+    SWIPE_(33.2f, X(50), 290, X(50), 110, 0.90f),
+    TAP_(34.4f, X(140), 272, 0.30f),
+    S_(35.0f, "chiusura app"),
+    SWIPE_(35.0f, CM, 316, CM, 120, 0.26f),
+
+    S_(36.5f, "home: scorrimento lento"),
+    SWIPE_(36.5f, CM, 300, CM, 40, 1.50f),
+    SWIPE_(38.0f, CM, 300, CM, 60, 0.20f),  /* in fondo di sicuro */
+    S_(38.6f, "Settings: apertura"),
+    TAP_(38.6f, CL, 269, 0.08f),
+    S_(39.8f, "Settings: scroll"),
+    SWIPE_(39.8f, CM, 270, CM, 100, 0.16f),
+    SWIPE_(40.8f, CM, 90, CM, 280, 0.16f),
+    S_(42.0f, "chiusura app"),
+    SWIPE_(42.0f, CM, 316, CM, 120, 0.26f),
+    S_(43.5f, "centro di controllo"),
+    SWIPE_(43.5f, CM, 4, CM, 230, 0.35f),
+    SWIPE_(44.6f, X(40), 63, X(150), 63, 0.60f),
+    SWIPE_(45.6f, CM, 300, CM, 60, 0.26f),
+    S_(46.8f, "Glyph"),
+    TAP_(46.8f, CR, 121, 0.08f),
+    TAP_(48.0f, X(40), 80, 0.06f),
+    SWIPE_(48.3f, X(30), 150, X(150), 250, 0.50f),
+    TAP_(49.0f, X(130), 60, 0.06f),
+    S_(50.5f, "chiusura app"),
+    SWIPE_(50.5f, CM, 316, CM, 120, 0.26f),
+
+    /* Musica dalla microSD (se c'e'): Music a sinistra, nella fila di Glyph */
+    S_(52.0f, "Music: apertura"),
+    TAP_(52.0f, CL, 121, 0.08f),
+    S_(54.0f, "Music: avvio brano"),
+    TAP_(54.0f, CM, 71, 0.08f),
+    S_(55.5f, "Music: riproduzione"),
+    S_(59.5f, "Music: brano successivo"),
+    TAP_(59.5f, X(136), 280, 0.08f),
+    S_(61.5f, "Music: pausa e ripresa"),
+    TAP_(61.5f, CM, 280, 0.08f),
+    TAP_(62.5f, CM, 280, 0.08f),
+    S_(63.5f, "Music: salto nel brano"),
+    SWIPE_(63.5f, X(40), 222, X(120), 222, 0.50f),
+    S_(65.0f, "Music: libreria"),
+    SWIPE_(65.0f, X(40), 160, X(150), 160, 0.30f),
+    S_(66.5f, "chiusura app"),
+    SWIPE_(66.5f, CM, 316, CM, 120, 0.26f),
+    S_(68.0f, "home con la musica"),
+    SWIPE_(68.0f, CM, 120, CM, 300, 0.30f),
+    /* Water mentre la musica suona: il decoder MP3 tiene 39 KB e la superficie deve stare nel resto */
+    S_(69.5f, "Water con la musica"),
+    TAP_(69.5f, CR, 235, 0.08f),
+    TAP_(70.7f, X(70), 120, 0.08f),
+    SWIPE_(71.5f, X(20), 200, X(150), 260, 0.50f),
+    S_(73.5f, "chiusura app"),
+    SWIPE_(73.5f, CM, 316, CM, 120, 0.26f),
+
+    /* Schermata di blocco (il copione ha il codice 1234): nuvola, tastierino, sblocco */
+    S_(75.5f, "Lock: blocco"),
+    LOCK_(75.5f),
+    S_(76.1f, "Lock: nuvola di punti"),
+    S_(78.5f, "Lock: verso il codice"),
+    SWIPE_(78.5f, CM, 300, CM, 120, 0.25f),
+    S_(79.7f, "Lock: codice"),
+    TAP_(79.9f, X(38), 172, 0.08f),
+    TAP_(80.3f, X(86), 172, 0.08f),
+    TAP_(80.7f, X(134), 172, 0.08f),
+    TAP_(81.1f, X(38), 210, 0.08f),
+    S_(81.2f, "Lock: sblocco"),
+    { 83.0f, END, 0, 0, 0, 0, 0, NULL },
+};
+
+#elif !defined(NUCLEO_DEMO)
 static const step_t SCRIPT[] = {
     S_(0.0f, "avvio"),
     S_(2.5f, "home: lancio e rimbalzo"),
@@ -318,10 +441,15 @@ bool autopilot_touch(float now, touch_state_t *t)
     if (down || A.was_down) {
         A.seq++;
     }
+    const bool began = down && !A.was_down;
     A.was_down = down;
     t->down = down;
     t->x = down ? x : t->x;
     t->y = down ? y : t->y;
+    if (began) {
+        t->x0 = x;
+        t->y0 = y;
+    }
     t->rx = t->x;               /* i campioni del copione sono gia' all'istante del frame */
     t->ry = t->y;
     t->t_us = (int64_t) (now * 1e6f);

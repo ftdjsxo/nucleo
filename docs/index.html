@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nucleo</title>
+<meta name="description" content="Nucleo: a fluid operating system for the ESP32-S3. 60 frames per second on a 1.47-inch display.">
+<meta name="theme-color" content="#000000">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 16 16%27%3E%3Ccircle cx=%278%27 cy=%278%27 r=%276%27 fill=%27%23FF5A1F%27/%3E%3C/svg%3E">
+<link rel="stylesheet" href="site/site.css">
+</head>
+<body>
+
+<header class="nav" id="top">
+  <div class="nav-in">
+    <a class="brand" href="#overview" aria-label="Nucleo"><i class="led"></i><span data-dot="NUCLEO" data-pitch="3" data-r="1.15"></span></a>
+    <nav class="links" aria-label="Sections">
+      <a href="#fluid"><span class="en">Fluidity</span><span class="it">Fluidità</span></a>
+      <a href="#design">Design</a>
+      <a href="#motion"><span class="en">Motion</span><span class="it">Movimento</span></a>
+      <a href="#apps">App</a>
+      <a href="#sync">Sync</a>
+      <a href="#standard"><span class="en">Standard</span><span class="it">Standard</span></a>
+      <a href="#specs"><span class="en">Specs</span><span class="it">Specifiche</span></a>
+    </nav>
+    <div class="nav-r">
+      <button class="lang" type="button" id="lang" aria-label="Language / Lingua"><span class="en">IT</span><span class="it">EN</span></button>
+      <a class="pill sm" href="#start"><span class="en">Get Nucleo</span><span class="it">Scarica Nucleo</span></a>
+    </div>
+  </div>
+</header>
+
+<main>
+
+<!-- HERO -->
+<section class="hero" id="overview">
+  <canvas class="hero-gl" id="cloud" aria-hidden="true"></canvas>
+  <div class="hero-copy">
+    <h1 class="wordmark"><span class="sr">Nucleo</span><span data-dot="NUCLEO" data-pitch="13" data-r="5.2" data-ghost="1" aria-hidden="true"></span></h1>
+    <p class="hero-h"><span class="en">Fluid. On a 1.47‑inch screen.</span><span class="it">Fluido. Su uno schermo da 1,47 pollici.</span></p>
+    <p class="lede"><span class="en">An operating system for the ESP32-S3 that runs at <b>60 frames per second</b>, locked to the panel, without a single torn frame.</span><span class="it">Un sistema operativo per ESP32-S3 che gira a <b>60 frame al secondo</b>, agganciato al pannello, senza un solo frame strappato.</span></p>
+    <div class="ctas">
+      <button class="pill" type="button" data-film><span class="en">Watch the film</span><span class="it">Guarda il film</span> <i class="play"></i></button>
+      <a class="link" href="#start"><span class="en">Try it now</span><span class="it">Provalo subito</span> <i class="chev"></i></a>
+    </div>
+  </div>
+  <div class="hero-device">
+    <div class="device" id="hero-device">
+      <div class="glass">
+        <canvas id="lock" width="172" height="320" aria-label="Nucleo lock screen: swipe up, then enter 1234"></canvas>
+        <video id="hero-video" class="crop" muted playsinline preload="metadata" src="media/nucleo-demo.mp4" aria-hidden="true"></video>
+      </div>
+    </div>
+    <p class="hint" id="lock-hint"><span class="en">Swipe up on the screen. The passcode is <b>1234</b>.</span><span class="it">Scorri in su sullo schermo. Il codice è <b>1234</b>.</span></p>
+    <button class="boot" type="button" id="boot" hidden><i></i><span class="en">Lock (BOOT)</span><span class="it">Blocca (BOOT)</span></button>
+  </div>
+</section>
+
+<!-- 60 FPS -->
+<section class="band" id="fluid">
+  <div class="wrap">
+    <div class="eyebrow" data-dot="60 FPS" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Sixty frames a second.<br>Every second.</span><span class="it">Sessanta frame al secondo.<br>Ogni secondo.</span></h2>
+    <p class="lede"><span class="en">Nucleo reads the panel's scan line and sends every frame <b>ahead of the beam or behind it, never across it</b>. No tearing, and no extra wire: the ESP32-S3 board has no TE pin, so Nucleo asks the display where it is drawing.</span><span class="it">Nucleo legge la riga che il pannello sta disegnando e manda ogni frame <b>davanti al fascio o dietro, mai attraverso</b>. Niente strappi e nessun filo in più: la scheda non ha il pin TE, così Nucleo chiede al display dove sta disegnando.</span></p>
+    <div class="stats">
+      <div class="stat"><div class="num" data-dot="16.7" data-pitch="6" data-r="2.3"></div><p><span class="en">milliseconds per frame. The whole budget.</span><span class="it">millisecondi per frame. Tutto il budget.</span></p></div>
+      <div class="stat"><div class="num" data-dot="0" data-pitch="6" data-r="2.3" data-accent="1"></div><p><span class="en">frames lost in 47 benchmark scenes.<sup>1</sup></span><span class="it">frame persi in 47 scene di prova.<sup>1</sup></span></p></div>
+      <div class="stat"><div class="num" data-dot="0" data-pitch="6" data-r="2.3" data-accent="1"></div><p><span class="en">torn refreshes out of 7,102.<sup>1</sup></span><span class="it">refresh strappati su 7.102.<sup>1</sup></span></p></div>
+      <div class="stat"><div class="num" data-dot="2" data-pitch="6" data-r="2.3"></div><p><span class="en">cores drawing every frame, in strips of 32 rows.</span><span class="it">core che disegnano ogni frame, a strisce di 32 righe.</span></p></div>
+    </div>
+    <figure class="chart">
+      <figcaption><b><span class="en">Every scene under budget.</span><span class="it">Ogni scena nel budget.</span></b> <span class="en">The slowest frame of each benchmark scene at 240 MHz, against the 16.7 ms line.<sup>1</sup></span><span class="it">Il frame più lento di ogni scena di prova a 240 MHz, contro la linea dei 16,7 ms.<sup>1</sup></span></figcaption>
+      <div class="bars" id="bars" role="img" aria-label="47 bars, all under 16.7 ms; the slowest is 13.8 ms"></div>
+      <div class="axis"><span>0 ms</span><span class="budget-l">16.7 ms</span></div>
+    </figure>
+  </div>
+</section>
+
+<!-- DESIGN -->
+<section class="band" id="design">
+  <div class="wrap split">
+    <div>
+      <div class="eyebrow" data-dot="DESIGN" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+      <h2><span class="en">Drawn in dots.</span><span class="it">Disegnato a punti.</span></h2>
+      <p class="lede"><span class="en">A 5 × 7 dot matrix for the clock, the headings and every icon. Space Grotesk for everything you read. Black for the glass, and <b>one accent colour</b>, chosen by you.</span><span class="it">Una matrice di 5 × 7 punti per l'orologio, i titoli e ogni icona. Space Grotesk per tutto ciò che leggi. Il nero per il vetro e <b>un solo colore d'accento</b>, scelto da te.</span></p>
+      <div class="accents" role="radiogroup" aria-label="Accent">
+        <button type="button" role="radio" aria-checked="true" data-accent-set="#FF5A1F" style="--c:#FF5A1F"><i></i><span class="en">Orange</span><span class="it">Arancio</span></button>
+        <button type="button" role="radio" aria-checked="false" data-accent-set="#E8192C" style="--c:#E8192C"><i></i><span class="en">Red</span><span class="it">Rosso</span></button>
+        <button type="button" role="radio" aria-checked="false" data-accent-set="#F4F4F4" style="--c:#F4F4F4"><i></i><span class="en">White</span><span class="it">Bianco</span></button>
+      </div>
+      <p class="small"><span class="en">Try it: the accent changes this whole page, as it changes the whole system in Settings.</span><span class="it">Provalo: l'accento cambia tutta la pagina, come cambia tutto il sistema nelle Impostazioni.</span></p>
+    </div>
+    <div class="clock-card">
+      <div class="clock" id="clock" aria-label="09:41"></div>
+      <p class="date">SUN&nbsp;&nbsp;06&nbsp;&nbsp;DEC</p>
+      <div class="icons" id="icons"></div>
+    </div>
+  </div>
+</section>
+
+<!-- MOTION -->
+<section class="band" id="motion">
+  <div class="wrap split rev">
+    <div>
+      <div class="eyebrow" data-dot="MOTION" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+      <h2><span class="en">Every motion<br>is a spring.</span><span class="it">Ogni movimento<br>è una molla.</span></h2>
+      <p class="lede"><span class="en">A response and a damping, as in SwiftUI. Interrupt it at any moment and it keeps its velocity. <b>Apps open from their tile</b> and fold back into it.</span><span class="it">Una risposta e uno smorzamento, come in SwiftUI. Interrompila quando vuoi e conserva la sua velocità. <b>Le app si aprono dal loro riquadro</b> e ci rientrano.</span></p>
+      <p class="small"><span class="en">Tap a tile. These are the springs of the system, running on this page: press 0.20 / 1.00, release 0.38 / 0.58, open 0.36 / 0.88, close 0.34 / 0.90.</span><span class="it">Tocca un riquadro. Sono le molle del sistema, che girano su questa pagina: pressione 0,20 / 1,00, rilascio 0,38 / 0,58, apertura 0,36 / 0,88, chiusura 0,34 / 0,90.</span></p>
+    </div>
+    <div class="home-wrap">
+      <div class="device home-dev">
+        <div class="glass home" id="home">
+          <div class="status"><i class="led"></i><span>NUCLEO</span><b>82</b></div>
+          <div class="tiles" id="tiles"></div>
+          <div class="win" id="win" hidden><img alt=""><button type="button" aria-label="Close"></button></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- 3D -->
+<section class="band dark3d" id="three">
+  <div class="wrap center">
+    <div class="eyebrow" data-dot="3D" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Real-time 3D.<br>On a microcontroller.</span><span class="it">3D in tempo reale.<br>Su un microcontrollore.</span></h2>
+    <p class="lede"><span class="en">Three hundred points, sorted by depth every frame. A geodesic sphere lit from above. A field of waves you can disturb. <b>The same maths as the app, ported line by line to WebGL.</b></span><span class="it">Trecento punti, ordinati per profondità a ogni frame. Una sfera geodetica illuminata dall'alto. Un campo di onde da disturbare. <b>La stessa matematica dell'app, portata riga per riga in WebGL.</b></span></p>
+  </div>
+  <div class="stage">
+    <canvas id="gl3d" aria-label="3D: drag to turn, tap to change shape or make a wave"></canvas>
+    <div class="pager" id="pager" role="tablist">
+      <button type="button" role="tab" aria-selected="true" data-page="0">PUNTI</button>
+      <button type="button" role="tab" aria-selected="false" data-page="1">SOLIDO</button>
+      <button type="button" role="tab" aria-selected="false" data-page="2">ONDE</button>
+    </div>
+    <p class="hint"><span class="en">Drag to turn it. Tap to change shape, or to drop a wave.</span><span class="it">Trascina per girarlo. Tocca per cambiare forma, o per far cadere un'onda.</span></p>
+  </div>
+</section>
+
+<!-- WATER + LOCK -->
+<section class="band" id="water">
+  <div class="wrap split">
+    <div>
+      <div class="eyebrow" data-dot="WATER" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+      <h2><span class="en">Touch the water.</span><span class="it">Tocca l'acqua.</span></h2>
+      <p class="lede"><span class="en">A wave equation over 86 × 160 cells, in integers, as fast as the chip allows. The slope of the surface bends the photo and catches the light. <b>One core simulates the next frame while the other draws this one.</b></span><span class="it">Un'equazione delle onde su 86 × 160 celle, in numeri interi, veloce quanto il chip permette. La pendenza della superficie piega la foto e cattura la luce. <b>Un core calcola il frame dopo mentre l'altro disegna questo.</b></span></p>
+      <p class="small"><span class="en">Move or drag across the screen. Photo: the Bahamas from the International Space Station (NASA).</span><span class="it">Muovi o trascina sullo schermo. Foto: le Bahamas dalla Stazione Spaziale Internazionale (NASA).</span></p>
+    </div>
+    <div class="device-col">
+      <div class="device"><div class="glass"><canvas id="water-c" width="172" height="320" aria-label="Water: move across the photo to make waves"></canvas></div></div>
+    </div>
+  </div>
+</section>
+
+<!-- APPS -->
+<section class="band" id="apps">
+  <div class="wrap">
+    <div class="eyebrow" data-dot="APPS" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Everything you'd expect.<br>In 1.47 inches.</span><span class="it">Tutto quello che ti aspetti.<br>In 1,47 pollici.</span></h2>
+  </div>
+  <div class="rail-wrap">
+    <div class="rail" id="rail" tabindex="0" aria-label="Apps">
+      <figure class="shot"><div class="device sm"><div class="glass"><img src="media/screen-music.png" alt="Music player" loading="lazy"></div></div><figcaption><b>Music</b><span class="en">MP3 from the card, with a visualizer that breathes with the sound.</span><span class="it">MP3 dalla scheda, con un visualizzatore che respira con il suono.</span></figcaption></figure>
+      <figure class="shot wide"><div class="device land"><div class="glass"><img src="media/screen-video.png" alt="Video player in landscape" loading="lazy"></div></div><figcaption><b>Video</b><span class="en">30 fps with sound, in landscape. The picture follows the audio that leaves the speaker.</span><span class="it">30 fps con l'audio, in orizzontale. L'immagine segue l'audio che esce dall'altoparlante.</span></figcaption></figure>
+      <figure class="shot"><div class="device sm"><div class="glass"><img src="media/screen-photos.png" alt="Photos grid" loading="lazy"></div></div><figcaption><b>Photos</b><span class="en">A grid that loads as you scroll. Slide through, double-tap to turn.</span><span class="it">Una griglia che si carica mentre scorri. Sfoglia, doppio tocco per girare.</span></figcaption></figure>
+      <figure class="shot spot"><div class="device sm"><div class="glass"><img src="media/screen-spotify.png" alt="Spotify remote" loading="lazy"></div></div><figcaption><b>Spotify</b><span class="en">Now playing, volume, playlists, and the device that plays.<sup>2</sup></span><span class="it">In riproduzione, volume, playlist e il dispositivo che suona.<sup>2</sup></span></figcaption></figure>
+      <figure class="shot spot"><div class="device sm"><div class="glass"><img src="media/screen-spotify-playlists.png" alt="Spotify playlists" loading="lazy"></div></div><figcaption><b>Playlists</b><span class="en">Your library, with covers, one tap away.</span><span class="it">La tua libreria, con le copertine, a un tocco.</span></figcaption></figure>
+      <figure class="shot"><div class="device sm"><div class="glass"><img src="media/screen-files.png" alt="Files" loading="lazy"></div></div><figcaption><b>Files</b><span class="en">The microSD card, folder by folder. Everything opens in the right app.</span><span class="it">La microSD, cartella per cartella. Tutto si apre nell'app giusta.</span></figcaption></figure>
+      <figure class="shot"><div class="device sm"><div class="glass"><img src="media/screen-passcode.png" alt="Passcode" loading="lazy"></div></div><figcaption><b>Passcode</b><span class="en">Four digits, a cloud that beats with every key, and a shake when it's wrong.</span><span class="it">Quattro cifre, una nuvola che batte a ogni tasto e un tremito quando è sbagliato.</span></figcaption></figure>
+      <figure class="shot"><div class="device sm"><div class="glass"><img src="media/screen-settings.png" alt="Settings" loading="lazy"></div></div><figcaption><b>Settings</b><span class="en">Accent, brightness, auto-lock, Sync. Nothing more than you need.</span><span class="it">Accento, luminosità, blocco automatico, Sync. Niente di più del necessario.</span></figcaption></figure>
+    </div>
+    <div class="rail-ctl"><button type="button" data-rail="-1" aria-label="Previous"><i class="chev l"></i></button><button type="button" data-rail="1" aria-label="Next"><i class="chev"></i></button></div>
+  </div>
+</section>
+
+<!-- SYNC -->
+<section class="band" id="sync">
+  <div class="wrap center">
+    <div class="eyebrow" data-dot="SYNC" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">No cables. No apps.<br>Just a browser.</span><span class="it">Niente cavi. Niente app.<br>Solo un browser.</span></h2>
+    <p class="lede"><span class="en">Open Settings › Sync and Nucleo serves its own web app. Drop in music, videos and photos: <b>your browser converts them</b> to the formats Nucleo plays, then copies them over Wi-Fi.</span><span class="it">Apri Impostazioni › Sync e Nucleo serve la sua app web. Trascina musica, video e foto: <b>è il tuo browser a convertirli</b> nei formati di Nucleo, poi li copia via Wi-Fi.</span></p>
+  </div>
+  <div class="wrap">
+    <div class="browser"><div class="bar"><i></i><i></i><i></i><span>192.168.1.42</span></div><img src="media/web-music.png" alt="Nucleo Sync web app" loading="lazy"></div>
+    <div class="facts">
+      <div><b>MP3 · 128 kbit/s</b><span class="en">Music, from AAC, FLAC, WAV, OGG or Opus.</span><span class="it">La musica, da AAC, FLAC, WAV, OGG o Opus.</span></div>
+      <div><b>MJPEG · 320 × 176 · 30 fps</b><span class="en">Video, with MP3 sound, from MP4, MOV or WebM.</span><span class="it">I video, con audio MP3, da MP4, MOV o WebM.</span></div>
+      <div><b>JPEG · 172 × 320</b><span class="en">Photos, from JPEG, PNG or HEIC.</span><span class="it">Le foto, da JPEG, PNG o HEIC.</span></div>
+    </div>
+  </div>
+</section>
+
+<!-- STANDARD -->
+<section class="band" id="standard">
+  <div class="wrap">
+    <div class="eyebrow" data-dot="STANDARD" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Fluid, by definition.</span><span class="it">Fluido, per definizione.</span></h2>
+    <p class="lede"><span class="en">The Nucleo Standard says what fluid means, how it is measured, and which components every screen is built from. <b>Eight requirements. Every change is measured against them.</b></span><span class="it">Lo Standard Nucleo dice cosa significa fluido, come si misura e con quali componenti si costruisce ogni schermata. <b>Otto requisiti. Ogni modifica si misura con questi.</b></span></p>
+    <ol class="reqs">
+      <li><b>F1</b><span class="en">60 frames a second, locked to the panel's refresh.</span><span class="it">60 frame al secondo, agganciati al refresh del pannello.</span></li>
+      <li><b>F2</b><span class="en">No frame over budget, none lost, at 240 MHz.</span><span class="it">Nessun frame oltre il budget, nessuno perso, a 240 MHz.</span></li>
+      <li><b>F3</b><span class="en">No refresh ever shows two different frames.</span><span class="it">Nessun refresh mostra mai due frame diversi.</span></li>
+      <li><b>F4</b><span class="en">A press shows on the very next frame.</span><span class="it">Una pressione si vede già al frame successivo.</span></li>
+      <li><b>F5</b><span class="en">Continuous audio. The mixer outranks everything.</span><span class="it">Audio continuo. Il mixer viene prima di tutto.</span></li>
+      <li><b>F6</b><span class="en">Video at its own frame rate, in sync with the sound.</span><span class="it">Il video alla sua cadenza, a tempo con il suono.</span></li>
+      <li><b>F7</b><span class="en">The interface never waits for storage or the network.</span><span class="it">L'interfaccia non aspetta mai la scheda o la rete.</span></li>
+      <li><b>F8</b><span class="en">Measured, not assumed.</span><span class="it">Misurato, non presunto.</span></li>
+    </ol>
+    <div class="cards">
+      <div class="card"><div data-dot="21" data-pitch="4" data-r="1.6" data-accent="1"></div><h3><span class="en">Like iOS's main thread.</span><span class="it">Come il main thread di iOS.</span></h3><p><span class="en">One core does nothing but the interface. Audio, input, drawing, decoding and networking each get their own priority.</span><span class="it">Un core fa solo l'interfaccia. Audio, tocco, disegno, decodifica e rete hanno ciascuno la sua priorità.</span></p></div>
+      <div class="card"><div data-dot="16" data-pitch="4" data-r="1.6" data-accent="1"></div><h3><span class="en">Vector instructions.</span><span class="it">Istruzioni vettoriali.</span></h3><p><span class="en">Fills, blends and shading run on the ESP32-S3's PIE unit, 8 to 16 pixels per instruction, checked against plain C at every boot.</span><span class="it">Riempimenti, miscele e sfumature girano sull'unità PIE dell'ESP32-S3, da 8 a 16 pixel per istruzione, verificati contro il C a ogni avvio.</span></p></div>
+      <div class="card"><div data-dot="45H" data-pitch="4" data-r="1.6" data-accent="1"></div><h3><span class="en">Beam racing.</span><span class="it">A caccia del fascio.</span></h3><p><span class="en">The panel's own scan line, read over its data pin, tells Nucleo when each strip can go without crossing the beam.</span><span class="it">La riga di scansione del pannello, letta dal suo pin dati, dice a Nucleo quando ogni striscia può partire senza incrociare il fascio.</span></p></div>
+    </div>
+    <p class="center"><a class="link" href="https://github.com/ftdjsxo/nucleo/blob/main/docs/STANDARD.md"><span class="en">Read the Nucleo Standard</span><span class="it">Leggi lo Standard Nucleo</span> <i class="chev"></i></a></p>
+  </div>
+</section>
+
+<!-- SPECS -->
+<section class="band" id="specs">
+  <div class="wrap">
+    <div class="eyebrow" data-dot="SPECS" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Tech specs.</span><span class="it">Specifiche tecniche.</span></h2>
+    <dl class="specs">
+      <dt><span class="en">Reference board</span><span class="it">Scheda di riferimento</span></dt><dd>Waveshare ESP32-S3-Touch-LCD-1.47</dd>
+      <dt><span class="en">Chip</span><span class="it">Chip</span></dt><dd><span class="en">ESP32-S3, two Xtensa LX7 cores at 240 MHz, PIE vector extension</span><span class="it">ESP32-S3, due core Xtensa LX7 a 240 MHz, estensione vettoriale PIE</span></dd>
+      <dt><span class="en">Memory</span><span class="it">Memoria</span></dt><dd><span class="en">512 KB internal SRAM, 8 MB octal PSRAM, 16 MB flash</span><span class="it">512 KB di SRAM interna, 8 MB di PSRAM ottale, 16 MB di flash</span></dd>
+      <dt>Display</dt><dd><span class="en">1.47-inch IPS, 172 × 320, JD9853 over SPI at 80 MHz, 60 Hz</span><span class="it">IPS da 1,47 pollici, 172 × 320, JD9853 su SPI a 80 MHz, 60 Hz</span></dd>
+      <dt><span class="en">Touch</span><span class="it">Tocco</span></dt><dd><span class="en">Capacitive, AXS5106L, sampled once per frame</span><span class="it">Capacitivo, AXS5106L, letto una volta per frame</span></dd>
+      <dt>Audio</dt><dd><span class="en">Buzzer driven by I2S in PDM mode at 52 kHz, click-free pause and resume</span><span class="it">Buzzer pilotato dall'I2S in PDM a 52 kHz, pausa e ripresa senza click</span></dd>
+      <dt><span class="en">Storage</span><span class="it">Archiviazione</span></dt><dd><span class="en">microSD, 4-bit SDMMC, FAT32 with long names</span><span class="it">microSD, SDMMC a 4 bit, FAT32 con nomi lunghi</span></dd>
+      <dt><span class="en">Wireless</span><span class="it">Wireless</span></dt><dd><span class="en">Wi-Fi for Sync and Spotify; own access point or your home network<sup>3</sup></span><span class="it">Wi-Fi per Sync e Spotify; rete propria o quella di casa<sup>3</sup></span></dd>
+      <dt>App</dt><dd>3D · Water · Piano · Photos · Files · Spotify · Music · Video · Glyph · Timer · System · Settings</dd>
+      <dt><span class="en">Emulator</span><span class="it">Emulatore</span></dt><dd><span class="en">A QEMU model of the board: display with scan timing, touch, audio, microSD and network. Exact-time benchmarks.</span><span class="it">Un modello QEMU della scheda: display con i tempi di scansione, tocco, audio, microSD e rete. Misure a tempo esatto.</span></dd>
+      <dt><span class="en">License</span><span class="it">Licenza</span></dt><dd>GPL-3.0</dd>
+    </dl>
+  </div>
+</section>
+
+<!-- START -->
+<section class="band" id="start">
+  <div class="wrap center">
+    <div class="eyebrow" data-dot="START" data-pitch="3.2" data-r="1.3" data-accent="1"></div>
+    <h2><span class="en">Try it in minutes.<br>No board needed.</span><span class="it">Provalo in pochi minuti.<br>Senza scheda.</span></h2>
+    <p class="lede"><span class="en">The emulator runs Nucleo on your Mac, with the sound, the touch and the card. When the board arrives, the same build goes on it.</span><span class="it">L'emulatore fa girare Nucleo sul tuo Mac, con il suono, il tocco e la scheda. Quando arriva la scheda, la stessa build va sopra.</span></p>
+  </div>
+  <div class="wrap narrow">
+    <div class="code"><button type="button" class="copy" id="copy"><span class="en">Copy</span><span class="it">Copia</span></button><pre id="cmds"><code>tools/setup.sh
+. tools/idfenv.sh &amp;&amp; idf.py -C os build
+tools/mkmedia.sh image
+./esp32s3-lcd147 -b touch --sd run/media.img --real-size os/build</code></pre></div>
+    <div class="ctas center"><a class="pill" href="https://github.com/ftdjsxo/nucleo"><span class="en">Get Nucleo on GitHub</span><span class="it">Nucleo su GitHub</span></a><button class="link" type="button" data-film><span class="en">Watch the film</span><span class="it">Guarda il film</span> <i class="play"></i></button></div>
+  </div>
+</section>
+
+</main>
+
+<footer class="foot">
+  <div class="wrap">
+    <ol class="notes">
+      <li><span class="en">Measured with the scripted benchmark (tools/bench.sh) in the board emulator, in exact virtual time at 240 MHz. The emulator does not model PSRAM, flash or cache latency, so the real board is the reference; at the pessimistic 125 MHz profile a few frames are lost, only in full-screen transitions.</span><span class="it">Misurato con il benchmark a copione (tools/bench.sh) nell'emulatore della scheda, a tempo virtuale esatto a 240 MHz. L'emulatore non modella la latenza di PSRAM, flash e cache, quindi il riferimento è la scheda vera; nel profilo pessimista a 125 MHz qualche frame si perde, solo nelle transizioni a schermo intero.</span></li>
+      <li><span class="en">Needs Spotify Premium and your own free Spotify developer app. Nucleo is a remote: the music plays on your phone, computer or speaker, not on the board.</span><span class="it">Serve Spotify Premium e una tua app gratuita per sviluppatori Spotify. Nucleo è un telecomando: la musica suona sul telefono, sul computer o sulla cassa, non sulla scheda.</span></li>
+      <li><span class="en">Wi-Fi is written and builds for the board but has not yet been run on real hardware. In the emulator, Sync and Spotify use an emulated Ethernet adapter.</span><span class="it">Il Wi-Fi è scritto e si compila per la scheda, ma non è ancora stato provato sull'hardware vero. Nell'emulatore Sync e Spotify usano una scheda Ethernet emulata.</span></li>
+    </ol>
+    <p class="fine"><span class="en">Screens and film are recorded from the emulated panel at 60 frames per second, without retouching. Photos and videos: NASA (public domain). Music: public domain recordings. Typeface: Space Grotesk (SIL Open Font License). Nucleo is an independent open-source project, not affiliated with Espressif, Waveshare, Spotify or Apple. Spotify is a trademark of Spotify AB; ESP32-S3 is a trademark of Espressif Systems.</span><span class="it">Schermate e film sono registrati dal pannello emulato a 60 frame al secondo, senza ritocchi. Foto e video: NASA (pubblico dominio). Musica: registrazioni di pubblico dominio. Carattere: Space Grotesk (SIL Open Font License). Nucleo è un progetto open source indipendente, non affiliato a Espressif, Waveshare, Spotify o Apple. Spotify è un marchio di Spotify AB; ESP32-S3 è un marchio di Espressif Systems.</span></p>
+    <p class="fine"><span data-dot="NUCLEO" data-pitch="2.2" data-r=".85"></span>&nbsp;&nbsp;GPL-3.0 · <a href="https://github.com/ftdjsxo/nucleo">GitHub</a></p>
+  </div>
+</footer>
+
+<div class="film" id="film" hidden>
+  <div class="film-in">
+    <video id="film-video" controls playsinline preload="none" src="media/nucleo-demo.mp4"></video>
+    <button type="button" class="x" id="film-x" aria-label="Close"></button>
+  </div>
+</div>
+
+<script src="site/gl.js"></script>
+<script src="site/nucleo.js"></script>
+</body>
+</html>

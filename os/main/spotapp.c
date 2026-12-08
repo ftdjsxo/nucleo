@@ -19,9 +19,10 @@
 #include "media.h"
 #include "spotify.h"
 #include "apps.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define M 8
 #define COVER_X ((W - SPOT_COVER) / 2)
 #define COVER_Y 46

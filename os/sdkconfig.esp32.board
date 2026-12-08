@@ -1,0 +1,4 @@
+# Si somma a sdkconfig.esp32 solo per la scheda vera (tools/esp32.sh build/flash/bench): come e'
+# montato il display. L'emulatore mostra il modulo nel suo verso (os/build-esp32).
+# Display montato capovolto: si gira la scansione del pannello (vedi NUCLEO_LCD_ROTATE_180)
+CONFIG_NUCLEO_LCD_ROTATE_180=y

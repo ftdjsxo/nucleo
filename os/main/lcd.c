@@ -38,7 +38,7 @@
 #define PIN_RST     40
 #define PIN_BL      46
 
-#define X_GAP       34          /* il vetro da 172 colonne e' centrato nella GRAM da 240 */
+#define X_GAP       ((240 - LCD_W) / 2)   /* il vetro da 172 colonne e' centrato nella GRAM da 240 */
 /* Canale GDMA chiesto all'allocatore di ESP-IDF: gli altri driver (I2S, ...) non lo riceveranno */
 static int s_dma_ch = -1;
 #define DMA_CH      s_dma_ch

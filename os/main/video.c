@@ -44,13 +44,14 @@
 #include "runloop.h"
 #include "storage.h"
 #include "apps.h"
+#include "lcd.h"
 
 static const char *TAG = "video";
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define LW 320.0f
-#define LH 172.0f
+#define LH ((float) W)
 #define NSLOT 4
 #define PRIO_VDEC 12
 #define VW_MAX 384

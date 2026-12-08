@@ -14,10 +14,11 @@
 #include "apps.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
-#define CX 86.0f
+#define W LCD_W
+#define H LCD_H
+#define CX (W / 2.0f)
 #define CY 168.0f
 #define FOCAL 250.0f
 #define CAM_DIST 3.4f

@@ -14,4 +14,87 @@ menu "Nucleo"
         depends on NUCLEO_NET_EMULATOR
         default 8080
 
+    menu "ESP32 (WROOM-32) + display ILI9341 240x320"
+        depends on IDF_TARGET_ESP32
+
+        config NUCLEO_LCD_SPI_MHZ
+            int "Clock SPI del display (MHz)"
+            range 10 80
+            default 80
+            help
+                80 MHz servono per riscrivere lo schermo intero in un refresh (15,4 ms): solo sui
+                pin IOMUX del VSPI (SCK 18, MOSI 23) e con fili corti. Se l'immagine si sporca, 40.
+
+
+        config NUCLEO_LCD_INVERT
+            bool "Vetro invertito (INVON): il nero appare bianco senza"
+            default n
+            help
+                Moduli ILI9341 quasi identici montano vetri diversi: su alcuni i colori vanno invertiti
+                (come TFT_INVERSION_ON in TFT_eSPI). Se lo sfondo di Nucleo appare bianco, attivalo.
+
+        config NUCLEO_LCD_ROTATE_180
+            bool "Immagine capovolta (180 gradi)"
+            default n
+            help
+                Per moduli montati al contrario. Si gira la scansione del pannello (B6h), non l'ordine
+                dei pixel: niente strappi come nel verso normale. Il touch ruota con l'immagine: le
+                opzioni di inversione del touch descrivono il modulo nel verso normale.
+
+        config NUCLEO_LCD_TEST
+            bool "Prova del display: colori pieni a ciclo (Nucleo non parte)"
+            default n
+            help
+                Per un modulo nuovo: dopo l'avvio del pannello riempie lo schermo di rosso a 80 MHz,
+                verde a 40, blu a 26,7 e nero a 20, 3 s ciascuno, e scrive ogni passo sulla console.
+                Il colore piu' veloce che si vede bene dice fin dove reggono il modulo e i fili.
+
+        config NUCLEO_PIN_LCD_CS
+            int "Display CS"
+            default 27
+        config NUCLEO_PIN_LCD_DC
+            int "Display D/C"
+            default 26
+        config NUCLEO_PIN_LCD_RST
+            int "Display RESET (-1 se collegato a EN)"
+            default 33
+        config NUCLEO_PIN_LCD_MISO
+            int "Display SDO/MISO (per leggere la riga di scansione, -1 se non collegato)"
+            default 19
+        config NUCLEO_PIN_LCD_BL
+            int "Retroilluminazione LED (PWM, -1 se fissa a 3,3 V)"
+            default 21
+
+        config NUCLEO_PIN_TP_CLK
+            int "Touch T_CLK (bus condiviso con la microSD)"
+            default 14
+        config NUCLEO_PIN_TP_DIN
+            int "Touch T_DIN"
+            default 13
+        config NUCLEO_PIN_TP_DO
+            int "Touch T_DO e microSD SD_MISO (pin con pull-up interno: non 34-39)"
+            default 16
+        config NUCLEO_PIN_TP_CS
+            int "Touch T_CS"
+            default 25
+        config NUCLEO_PIN_SD_CS
+            int "microSD SD_CS (-1 senza scheda)"
+            default 4
+        config NUCLEO_PIN_AUDIO
+            int "Uscita audio PDM (buzzer passivo o amplificatore con filtro RC, -1 nessuna)"
+            default 22
+
+        config NUCLEO_TP_LOG
+            bool "Touch: scrivi sulla console i valori grezzi (per la calibrazione)"
+            default n
+        config NUCLEO_TP_SWAP_XY
+            bool "Touch: scambia X e Y"
+            default n
+        config NUCLEO_TP_INVERT_X
+            bool "Touch: inverti X"
+            default n
+        config NUCLEO_TP_INVERT_Y
+            bool "Touch: inverti Y"
+            default n
+    endmenu
 endmenu

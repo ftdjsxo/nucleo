@@ -32,9 +32,10 @@
 #include "storage.h"
 #include "runloop.h"
 #include "apps.h"
+#include "lcd.h"
 
-#define W 172
-#define H 320
+#define W LCD_W
+#define H LCD_H
 #define M 8
 #define COLS 3
 #define GAP 2
