@@ -13,6 +13,8 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "mbedtls/md.h"
 #include "esp_event.h"
 #include "esp_netif.h"
 #include "esp_heap_caps.h"
@@ -112,6 +114,12 @@ static void set_ssid(const char *ssid)
 
 /* ---------------------------------------------------------------- eventi */
 
+#if !CONFIG_NUCLEO_NET_EMULATOR
+static char s_psk[65];              /* la chiave WPA2 gia' calcolata (vedi psk_prepare) */
+static bool s_no_psk;               /* la rete l'ha rifiutata: si usa la password */
+static void set_config(void);
+#endif
+
 static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void) arg;
@@ -140,6 +148,15 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             publish(WIFI_CONNECTING, NULL);     /* si ricollega al risveglio */
         } else if (!N.want) {
             publish(WIFI_IDLE, NULL);
+#if !CONFIG_NUCLEO_NET_EMULATOR
+        } else if (s_psk[0] && (d->reason == WIFI_REASON_AUTH_FAIL || d->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT ||
+                                d->reason == WIFI_REASON_HANDSHAKE_TIMEOUT || d->reason == WIFI_REASON_MIC_FAILURE)) {
+            ESP_LOGW(TAG, "la rete non accetta la chiave PSK (motivo %d): si usa la password", d->reason);
+            s_no_psk = true;
+            set_config();
+            publish(WIFI_CONNECTING, NULL);
+            esp_wifi_connect();
+#endif
         } else if (N.info.state == WIFI_CONNECTED || ++N.retries < RETRIES) {
             publish(WIFI_CONNECTING, NULL);     /* caduta o primo tentativo andato male: si riprova */
             esp_wifi_connect();
@@ -296,9 +313,12 @@ static void radio_scan(void)
 
 static bool radio_start(void)
 {
+    const int64_t t0 = esp_timer_get_time();
     base_init();
+    const int64_t t1 = esp_timer_get_time();
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     esp_err_t e = esp_wifi_init(&cfg);
+    const int64_t t2 = esp_timer_get_time();
     if (e != ESP_OK) {
         ESP_LOGW(TAG, "radio non avviata: %s", esp_err_to_name(e));
         return false;
@@ -311,12 +331,16 @@ static bool radio_start(void)
         set_config();
         publish(WIFI_CONNECTING, "");
     }
+    const int64_t t3 = esp_timer_get_time();
     e = esp_wifi_start();
     if (e != ESP_OK) {
         esp_wifi_deinit();
         ESP_LOGW(TAG, "radio non avviata: %s", esp_err_to_name(e));
         return false;
     }
+    ESP_LOGI(TAG, "radio avviata in %lld ms: rete %lld, init %lld, configurazione %lld, start %lld",
+             (long long) (esp_timer_get_time() - t0) / 1000, (long long) (t1 - t0) / 1000, (long long) (t2 - t1) / 1000,
+             (long long) (t3 - t2) / 1000, (long long) (esp_timer_get_time() - t3) / 1000);
     publish(WIFI_IDLE, NULL);
     return true;
 }
@@ -330,12 +354,86 @@ static void radio_stop(void)
     publish(WIFI_OFF, NULL);
 }
 
+/*
+ * Con WPA2 il driver ricava la chiave dalla password con PBKDF2-SHA1 (4096 giri, due blocchi): un
+ * secondo di CPU sul core 0 a ogni accensione della radio, e la UI salta. La chiave si calcola qui
+ * una volta, nel task di rete a bassa priorita', si salva in NVS e al driver va la PSK di 64 cifre
+ * esadecimali, che usa cosi' com'e'. Se la rete la rifiuta (solo WPA3) si torna alla password.
+ */
+static void pbkdf2_sha1(const char *pass, const uint8_t *salt, size_t sl, uint8_t out[32])
+{
+    mbedtls_md_context_t c;
+    mbedtls_md_init(&c);
+    mbedtls_md_setup(&c, mbedtls_md_info_from_type(MBEDTLS_MD_SHA1), 1);
+    mbedtls_md_hmac_starts(&c, (const uint8_t *) pass, strlen(pass));
+    for (uint8_t blk = 1; blk <= 2; blk++) {
+        const uint8_t be[4] = { 0, 0, 0, blk };
+        uint8_t u[20], t[20];
+        mbedtls_md_hmac_reset(&c);
+        mbedtls_md_hmac_update(&c, salt, sl);
+        mbedtls_md_hmac_update(&c, be, 4);
+        mbedtls_md_hmac_finish(&c, u);
+        memcpy(t, u, 20);
+        for (int i = 1; i < 4096; i++) {
+            mbedtls_md_hmac_reset(&c);
+            mbedtls_md_hmac_update(&c, u, 20);
+            mbedtls_md_hmac_finish(&c, u);
+            for (int j = 0; j < 20; j++) {
+                t[j] ^= u[j];
+            }
+        }
+        memcpy(out + (blk - 1) * 20, t, blk == 1 ? 20 : 12);
+    }
+    mbedtls_md_free(&c);
+}
+
+#if defined(NUCLEO_WIFI_CYCLE)
+/* vettore di prova di IEEE 802.11i: "password" sulla rete "IEEE" */
+void wifi_selftest(void)
+{
+    uint8_t k[32];
+    char hex[65];
+    pbkdf2_sha1("password", (const uint8_t *) "IEEE", 4, k);
+    for (int i = 0; i < 32; i++) {
+        snprintf(hex + 2 * i, 3, "%02x", k[i]);
+    }
+    ESP_LOGI(TAG, "PBKDF2 di prova: %s (%s)", hex,
+             strcmp(hex, "f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e") ? "SBAGLIATO" : "giusto");
+}
+#endif
+
+static void psk_prepare(void)
+{
+    s_psk[0] = 0;
+    const size_t pl = strlen(N.pass);
+    if (pl < 8 || pl > 63 || s_no_psk) {
+        return;                     /* rete aperta, PSK gia' esadecimale o rifiutata */
+    }
+    char saved[65] = "";
+    cfg_get("wifi_psk", saved, sizeof(saved));
+    if (strlen(saved) == 64) {
+        memcpy(s_psk, saved, sizeof(s_psk));
+        return;
+    }
+    const int64_t t0 = esp_timer_get_time();
+    uint8_t k[32];
+    pbkdf2_sha1(N.pass, (const uint8_t *) N.info.ssid, strlen(N.info.ssid), k);
+    for (int i = 0; i < 32; i++) {
+        snprintf(s_psk + 2 * i, 3, "%02x", k[i]);
+    }
+    memset(k, 0, sizeof(k));
+    cfg_put("wifi_psk", s_psk);
+    ESP_LOGI(TAG, "chiave della rete calcolata in %lld ms e salvata", (long long) (esp_timer_get_time() - t0) / 1000);
+}
+
 static void set_config(void)
 {
     wifi_config_t c = { 0 };
+    psk_prepare();
+    const char *pw = s_psk[0] ? s_psk : N.pass;
     /* 32 caratteri di nome e 64 di password riempiono i campi del driver: lo zero finale non serve */
     memcpy(c.sta.ssid, N.info.ssid, strnlen(N.info.ssid, sizeof(c.sta.ssid)));
-    memcpy(c.sta.password, N.pass, strnlen(N.pass, sizeof(c.sta.password)));
+    memcpy(c.sta.password, pw, strnlen(pw, sizeof(c.sta.password)));
     c.sta.threshold.authmode = N.pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     c.sta.pmf_cfg.capable = true;
     esp_wifi_set_config(WIFI_IF_STA, &c);
@@ -364,7 +462,11 @@ static void radio_scan(void)
 static kservice_t s_radio = {
     .name = "wifi",
     .ram = 40 * 1024,
+#if defined(NUCLEO_WIFI_CYCLE)
+    .linger_ms = 1000,
+#else
     .linger_ms = 60000,             /* passare da un'app all'altra non deve ricollegare */
+#endif
     .start = radio_start,
     .stop = radio_stop,
 };
@@ -467,6 +569,10 @@ static void net_task(void *arg)
             /* si salva prima: anche se il collegamento cade, al prossimo avvio si riprova */
             cfg_put("wifi_ssid", o.ssid);
             cfg_put("wifi_pass", o.pass);
+            cfg_put("wifi_psk", "");            /* la chiave si ricalcola per la rete nuova */
+#if !CONFIG_NUCLEO_NET_EMULATOR
+            s_no_psk = false;
+#endif
             set_ssid(o.ssid);
             snprintf(N.pass, sizeof(N.pass), "%s", o.pass);
             N.want = true;
@@ -477,6 +583,7 @@ static void net_task(void *arg)
         case OP_FORGET:
             cfg_put("wifi_ssid", "");
             cfg_put("wifi_pass", "");
+            cfg_put("wifi_psk", "");
             N.pass[0] = 0;
             N.want = false;
             set_ssid("");

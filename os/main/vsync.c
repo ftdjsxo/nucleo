@@ -24,6 +24,7 @@
 #include "freertos/task.h"
 #include "freertos/semphr.h"
 #include "esp_timer.h"
+#include "driver/gptimer.h"
 #include "esp_log.h"
 #include "esp_rom_sys.h"
 #include "lcd.h"
@@ -83,22 +84,61 @@ static double line_at(int64_t t)
     return l < 0 ? l + V.total : l;
 }
 
-/* Attesa fino a `until`: un timer sveglia il task, gli ultimi 200 us in ciclo per la precisione.
- * Il core resta libero per gli altri task (e nell'emulatore per l'altro core). */
-static esp_timer_handle_t s_wake;
+/*
+ * Attesa fino a `until`: un timer sveglia il task, gli ultimi 200 us in ciclo per la precisione.
+ * Il core resta libero per gli altri task (e nell'emulatore per l'altro core).
+ * Il timer e' un GPTimer con l'interrupt sul core 1, quello della UI: non esp_timer, il cui task
+ * sta sul core 0 sotto il Wi-Fi (priorita' 23), che accendendosi lo tiene fermo 50-80 ms e la UI
+ * saltava qualche frame.
+ */
+static gptimer_handle_t s_gt;
 static SemaphoreHandle_t s_wake_sem;
 
-static void wake_cb(void *arg)
+static bool gt_alarm(gptimer_handle_t t, const gptimer_alarm_event_data_t *e, void *ctx)
 {
-    xSemaphoreGive(s_wake_sem);
+    BaseType_t hp = pdFALSE;
+    xSemaphoreGiveFromISR(s_wake_sem, &hp);
+    return hp == pdTRUE;
+}
+
+/* dal core 1: l'interrupt del timer si alloca sul core che lo abilita */
+static void wake_init(void)
+{
+    s_wake_sem = xSemaphoreCreateBinary();
+    const gptimer_config_t c = { .clk_src = GPTIMER_CLK_SRC_DEFAULT, .direction = GPTIMER_COUNT_UP,
+                                 .resolution_hz = 1000000 };
+    const gptimer_event_callbacks_t cb = { .on_alarm = gt_alarm };
+    if (gptimer_new_timer(&c, &s_gt) != ESP_OK || gptimer_register_event_callbacks(s_gt, &cb, NULL) != ESP_OK ||
+        gptimer_enable(s_gt) != ESP_OK || gptimer_start(s_gt) != ESP_OK) {
+        ESP_LOGW(TAG, "GPTimer non disponibile: attese in ciclo");
+        s_gt = NULL;
+    }
+}
+
+void vsync_sleep_us(int64_t d)
+{
+    if (d <= 0) {
+        return;
+    }
+    if (d > 300 && s_gt) {
+        uint64_t now = 0;
+        gptimer_get_raw_count(s_gt, &now);
+        const gptimer_alarm_config_t a = { .alarm_count = now + (uint64_t) d };
+        xSemaphoreTake(s_wake_sem, 0);          /* una sveglia vecchia non vale */
+        gptimer_set_alarm_action(s_gt, &a);
+        xSemaphoreTake(s_wake_sem, pdMS_TO_TICKS(d / 1000 + 5));
+        return;
+    }
+    const int64_t until = esp_timer_get_time() + d;
+    while (esp_timer_get_time() < until) {
+    }
 }
 
 static void sleep_until(int64_t until)
 {
     const int64_t d = until - esp_timer_get_time() - 200;
-    if (d > 100 && s_wake) {
-        esp_timer_start_once(s_wake, d);
-        xSemaphoreTake(s_wake_sem, portMAX_DELAY);
+    if (d > 100) {
+        vsync_sleep_us(d);
     }
     while (esp_timer_get_time() < until) {
     }
@@ -217,9 +257,7 @@ bool vsync_init(void)
     V.w_row = 40;           /* prima stima: 34 us di bus a 80 MHz e un po' di rendering */
     V.lat_us = 800;
     V.lat_hi = 800;
-    s_wake_sem = xSemaphoreCreateBinary();
-    const esp_timer_create_args_t wa = { .callback = wake_cb, .dispatch_method = ESP_TIMER_TASK, .name = "vsync" };
-    esp_timer_create(&wa, &s_wake);
+    wake_init();
     V.ok = true;
     return true;
 }

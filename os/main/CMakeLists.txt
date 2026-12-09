@@ -32,7 +32,7 @@ idf_component_register(
     SRCS ${srcs}
     EMBED_FILES ${embed}
     INCLUDE_DIRS "."
-    REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_i2s esp_driver_sdmmc esp_driver_sdspi esp_driver_spi fatfs sdmmc vfs
+    REQUIRES esp_driver_gpio esp_driver_gptimer esp_driver_ledc esp_driver_i2s esp_driver_sdmmc esp_driver_sdspi esp_driver_spi fatfs sdmmc vfs
              esp_driver_i2c esp_driver_tsens esp_adc esp_timer hal soc esp_hw_support esp_rom
              esp_event esp_netif esp_wifi esp_eth esp_http_server nvs_flash esp_http_client esp-tls mbedtls json app_update
 )
@@ -96,6 +96,9 @@ endif()
 # Prova del Terminale nell'emulatore: un server gia' in elenco, -D NUCLEO_SSH_TEST=10.0.2.2:2222:utente
 if(NUCLEO_SSH_TEST)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SSH_TEST="${NUCLEO_SSH_TEST}")
+endif()
+if(NUCLEO_WIFI_CYCLE)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_WIFI_CYCLE=1)
 endif()
 if(NUCLEO_SPOT_TEST)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SPOT_TEST=1)

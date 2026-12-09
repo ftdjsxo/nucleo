@@ -107,6 +107,17 @@ void k_release_async(kservice_t *s)
     rl_async(QOS_UTILITY, release_job, &s, sizeof(s));
 }
 
+/* Standby (main.c): nessun servizio parte o si ferma mentre l'ESP32 dorme. Prendere il lock aspetta
+   anche l'avvio o l'arresto in corso (la radio a meta' inizializzazione non deve andare in light sleep) */
+void k_freeze(bool on)
+{
+    if (on) {
+        lock();
+    } else {
+        unlock();
+    }
+}
+
 bool k_running(const kservice_t *s)
 {
     return s->running;

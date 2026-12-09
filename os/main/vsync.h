@@ -40,3 +40,5 @@ void vsync_stats(float *err_lines, int *waits, float *wait_ms, float *period_us)
 void vsync_correct(void);
 /* Dopo lo sleep del pannello la scansione riparte da capo: si rimisura */
 void vsync_resync(void);
+/* Attesa precisa del task della UI, svegliata da un timer sul core 1 (non dipende dal core 0) */
+void vsync_sleep_us(int64_t us);

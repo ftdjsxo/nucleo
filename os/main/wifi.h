@@ -43,5 +43,6 @@ void wifi_forget(void);
 void wifi_brief(wifi_state_t *state, int8_t *rssi);
 /* Standby: la radio si ferma (esp_wifi_stop) e poi riparte e si ricollega */
 void wifi_standby(bool sleep);
+void wifi_selftest(void);      /* solo nelle build di prova */
 /* Per il centro di controllo: in piu' la rete (ssid, n >= 33) e l'errore (err, n >= 32) */
 void wifi_status(wifi_state_t *state, int8_t *rssi, char *ssid, char *err);

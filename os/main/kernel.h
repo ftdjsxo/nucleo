@@ -37,6 +37,8 @@ void k_acquire_async(kservice_t *s);
 void k_release(kservice_t *s);
 void k_release_async(kservice_t *s);       /* dalla UI, dopo un k_acquire_async */
 bool k_running(const kservice_t *s);
+/* Standby: avvii e arresti dei servizi aspettano il risveglio (solo dal task che dorme) */
+void k_freeze(bool on);
 
 /*
  * Profili: due firmware nella flash, Grafica (senza radio, tutta la RAM per le animazioni) e Rete

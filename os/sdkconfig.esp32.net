@@ -11,6 +11,10 @@ CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
 CONFIG_ESP_WIFI_SOFTAP_SUPPORT=n
 # la rete salvata la tiene Nucleo (NVS "nucleo"): il driver non scrive la flash da solo
 CONFIG_ESP_WIFI_NVS_ENABLED=n
+# niente WPA3-SAE: con i router misti WPA2/WPA3 l'ESP32 sceglieva SAE, centinaia di ms di calcoli sulle
+# curve nel task del Wi-Fi (la UI saltava) e nessuna PSK precalcolata possibile (wifi.c, psk_prepare)
+CONFIG_ESP_WIFI_ENABLE_WPA3_SAE=n
+CONFIG_ESP_WIFI_ENABLE_WPA3_OWE_STA=n
 CONFIG_ESP_WIFI_IRAM_OPT=n
 CONFIG_ESP_WIFI_RX_IRAM_OPT=n
 CONFIG_LWIP_IRAM_OPTIMIZATION=n

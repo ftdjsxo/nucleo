@@ -45,7 +45,6 @@
 
 static const char *TAG = "nucleo";
 static SemaphoreHandle_t s_tick;
-static esp_timer_handle_t s_once;
 static int64_t s_t_hook;
 
 static void finish_pending(void);
@@ -300,8 +299,7 @@ static void ui_task(void *arg)
             const int64_t ts = vsync_frame_start(fmaxf(F.scene_est * 1.5f + 800, 3000));
             const int64_t wait = ts - esp_timer_get_time();
             if (wait > 30) {
-                esp_timer_start_once(s_once, wait);
-                xSemaphoreTake(s_tick, portMAX_DELAY);
+                vsync_sleep_us(wait);
             }
             if (ts_prev) {
                 lost = (int) lroundf((ts - ts_prev) / vsync_period_us()) - 1;
@@ -317,6 +315,14 @@ static void ui_task(void *arg)
         }
         dropped += lost;
         const int64_t t0 = esp_timer_get_time();
+#if defined(NUCLEO_WIFI_CYCLE)
+        static int64_t t0_prev;
+        if (t0_prev && t0 - t0_prev > 40000) {
+            ESP_LOGW(TAG, "buco fra due frame: %lld ms (alle %lld ms)", (long long) (t0 - t0_prev) / 1000,
+                     (long long) t0_prev / 1000);
+        }
+        t0_prev = t0;
+#endif
         /* orologio delle animazioni: l'istante a fase fissa del refresh, passi tutti uguali */
         const int64_t t_anim = vsync_ok() ? vsync_frame_time() : t0;
         const float dt = fminf(fmaxf((t_anim - t_prev) / 1e6f, 1.0f / 240), 1.0f / 20);
@@ -480,6 +486,9 @@ static void standby_run(void)
 #if NUCLEO_NET
     deep = deep && !terminal_busy();
 #endif
+    if (deep) {
+        k_freeze(true);                     /* la radio non parte e non si ferma mentre si dorme */
+    }
     ESP_LOGI(TAG, "standby: schermo spento%s", deep ? ", light sleep" : ", CPU sveglia (musica o SSH)");
     board_touch_pause(true);
 #if NUCLEO_NET
@@ -532,6 +541,9 @@ static void standby_run(void)
         wifi_standby(false);
     }
 #endif
+    if (deep) {
+        k_freeze(false);
+    }
     lcd_sleep(false);
     ui_standby_wake();                      /* luce accesa prima di misurare: la frequenza del pannello ne dipende */
     vTaskDelay(pdMS_TO_TICKS(40));          /* la scansione riparte: la si misura quando e' regolare */
@@ -667,7 +679,7 @@ void app_main(void)
 #else
     if (vsync_init()) {
 #endif
-        ESP_ERROR_CHECK(esp_timer_create(&targs, &s_once));
+        /* frame agganciati alla scansione: li sveglia vsync_sleep_us (GPTimer sul core 1) */
     } else {
         esp_timer_handle_t timer;
         ESP_ERROR_CHECK(esp_timer_create(&targs, &timer));
@@ -698,5 +710,17 @@ void app_main(void)
 #endif
 #if NUCLEO_WIFI_PROBE
     wifi_probe();
+#endif
+#if defined(NUCLEO_WIFI_CYCLE) && NUCLEO_NET
+    wifi_selftest();
+    /* prova: la radio si accende e si spegne a cicli, i frame persi si leggono nel log */
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(4000));
+        ESP_LOGI(TAG, "prova: Wi-Fi acceso (t = %lld ms)", (long long) (esp_timer_get_time() / 1000));
+        wifi_use(true);
+        vTaskDelay(pdMS_TO_TICKS(6000));
+        ESP_LOGI(TAG, "prova: Wi-Fi rilasciato");
+        wifi_use(false);
+    }
 #endif
 }
