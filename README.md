@@ -171,7 +171,7 @@ The backlight dims through GPIO21, which drives a transistor on the module. The 
 - **the general-purpose SPI controllers** SPI2 and SPI3 with their DMA (`hw/ssi/esp32_gpspi.c`), the way the ESP-IDF `spi_master` driver programs them. Every transaction lasts what the clock register says, so an 80 MHz frame takes 15.4 ms as on the board;
 - **the ILI9341** on SPI3: 59 Hz refresh, scan line readable with command 45h, ID 00 93 41, BGR and MADCTL as on the module;
 - **the XPT2046 touch** on SPI2: the mouse is your finger;
-- **the microSD in SPI mode** on the same bus (`--sd IMG`). QEMU's card model needed three fixes to answer ESP-IDF's `sdspi` driver as a real card does (`hw/sd/sd.c`, `hw/sd/ssi-sd.c`);
+- **the microSD in SPI mode** on the same bus (`--sd IMG`). QEMU's card model needed three fixes to answer ESP-IDF's `sdspi` driver as a real card does (`hw/sd/sd.c`, `hw/sd/ssi-sd.c`). It also has the real module's timing: an access time before each block read, busy time after each block written, and data CRC errors above 5 MHz like the jumper-wired module, so the firmware falls back to 5 MHz here too. Measured at `--cpu-mhz 240 --bench`: 402 KB/s raw reads, 243 KB/s file reads and 275 KB/s file writes, against 405, 249 and 273 KB/s on the board;
 - **the I2S0** with its own DMA, in PDM mode on GPIO25 (`hw/audio/esp32_i2s.c`): Music and Piano play on the Mac's speakers, at the rate the clock dividers give (44,102.8 Hz for 44.1 kHz, as on the chip);
 - **the BOOT button** on GPIO0: B or Space;
 - **the eFuses** of an ESP32-D0WD-V3 (chip revision 3.0) and a MAC address of its own.

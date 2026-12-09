@@ -4931,10 +4931,45 @@ index f9bd03f..279eb9a 100644
  
      return sd_req_rca_same(sd, req) ? sd_r1 : sd_r0;
 diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
-index 1594051..5b2737c 100644
+index 1594051..cde8e33 100644
 --- a/hw/sd/ssi-sd.c
 +++ b/hw/sd/ssi-sd.c
-@@ -206,8 +206,12 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -65,6 +65,17 @@ struct ssi_sd_state {
+     int32_t response_pos;
+     int32_t stopping;
+     SDBus sdbus;
++    /*
++     * Timing of a real card (all 0 = the old instantaneous card). The SPI clock comes from the
++     * machine (ssi_sd_set_spi_hz), so latencies in ns become the right number of bytes on the bus.
++     */
++    uint32_t read_nac_ns;       /* before the first block of a read (Nac) */
++    uint32_t read_gap_ns;       /* between the blocks of a multiple-block read */
++    uint32_t write_busy_ns;     /* busy (MISO low) after every written block */
++    uint64_t max_hz;            /* above this clock the read data CRC arrives wrong (wiring) */
++    uint64_t hz;
++    int32_t delay_left;
++    int32_t busy_left;
+ };
+ 
+ #define TYPE_SSI_SD "ssi-sd"
+@@ -100,6 +111,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(ssi_sd_state, SSI_SD)
+ /* data accepted */
+ #define DATA_RESPONSE_ACCEPTED  0x05
+ 
++/* a latency in ns as bytes on the bus at the current clock */
++static int32_t ssi_sd_bytes(ssi_sd_state *s, uint32_t ns)
++{
++    if (!ns || !s->hz) {
++        return 0;
++    }
++    const uint64_t b = (uint64_t) ns * s->hz / 8000000000ULL;
++    return b > 1000000 ? 1000000 : (int32_t) b;
++}
++
+ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+ {
+     ssi_sd_state *s = SSI_SD(dev);
+@@ -206,8 +227,12 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
                      status |= SSI_SDR_IDLE;
                  if (cardstatus & ERASE_RESET)
                      status |= SSI_SDR_ERASE_RESET;
@@ -4949,6 +4984,86 @@ index 1594051..5b2737c 100644
                  if (cardstatus & COM_CRC_ERROR)
                      status |= SSI_SDR_COM_CRC_ERROR;
                  if (cardstatus & ERASE_SEQ_ERROR)
+@@ -253,6 +278,10 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+             DPRINTF("Response 0x%02x\n", s->response[s->response_pos]);
+             return s->response[s->response_pos++];
+         }
++        if (s->busy_left > 0) {
++            s->busy_left--;
++            return 0x00;                /* still programming the block */
++        }
+         if (s->stopping) {
+             s->stopping = 0;
+             s->mode = SSI_SD_CMD;
+@@ -261,6 +290,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+         if (sdbus_data_ready(&s->sdbus)) {
+             DPRINTF("Data read\n");
+             s->mode = SSI_SD_DATA_START;
++            s->delay_left = ssi_sd_bytes(s, s->read_nac_ns);
+         } else {
+             DPRINTF("End of command\n");
+             s->mode = SSI_SD_CMD;
+@@ -269,8 +299,13 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+     case SSI_SD_PREP_DATA:
+         DPRINTF("Prepare data block (Nac)\n");
+         s->mode = SSI_SD_DATA_START;
++        s->delay_left = ssi_sd_bytes(s, s->read_gap_ns);
+         return SSI_DUMMY;
+     case SSI_SD_DATA_START:
++        if (s->delay_left > 0) {
++            s->delay_left--;
++            return SSI_DUMMY;           /* access time: no token yet */
++        }
+         DPRINTF("Start read block\n");
+         s->mode = SSI_SD_DATA_READ;
+         s->response_pos = 0;
+@@ -287,6 +322,9 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+     case SSI_SD_DATA_CRC16:
+         val = (s->crc16 & 0xff00) >> 8;
+         s->crc16 <<= 8;
++        if (s->max_hz && s->hz > s->max_hz) {
++            val ^= 0xa5;                /* the wiring can't carry this clock: the host sees a CRC error */
++        }
+         s->response_pos++;
+         if (s->response_pos == 2) {
+             DPRINTF("CRC16 read end\n");
+@@ -318,6 +356,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+             s->arglen = 1;
+             s->response[0] = DATA_RESPONSE_ACCEPTED;
+             s->response_pos = 0;
++            s->busy_left = ssi_sd_bytes(s, s->write_busy_ns);
+         }
+         return SSI_DUMMY;
+     }
+@@ -389,6 +428,20 @@ static void ssi_sd_reset(DeviceState *dev)
+     s->stopping = 0;
+ }
+ 
++void ssi_sd_set_spi_hz(DeviceState *dev, uint64_t hz);
++void ssi_sd_set_spi_hz(DeviceState *dev, uint64_t hz)
++{
++    SSI_SD(dev)->hz = hz;
++}
++
++static Property ssi_sd_properties[] = {
++    DEFINE_PROP_UINT32("read-nac-ns", ssi_sd_state, read_nac_ns, 0),
++    DEFINE_PROP_UINT32("read-gap-ns", ssi_sd_state, read_gap_ns, 0),
++    DEFINE_PROP_UINT32("write-busy-ns", ssi_sd_state, write_busy_ns, 0),
++    DEFINE_PROP_UINT64("max-hz", ssi_sd_state, max_hz, 0),
++    DEFINE_PROP_END_OF_LIST(),
++};
++
+ static void ssi_sd_class_init(ObjectClass *klass, void *data)
+ {
+     DeviceClass *dc = DEVICE_CLASS(klass);
+@@ -398,6 +451,7 @@ static void ssi_sd_class_init(ObjectClass *klass, void *data)
+     k->transfer = ssi_sd_transfer;
+     k->cs_polarity = SSI_CS_LOW;
+     dc->vmsd = &vmstate_ssi_sd;
++    device_class_set_props(dc, ssi_sd_properties);
+     device_class_set_legacy_reset(dc, ssi_sd_reset);
+     /* Reason: GPIO chip-select line should be wired up */
+     dc->user_creatable = false;
 diff --git a/hw/sensor/meson.build b/hw/sensor/meson.build
 index 420fdc3..17ab2cc 100644
 --- a/hw/sensor/meson.build
@@ -6490,10 +6605,10 @@ index c3cf32e..745ae12 100644
 +#include "esp32_ili9341.c.inc"
 diff --git a/hw/xtensa/esp32_ili9341.c.inc b/hw/xtensa/esp32_ili9341.c.inc
 new file mode 100644
-index 0000000..2806e46
+index 0000000..47b0b5d
 --- /dev/null
 +++ b/hw/xtensa/esp32_ili9341.c.inc
-@@ -0,0 +1,340 @@
+@@ -0,0 +1,365 @@
 +/*
 + * ESP32 DevKit (WROOM-32, 4 MB flash, no PSRAM) + ILI9341 240x320 SPI module with XPT2046
 + * resistive touch and a microSD slot (the common 2.4"/2.8"/3.2" red boards).
@@ -6523,6 +6638,11 @@ index 0000000..2806e46
 +#define ILI_LCD_DC      26
 +#define ILI_LCD_RST     33
 +#define ILI_SD_CS       4
++/* microSD timing of the real module (see where the card is created) */
++#define ILI_SD_NAC_NS   500000
++#define ILI_SD_GAP_NS   100000
++#define ILI_SD_BUSY_NS  170000
++#define ILI_SD_MAX_HZ   5000000
 +#define ILI_BOOT        0
 +#define ILI_TOUCH_HOST  2
 +#define ILI_TOUCH_CS    0
@@ -6541,6 +6661,7 @@ index 0000000..2806e46
 +    /* microSD in SPI mode */
 +    SSIBus *sd_bus;
 +    qemu_irq sd_cs;
++    DeviceState *sd_dev;
 +    /* audio: I2S0 in PDM mode on GPIO22, through a filter to a speaker (here, the Mac's) */
 +    Esp32I2sState *i2s0;
 +    PwmBuzzerState *speaker;
@@ -6668,11 +6789,15 @@ index 0000000..2806e46
 +    ili_spi_transfer(opaque, host, cs, NULL, rx, len);
 +}
 +
++void ssi_sd_set_spi_hz(DeviceState *dev, uint64_t hz);
++
 +static void ili_spi_clock(void *opaque, int host, int cs, uint64_t hz)
 +{
 +    Esp32IliBoard *b = opaque;
 +    if (host == 3) {
 +        mipi_dcs_panel_set_bus_hz(b->panel, hz);
++    } else if (b->sd_dev) {
++        ssi_sd_set_spi_hz(b->sd_dev, hz);       /* the card's latencies become bytes at this clock */
 +    }
 +}
 +
@@ -6781,7 +6906,22 @@ index 0000000..2806e46
 +
 +    /* microSD of the module: an SD card in SPI mode, the image from -drive if=sd */
 +    b->sd_bus = ssi_create_bus(DEVICE(b->spi2), "sdspi");
-+    DeviceState *sd_dev = ssi_create_peripheral(b->sd_bus, "ssi-sd");
++    /*
++     * Timing of the card on the real module, measured with -D NUCLEO_SD_BENCH=1 (5 MHz, 1 MB):
++     * 405 KB/s raw sector reads, 249 KB/s file reads, 273 KB/s file writes. With jumper wires and
++     * the bus shared with the touch, the real module loses data above 5 MHz (CRC errors at 10
++     * and 20 MHz): max-hz makes the firmware fall back to 5 MHz here too. With these latencies,
++     * at --cpu-mhz 240 --bench the emulator measures 402, 243 and 275 KB/s. The driver polls for
++     * the data token and the end of busy one byte at a time, so each latency costs more than its
++     * nominal time: tune them by measuring, not by arithmetic.
++     */
++    DeviceState *sd_dev = qdev_new("ssi-sd");
++    qdev_prop_set_uint32(sd_dev, "read-nac-ns", ILI_SD_NAC_NS);
++    qdev_prop_set_uint32(sd_dev, "read-gap-ns", ILI_SD_GAP_NS);
++    qdev_prop_set_uint32(sd_dev, "write-busy-ns", ILI_SD_BUSY_NS);
++    qdev_prop_set_uint64(sd_dev, "max-hz", ILI_SD_MAX_HZ);
++    ssi_realize_and_unref(sd_dev, b->sd_bus, &error_fatal);
++    b->sd_dev = sd_dev;
 +    b->sd_cs = qdev_get_gpio_in_named(sd_dev, SSI_GPIO_CS, 0);
 +    qemu_set_irq(b->sd_cs, 1);
 +    DriveInfo *dinfo = drive_get(IF_SD, 0, 0);

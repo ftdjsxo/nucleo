@@ -575,7 +575,10 @@ in una nuova macchina QEMU, `esp32-ili9341` (`hw/xtensa/esp32_ili9341.c.inc`). �
 - **il touch XPT2046** su SPI2: il mouse è il dito;
 - **la microSD in modalità SPI** sullo stesso bus (`--sd IMG`). Al modello di scheda di QEMU sono servite
   tre correzioni per rispondere al driver `sdspi` di ESP-IDF come una scheda vera (`hw/sd/sd.c`,
-  `hw/sd/ssi-sd.c`);
+  `hw/sd/ssi-sd.c`). Ha anche i tempi del modulo vero: un'attesa prima di ogni blocco letto, il tempo
+  "occupato" dopo ogni blocco scritto, ed errori di CRC sopra i 5 MHz come sul modulo collegato con i
+  cavetti, così anche qui il firmware scende a 5 MHz. Misurato a `--cpu-mhz 240 --bench`: 402 KB/s in
+  lettura grezza, 243 in lettura di file e 275 in scrittura, contro 405, 249 e 273 sulla scheda;
 - **l'I2S0** con il suo DMA, in modalità PDM su GPIO25 (`hw/audio/esp32_i2s.c`): Music e Piano suonano
   dagli altoparlanti del Mac, alla frequenza che danno i divisori del clock (44.102,8 Hz per 44,1 kHz, come
   sul chip);

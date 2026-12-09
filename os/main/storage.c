@@ -80,6 +80,7 @@ static void sd_probe(void)
 #include <dirent.h>
 #include <stdio.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include "esp_timer.h"
 #include "esp_heap_caps.h"
 
@@ -113,20 +114,7 @@ static void biggest(const char *dir, int depth, char *best, size_t n, long *best
     closedir(d);
 }
 
-/* prova: per ogni velocita' si rimonta la scheda e si leggono 1 MB di settori grezzi e 1 MB di file */
-static esp_err_t mount_at(int khz)
-{
-    const esp_vfs_fat_sdmmc_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 6,
-                                                  .allocation_unit_size = 16 * 1024 };
-    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
-    host.slot = board_sd_spi_host();
-    host.max_freq_khz = khz;
-    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
-    slot.gpio_cs = CONFIG_NUCLEO_PIN_SD_CS;
-    slot.host_id = host.slot;
-    return esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mc, &s_card);
-}
-
+/* prova: alla velocita' montata, 1 MB di settori grezzi, 1 MB di file letto e 1 MB scritto */
 static void sd_bench(void)
 {
     char path[160] = "";
@@ -137,15 +125,9 @@ static void sd_bench(void)
     if (!buf) {
         return;
     }
-    static const int FREQ[] = { 5000, 2500, 1000 };
-    for (size_t fi = 0; fi < sizeof(FREQ) / sizeof(FREQ[0]); fi++) {
-        esp_vfs_fat_sdcard_unmount(SD_ROOT, s_card);
-        s_card = NULL;
-        const esp_err_t me = mount_at(FREQ[fi]);
-        if (me != ESP_OK) {
-            ESP_LOGW(TAG, "prova a %d kHz: non monta (%s)", FREQ[fi], esp_err_to_name(me));
-            continue;
-        }
+    /* alla velocita' a cui la scheda si e' montata (sul modulo vero 5 MHz: vedi mount_task) */
+    const int FREQ[] = { s_card ? s_card->real_freq_khz : 0 };
+    for (size_t fi = 0; fi < sizeof(FREQ) / sizeof(FREQ[0]) && s_card; fi++) {
         /* settori grezzi: 1 MB a blocchi da 32 settori, ogni blocco fino a 3 tentativi */
         const int per = B / 512, total = 1024 * 1024 / 512;
         int errors = 0, lost = 0;
@@ -177,6 +159,24 @@ static void sd_bench(void)
             fclose(f);
             ESP_LOGI(TAG, "prova a %d kHz: file %ld KB in %.2f s = %.0f KB/s%s", FREQ[fi], got / 1024, s, got / 1024.0 / s,
                      got < 1024 * 1024 ? " (INTERROTTA)" : "");
+        }
+        /* scrittura: 1 MB in un file temporaneo, poi cancellato */
+        static const char *TMP = SD_ROOT "/nucleo.tmp";
+        FILE *w = fopen(TMP, "wb");
+        if (w) {
+            memset(buf, 0x5A, B);
+            long put = 0;
+            t0 = esp_timer_get_time();
+            while (put < 1024 * 1024 && fwrite(buf, 1, B, w) == B) {
+                put += (long) B;
+            }
+            fflush(w);
+            fsync(fileno(w));
+            fclose(w);
+            s = (esp_timer_get_time() - t0) / 1e6;
+            remove(TMP);
+            ESP_LOGI(TAG, "prova a %d kHz: scrittura %ld KB in %.2f s = %.0f KB/s%s", FREQ[fi], put / 1024, s,
+                     put / 1024.0 / s, put < 1024 * 1024 ? " (INTERROTTA)" : "");
         }
     }
     heap_caps_free(buf);
