@@ -484,15 +484,21 @@ static void standby_run(void)
         vTaskDelay(pdMS_TO_TICKS(10));      /* BOOT ancora premuto: sveglierebbe subito */
     }
     lcd_sleep(true);
+#if CONFIG_NUCLEO_LIGHT_SLEEP
     bool deep = !audio_running();
+#else
+    bool deep = false;                      /* emulatore: niente light sleep (vedi Kconfig) */
+#endif
 #if NUCLEO_NET
     deep = deep && !terminal_busy();
 #endif
     if (deep) {
         k_freeze(true);                     /* la radio non parte e non si ferma mentre si dorme */
     }
-    ESP_LOGI(TAG, "standby: schermo spento%s", deep ? ", light sleep" : ", CPU sveglia (musica o SSH)");
-    board_touch_pause(true);
+    ESP_LOGI(TAG, "standby: schermo spento%s", deep ? ", light sleep" : ", CPU sveglia");
+    if (deep) {
+        board_touch_pause(true);
+    }
 #if NUCLEO_NET
     if (deep) {
         wifi_standby(true);
@@ -516,14 +522,18 @@ static void standby_run(void)
                 break;
             }
         } else {
-            vTaskDelay(pdMS_TO_TICKS(1000));
+            vTaskDelay(pdMS_TO_TICKS(40));      /* CPU sveglia: il task del touch continua a leggere */
         }
-        /* riserva: il touch letto per un attimo */
-        board_touch_pause(false);
-        vTaskDelay(pdMS_TO_TICKS(30));
+        /* riserva: il touch letto per un attimo (nel light sleep il suo task e' fermo) */
+        if (deep) {
+            board_touch_pause(false);
+            vTaskDelay(pdMS_TO_TICKS(30));
+        }
         touch_state_t ts;
         board_touch(&ts, esp_timer_get_time());
-        board_touch_pause(true);
+        if (deep) {
+            board_touch_pause(true);
+        }
         if (ts.down || board_boot_pressed()) {
             why = ts.down ? "tocco (lettura)" : "BOOT";
             break;
@@ -537,7 +547,9 @@ static void standby_run(void)
     }
     board_standby_arm(false);
     esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
-    board_touch_pause(false);
+    if (deep) {
+        board_touch_pause(false);
+    }
 #if NUCLEO_NET
     if (deep) {
         wifi_standby(false);

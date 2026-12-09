@@ -33,6 +33,15 @@ menu "Nucleo"
                 Moduli ILI9341 quasi identici montano vetri diversi: su alcuni i colori vanno invertiti
                 (come TFT_INVERSION_ON in TFT_eSPI). Se lo sfondo di Nucleo appare bianco, attivalo.
 
+        config NUCLEO_LIGHT_SLEEP
+            bool "Standby con il light sleep dell'ESP32"
+            default n
+            help
+                Sulla scheda vera lo standby ferma CPU e clock (light sleep) e la sveglia il tocco
+                (T_IRQ) o BOOT. L'emulatore non modella il light sleep: senza questa opzione lo standby
+                spegne pannello e luce e la CPU resta sveglia a guardare il touch. Attiva in
+                sdkconfig.esp32.board, cioe' solo nelle build per la scheda.
+
         config NUCLEO_LCD_ROTATE_180
             bool "Immagine capovolta (180 gradi)"
             default n

@@ -2,3 +2,5 @@
 # montato il display. L'emulatore mostra il modulo nel suo verso (os/build-esp32).
 # Display montato capovolto: si gira la scansione del pannello (vedi NUCLEO_LCD_ROTATE_180)
 CONFIG_NUCLEO_LCD_ROTATE_180=y
+# Standby con il light sleep (l'emulatore non lo modella: li' la CPU resta sveglia)
+CONFIG_NUCLEO_LIGHT_SLEEP=y
