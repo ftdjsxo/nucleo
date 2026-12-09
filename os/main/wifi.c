@@ -245,9 +245,9 @@ static void set_config(void);
  */
 #define REAL_RADIO_KB   22
 #define BALLAST_MAX     32
-/* Sulla scheda il driver Wi-Fi ha anche variabili statiche, presenti dall'avvio anche a radio spenta
-   (DRAM statica 141,5 KB contro 123,7 dell'emulatore): a riposo la scheda ha ~11 KB liberi in meno */
-#define BOARD_STATIC_KB 11
+/* Sulla scheda il driver Wi-Fi ha anche variabili statiche, presenti dall'avvio anche a radio spenta:
+   DRAM statica della build Rete 141488 byte sulla scheda, 123676 nell'emulatore (idf.py size) */
+#define BOARD_STATIC_BYTES (141488 - 123676)
 static void *s_ballast[BALLAST_MAX];
 static int s_nballast;
 
@@ -725,8 +725,8 @@ void wifi_init(void)
     N.q = xQueueCreate(6, sizeof(op_t));
 #if CONFIG_NUCLEO_NET_EMULATOR
     /* come la parte statica del driver Wi-Fi della scheda: presa all'avvio e mai resa */
-    if (heap_caps_malloc(BOARD_STATIC_KB * 1024, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)) {
-        ESP_LOGI(TAG, "emulatore: %d KB fissi come le variabili statiche del Wi-Fi della scheda", BOARD_STATIC_KB);
+    if (heap_caps_malloc(BOARD_STATIC_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)) {
+        ESP_LOGI(TAG, "emulatore: %d byte fissi come le variabili statiche del Wi-Fi della scheda", BOARD_STATIC_BYTES);
     }
 #endif
     /*
