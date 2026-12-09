@@ -127,6 +127,7 @@ Without PSRAM the internal RAM can't hold the graphics and the radio together. S
 - **Image dirty or shifted:** use shorter wires, or set Clock SPI to 40 in `idf.py -B os/build-esp32-board menuconfig` › Nucleo. Full-screen animations then run at about 30 fps.
 - **Touch mirrored or rotated:** in the same menu, `NUCLEO_TP_INVERT_X`, `NUCLEO_TP_INVERT_Y` and `NUCLEO_TP_SWAP_XY`.
 - **Wi-Fi doesn't connect:** WPA3-only networks aren't supported. The Rete profile speaks WPA2; mixed WPA2/WPA3 routers are fine.
+- **microSD not found** (`sd: nessuna scheda` in the log): only the Grafica profile reads the card, at boot. Check the four SD wires; on 30-pin DevKits GPIO16 is printed **RX2**. With jumper wires the card may not keep up with 20 MHz: Nucleo then drops to 10, 5 and 1 MHz by itself (on the test bench it settles at 5 MHz, plenty for music). `-D NUCLEO_SD_PROBE=1` logs the idle MISO line and the card's answer to a reset.
 
 ```bash
 tools/esp32.sh pins            # how to wire the module

@@ -500,6 +500,10 @@ riavvio a caldo: meno di un secondo, lo schermo resta acceso e l'app aperta rito
 - **Touch specchiato o girato:** nello stesso menu, `NUCLEO_TP_INVERT_X`, `NUCLEO_TP_INVERT_Y` e `NUCLEO_TP_SWAP_XY`.
 - **Il Wi-Fi non si collega:** le reti solo WPA3 non sono supportate. Il profilo Rete parla WPA2; i router
   misti WPA2/WPA3 vanno bene.
+- **La microSD non si vede** (`sd: nessuna scheda` nel log): la legge solo il profilo Grafica, all'avvio. Controlla i
+  quattro fili della SD; sui DevKit a 30 pin GPIO16 è stampato **RX2**. Con i cavetti la scheda può non reggere i
+  20 MHz: Nucleo scende da solo a 10, 5 e 1 MHz (sul banco di prova si ferma a 5 MHz, che per la musica bastano).
+  `-D NUCLEO_SD_PROBE=1` scrive nel log la linea MISO a riposo e la risposta della scheda al reset.
 
 ```bash
 tools/esp32.sh pins            # come collegare il modulo

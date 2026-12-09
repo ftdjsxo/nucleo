@@ -33,6 +33,49 @@ static void notify(void *data)
     }
 }
 
+#if defined(NUCLEO_SD_PROBE) && NUCLEO_BOARD_ILI9341
+#include "driver/spi_master.h"
+#include "driver/gpio.h"
+/* prova: la linea MISO a riposo e il comando di reset della SD (CMD0) mandato a mano, a 400 kHz */
+static void sd_probe(void)
+{
+    const int cs = CONFIG_NUCLEO_PIN_SD_CS;
+    gpio_reset_pin(cs);
+    gpio_set_direction(cs, GPIO_MODE_OUTPUT);
+    gpio_set_level(cs, 1);
+    spi_device_handle_t d;
+    const spi_device_interface_config_t dc = { .clock_speed_hz = 400000, .mode = 0, .spics_io_num = -1, .queue_size = 1 };
+    if (spi_bus_add_device(board_sd_spi_host(), &dc, &d) != ESP_OK) {
+        ESP_LOGW("sd", "prova: dispositivo SPI non aggiunto");
+        return;
+    }
+    ESP_LOGI("sd", "prova: MISO (GPIO%d) a riposo %s", CONFIG_NUCLEO_PIN_TP_DO,
+             gpio_get_level(CONFIG_NUCLEO_PIN_TP_DO) ? "alta" : "BASSA");
+    uint8_t tx[16], rx[16];
+    memset(tx, 0xFF, sizeof(tx));
+    spi_transaction_t t = { .length = 10 * 8, .tx_buffer = tx, .rx_buffer = rx };
+    spi_device_polling_transmit(d, &t);         /* 80 clock con CS alto: la SD si sveglia */
+    ESP_LOGI("sd", "prova: con CS alto MISO legge %02x %02x %02x %02x", rx[0], rx[1], rx[2], rx[3]);
+    for (int k = 0; k < 3; k++) {
+        gpio_set_level(cs, 0);
+        const uint8_t cmd0[6] = { 0x40, 0, 0, 0, 0, 0x95 };
+        memcpy(tx, cmd0, 6);
+        memset(tx + 6, 0xFF, 10);
+        spi_transaction_t q = { .length = 16 * 8, .tx_buffer = tx, .rx_buffer = rx };
+        spi_device_polling_transmit(d, &q);
+        gpio_set_level(cs, 1);
+        memset(tx, 0xFF, 6);
+        spi_transaction_t z = { .length = 8, .tx_buffer = tx, .rx_buffer = rx + 0 };
+        uint8_t keep[10];
+        memcpy(keep, rx + 6, 10);
+        spi_device_polling_transmit(d, &z);
+        ESP_LOGI("sd", "prova: CMD0 risposta %02x %02x %02x %02x %02x %02x %02x %02x (0x01 = SD presente)", keep[0],
+                 keep[1], keep[2], keep[3], keep[4], keep[5], keep[6], keep[7]);
+    }
+    spi_bus_remove_device(d);
+}
+#endif
+
 static void mount_task(void *arg)
 {
     (void) arg;
@@ -43,15 +86,28 @@ static void mount_task(void *arg)
     };
 #if NUCLEO_BOARD_ILI9341
     /* microSD del modulo in modo SPI, sul bus del touch (board.c); a 20 MHz: ~1,5 MB/s, la musica ne usa 16 KB/s */
+#if defined(NUCLEO_SD_PROBE)
+    sd_probe();
+#endif
     esp_err_t err = ESP_ERR_NOT_FOUND;
-    if (CONFIG_NUCLEO_PIN_SD_CS >= 0) {
+    /*
+     * Con i cavetti e il bus diviso col touch i 20 MHz possono rovinare i dati (sul modulo vero: la
+     * scheda risponde al reset, poi il registro SCR riletto a 20 MHz arriva con il CRC sbagliato). Si
+     * scende di velocita' finche' i dati arrivano giusti: la musica ne vuole 16 KB/s, anche 1 MHz basta.
+     */
+    static const int FREQ_KHZ[] = { 20000, 10000, 5000, 1000 };
+    for (size_t i = 0; CONFIG_NUCLEO_PIN_SD_CS >= 0 && i < sizeof(FREQ_KHZ) / sizeof(FREQ_KHZ[0]); i++) {
         sdmmc_host_t host = SDSPI_HOST_DEFAULT();
         host.slot = board_sd_spi_host();
-        host.max_freq_khz = 20000;
+        host.max_freq_khz = FREQ_KHZ[i];
         sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
         slot.gpio_cs = CONFIG_NUCLEO_PIN_SD_CS;
         slot.host_id = host.slot;
         err = esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mc, &s_card);
+        if (err != ESP_ERR_INVALID_CRC && err != ESP_ERR_INVALID_RESPONSE && err != ESP_ERR_INVALID_SIZE) {
+            break;                  /* montata, oppure nessuna scheda: inutile rallentare */
+        }
+        ESP_LOGW(TAG, "a %d kHz i dati arrivano rovinati (%s): si rallenta", FREQ_KHZ[i], esp_err_to_name(err));
     }
 #else
     sdmmc_host_t host = SDMMC_HOST_DEFAULT();
