@@ -13,6 +13,7 @@
 #include <string.h>
 #include "esp_timer.h"
 #include "esp_attr.h"
+#include "nucleo_cfg.h"
 #include "fastmath.h"
 #include "motion.h"
 #include "font.h"
@@ -165,14 +166,14 @@ static inline uint32_t spread565(uint16_t c)
 }
 
 /* pixel della copertina (ordine del pannello) su quello che c'e' sotto, con opacita' a (0..32) */
-static inline uint16_t IRAM_ATTR over(uint16_t fg_px, uint16_t bg_px, int a)
+static inline uint16_t HOT_IRAM over(uint16_t fg_px, uint16_t bg_px, int a)
 {
     const uint32_t fg = spread565(__builtin_bswap16(fg_px)), bg = spread565(__builtin_bswap16(bg_px));
     const uint32_t o = ((fg * a + bg * (32 - a)) >> 5) & 0x07E0F81FU;
     return __builtin_bswap16((uint16_t) (o | (o >> 16)));
 }
 
-static void IRAM_ATTR cover_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void HOT_IRAM cover_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     const blit_t *b = ctx;
@@ -409,7 +410,7 @@ typedef struct {
 
 static thumb_blit_t s_thumbs[16];
 
-static void IRAM_ATTR thumb_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void HOT_IRAM thumb_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     const thumb_blit_t *b = ctx;

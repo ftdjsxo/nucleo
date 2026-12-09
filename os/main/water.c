@@ -23,6 +23,7 @@
 #include "freertos/semphr.h"
 #include "esp_heap_caps.h"
 #include "esp_attr.h"
+#include "nucleo_cfg.h"
 #include "esp_log.h"
 #include "fastmath.h"
 #include "motion.h"
@@ -156,7 +157,7 @@ static void drop(float x, float y, float radius, int strength)
  * allargate di una. out puo' coincidere con old (si legge e si scrive la stessa
  * cella). Restituisce le righe calcolate e quelle rimaste attive.
  */
-static void IRAM_ATTR step(const int16_t *a, const int16_t *old, int16_t *out, int row0, int row1, int *pj0,
+static void HOT_IRAM step(const int16_t *a, const int16_t *old, int16_t *out, int row0, int row1, int *pj0,
                            int *pj1, int *plo, int *phi)
 {
     /* le onde si allargano di una cella per passo */
@@ -257,7 +258,7 @@ static inline void put_row(uint16_t *d, const uint16_t *row, int x0, int x1)
 }
 
 /* Foto ferma; le righe delle onde le disegna l'altro comando */
-static void IRAM_ATTR photo_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void HOT_IRAM photo_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     (void) ctx;
@@ -333,7 +334,7 @@ static inline __attribute__((always_inline)) void raster_cells(const int cs, uin
  * normale: la pendenza di ogni blocco si interpola fra i centri delle celle, una volta per gruppo
  * di 4 righe, e il ciclo sui pixel e' quello delle celle da 4. Stesso costo, stesso aspetto.
  */
-static bool IRAM_ATTR smooth_group(int g, int *gbx, int *gby)
+static bool HOT_IRAM smooth_group(int g, int *gbx, int *gby)
 {
     const int cs = G.cs, sw = G.sw, sh = G.sh, st = G.st;
     const int16_t *h = S.buf[S.cur];
@@ -364,7 +365,7 @@ static bool IRAM_ATTR smooth_group(int g, int *gbx, int *gby)
     return true;
 }
 
-static void IRAM_ATTR raster_smooth(uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1, int y1)
+static void HOT_IRAM raster_smooth(uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1, int y1)
 {
     const uint16_t *be = S.ph;
     uint16_t l0[W];
@@ -427,7 +428,7 @@ static void bt_init(void)
     }
 }
 
-static void IRAM_ATTR water_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void HOT_IRAM water_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     (void) ctx;
@@ -444,7 +445,7 @@ static void IRAM_ATTR water_raster(void *ctx, uint16_t *buf, int stride, int bx0
  * Le righe si compongono in buffer larghi quanto la foto, poi si copia la
  * parte richiesta.
  */
-static void IRAM_ATTR water_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void HOT_IRAM water_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     (void) ctx;

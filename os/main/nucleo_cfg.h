@@ -38,3 +38,15 @@
 #include "esp_heap_caps.h"
 #define big_malloc(n)       heap_caps_malloc_prefer((n), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_8BIT)
 #define big_calloc(n, s)    heap_caps_calloc_prefer((n), (s), 2, MALLOC_CAP_SPIRAM, MALLOC_CAP_8BIT)
+
+/*
+ * Codice caldo in IRAM, tranne nel profilo Rete: li' la IRAM libera ospita la copertina di Spotify
+ * (32 KB contigui, spotify_lite.c) e il codice del light sleep. Water non ci gira mai (passa a
+ * Grafica) e la copertina si disegna bene anche dalla flash.
+ */
+#include "esp_attr.h"
+#if NUCLEO_NET
+#define HOT_IRAM
+#else
+#define HOT_IRAM IRAM_ATTR
+#endif

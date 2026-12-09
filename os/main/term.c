@@ -852,7 +852,7 @@ static inline uint16_t unspread(uint32_t v)
     return (uint16_t) (v | v >> 16);
 }
 
-void IRAM_ATTR term_raster_row(const term_t *t, int row, int ox, int oy, int cur_x, uint16_t cur_bg, uint16_t cur_fg,
+void term_raster_row(const term_t *t, int row, int ox, int oy, int cur_x, uint16_t cur_bg, uint16_t cur_fg,
                                uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1, int y1)
 {
     const term_cell_t *r = t->cells + row * COLS;

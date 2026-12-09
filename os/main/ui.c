@@ -1869,6 +1869,16 @@ void ui_init(void)
     spring_init(&U.backlight, 0, 0.6f, 1.0f);
 #endif
     spring_to(&U.backlight, U.brightness);
+#if defined(NUCLEO_SPOT_TEST) && NUCLEO_NET
+    /* prova: Spotify aperto all'avvio, senza schermata di blocco (copertina e memoria nel log) */
+    lock_skip();
+    for (int k = 0; k < N_TILE_APPS; k++) {
+        if (TILE_APP[k] == APP_SPOTIFY) {
+            s_reopen.app = APP_SPOTIFY;
+            s_reopen.tile = (int8_t) (2 + k);
+        }
+    }
+#endif
 }
 
 void ui_frame(float now, float dt, const touch_state_t *t)

@@ -297,7 +297,7 @@ static void prepare_rows(wheel_t *w)
     }
 }
 
-static void IRAM_ATTR wheel_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
+static void wheel_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
 {
     const wheel_t *w = ctx;

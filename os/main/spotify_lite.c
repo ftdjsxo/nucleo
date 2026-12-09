@@ -605,9 +605,17 @@ static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
 static bool load_cover(const char *url)
 {
     if (!s_cover) {
+        /* 32 KB nella IRAM (letta e scritta a parole da 32 bit), che nel profilo Rete e' quasi tutta
+           libera: il codice messo in IRAM deve lasciargliene (idf.py size: IRAM libera >= 33 KB).
+           Se non c'e', la DRAM va bene uguale, quando la stretta di mano TLS non la occupa */
         s_cover = heap_caps_malloc(SPOT_COVER * SPOT_COVER * 2, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
         if (!s_cover) {
-            ESP_LOGW(TAG, "copertina: niente IRAM libera");
+            s_cover = heap_caps_malloc(SPOT_COVER * SPOT_COVER * 2, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        }
+        if (!s_cover) {
+            ESP_LOGW(TAG, "copertina: niente memoria (IRAM libera %u, DRAM blocco %u)",
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
             return false;
         }
     }

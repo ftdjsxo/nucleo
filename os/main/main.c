@@ -682,6 +682,11 @@ void app_main(void)
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));
     heap_step("3 s");
+#if NUCLEO_NET
+    /* la copertina di Spotify vuole 32 KB contigui di IRAM (spotify_lite.c) */
+    ESP_LOGI(TAG, "IRAM libera: blocco massimo %u byte",
+             (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT));
+#endif
 #if NUCLEO_WARM_TEST
     /* prova: un riavvio caldo, una volta sola (dopo, lcd_warm() e' vero e non si ripete) */
     if (!lcd_warm()) {
