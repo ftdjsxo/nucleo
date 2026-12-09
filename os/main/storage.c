@@ -76,6 +76,113 @@ static void sd_probe(void)
 }
 #endif
 
+#if defined(NUCLEO_SD_BENCH)
+#include <dirent.h>
+#include <stdio.h>
+#include <sys/stat.h>
+#include "esp_timer.h"
+#include "esp_heap_caps.h"
+
+/* il file piu' grande della scheda, fino a due livelli di cartelle */
+static void biggest(const char *dir, int depth, char *best, size_t n, long *best_size)
+{
+    DIR *d = opendir(dir);
+    if (!d) {
+        return;
+    }
+    struct dirent *e;
+    char path[160];
+    while ((e = readdir(d))) {
+        if (e->d_name[0] == '.') {
+            continue;
+        }
+        snprintf(path, sizeof(path), "%.60s/%.90s", dir, e->d_name);
+        struct stat st;
+        if (stat(path, &st) != 0) {
+            continue;
+        }
+        if (S_ISDIR(st.st_mode)) {
+            if (depth < 2) {
+                biggest(path, depth + 1, best, n, best_size);
+            }
+        } else if (st.st_size > *best_size) {
+            *best_size = st.st_size;
+            snprintf(best, n, "%s", path);
+        }
+    }
+    closedir(d);
+}
+
+/* prova: per ogni velocita' si rimonta la scheda e si leggono 1 MB di settori grezzi e 1 MB di file */
+static esp_err_t mount_at(int khz)
+{
+    const esp_vfs_fat_sdmmc_mount_config_t mc = { .format_if_mount_failed = false, .max_files = 6,
+                                                  .allocation_unit_size = 16 * 1024 };
+    sdmmc_host_t host = SDSPI_HOST_DEFAULT();
+    host.slot = board_sd_spi_host();
+    host.max_freq_khz = khz;
+    sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
+    slot.gpio_cs = CONFIG_NUCLEO_PIN_SD_CS;
+    slot.host_id = host.slot;
+    return esp_vfs_fat_sdspi_mount(SD_ROOT, &host, &slot, &mc, &s_card);
+}
+
+static void sd_bench(void)
+{
+    char path[160] = "";
+    long size = 0;
+    biggest(SD_ROOT, 0, path, sizeof(path), &size);
+    const size_t B = 16 * 1024;
+    uint8_t *buf = heap_caps_malloc(B, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buf) {
+        return;
+    }
+    static const int FREQ[] = { 5000, 2500, 1000 };
+    for (size_t fi = 0; fi < sizeof(FREQ) / sizeof(FREQ[0]); fi++) {
+        esp_vfs_fat_sdcard_unmount(SD_ROOT, s_card);
+        s_card = NULL;
+        const esp_err_t me = mount_at(FREQ[fi]);
+        if (me != ESP_OK) {
+            ESP_LOGW(TAG, "prova a %d kHz: non monta (%s)", FREQ[fi], esp_err_to_name(me));
+            continue;
+        }
+        /* settori grezzi: 1 MB a blocchi da 32 settori, ogni blocco fino a 3 tentativi */
+        const int per = B / 512, total = 1024 * 1024 / 512;
+        int errors = 0, lost = 0;
+        int64_t t0 = esp_timer_get_time();
+        for (int sec = 0; sec < total; sec += per) {
+            int k = 0;
+            while (k < 3 && sdmmc_read_sectors(s_card, buf, 2048 + sec, per) != ESP_OK) {
+                k++;
+            }
+            errors += k;
+            lost += k == 3;
+        }
+        double s = (esp_timer_get_time() - t0) / 1e6;
+        ESP_LOGI(TAG, "prova a %d kHz: settori 1024 KB in %.2f s = %.0f KB/s, %d errori, %d blocchi persi", FREQ[fi],
+                 s, 1024 / s, errors, lost);
+        /* file: 1 MB del file piu' grande */
+        FILE *f = path[0] ? fopen(path, "rb") : NULL;
+        if (f) {
+            long got = 0;
+            t0 = esp_timer_get_time();
+            while (got < 1024 * 1024) {
+                const size_t k = fread(buf, 1, B, f);
+                if (!k) {
+                    break;
+                }
+                got += (long) k;
+            }
+            s = (esp_timer_get_time() - t0) / 1e6;
+            fclose(f);
+            ESP_LOGI(TAG, "prova a %d kHz: file %ld KB in %.2f s = %.0f KB/s%s", FREQ[fi], got / 1024, s, got / 1024.0 / s,
+                     got < 1024 * 1024 ? " (INTERROTTA)" : "");
+        }
+    }
+    heap_caps_free(buf);
+}
+#endif
+
 static void mount_task(void *arg)
 {
     (void) arg;
@@ -127,6 +234,9 @@ static void mount_task(void *arg)
         ESP_LOGI(TAG, "%s, %llu MB, %u kHz", s_card->cid.name,
                  (unsigned long long) s_card->csd.capacity * s_card->csd.sector_size >> 20,
                  (unsigned) s_card->real_freq_khz);
+#if defined(NUCLEO_SD_BENCH)
+        sd_bench();
+#endif
         s_state = SD_READY;
     } else {
         ESP_LOGW(TAG, "nessuna scheda (%s)", esp_err_to_name(err));

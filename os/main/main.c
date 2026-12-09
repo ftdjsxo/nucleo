@@ -220,7 +220,9 @@ static void memory_benchmark(void)
 {
     const size_t big = 256 * 1024, small = 32 * 1024;
     uint8_t *ps_a = heap_caps_malloc(big, MALLOC_CAP_SPIRAM), *ps_b = heap_caps_malloc(big, MALLOC_CAP_SPIRAM);
-    uint8_t *in_a = heap_caps_malloc(small, MALLOC_CAP_INTERNAL), *in_b = heap_caps_malloc(small, MALLOC_CAP_INTERNAL);
+    /* 8BIT: sull'ESP32 il solo INTERNAL puo' dare IRAM, che si legge solo a parole da 32 bit */
+    uint8_t *in_a = heap_caps_malloc(small, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+            *in_b = heap_caps_malloc(small, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (in_a && in_b && (!ps_a || !ps_b)) {
         /* senza PSRAM: solo RAM interna e flash */
         memset(in_a, 3, small);

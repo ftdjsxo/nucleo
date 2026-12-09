@@ -458,7 +458,9 @@ static asrc_t *mp3_open(const char *path)
     }
     s->fd = open(path, O_RDONLY);
     s->in = heap_caps_malloc(MP3_BUF, MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
-    s->out = heap_caps_malloc(OUT_BYTES, MALLOC_CAP_INTERNAL);
+    /* 8BIT: il decoder scrive campioni da 16 bit, e con il solo INTERNAL l'ESP32 puo' dare IRAM
+       (accessibile solo a 32 bit: LoadStoreError appena il brano parte, visto sulla scheda vera) */
+    s->out = heap_caps_malloc(OUT_BYTES, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     s->out_len = OUT_BYTES;
     esp_audio_dec_cfg_t cfg = { .type = ESP_AUDIO_TYPE_MP3 };
     esp_audio_err_t de = ESP_AUDIO_ERR_FAIL;
@@ -632,7 +634,7 @@ static void close_src(void)
 static bool player_start(void)
 {
     hist_t *h = big_calloc(HIST, sizeof(hist_t));
-    int16_t *p = heap_caps_malloc(PCM_MAX * sizeof(int16_t), MALLOC_CAP_INTERNAL);
+    int16_t *p = heap_caps_malloc(PCM_MAX * sizeof(int16_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);    /* non IRAM */
     if (!h || !p) {
         heap_caps_free(h);
         heap_caps_free(p);
