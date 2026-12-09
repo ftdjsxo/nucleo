@@ -207,6 +207,11 @@ void syncui_draw(float ox, float oy)
     }
 }
 
+bool syncui_keyboard(void)
+{
+    return false;
+}
+
 int syncui_touch(int phase, float x, float y)
 {
     const bool on_back = y > 24 && y < 30 + 28 + 8 && x < M + Y.back_w + 10;

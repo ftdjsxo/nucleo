@@ -19,3 +19,6 @@ void ui_init(void);
 /* Costruisce la display list del frame; dt in secondi */
 void ui_frame(float now, float dt, const touch_state_t *touch);
 void ui_set_perf(const perf_t *p);
+/* Standby: la luce si e' spenta, il ciclo principale puo' dormire; poi si risveglia */
+bool ui_standby_ready(void);
+void ui_standby_wake(void);

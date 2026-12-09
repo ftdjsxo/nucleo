@@ -33,6 +33,8 @@
 #include "esp_log.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_sys.h"
+#include "esp_attr.h"
+#include "esp_system.h"
 
 #define HOST        SPI3_HOST
 #define PIN_SCLK    18
@@ -59,7 +61,34 @@ static const char *TAG = "lcd";
 #define MADCTL_EXPECT   "48"
 #endif
 
-static int s_porch = 4;         /* righe di pausa verticale, VFP + VBP (B5h, 2 + 2 dopo il reset) */
+static int s_porch = 4;
+
+/*
+ * Riavvio caldo (cambio di profilo, kernel): il riavvio software non tocca i pin di CS e RESET ne'
+ * il PWM della retroilluminazione, e il pannello tiene la sua GRAM. Se il profilo che se ne va
+ * lo segnala qui (memoria RTC, sopravvive al riavvio), il nuovo non resetta il pannello: si
+ * riaggancia e lo schermo non si spegne. s_warm_porch: la pausa verticale gia' impostata.
+ */
+#define WARM_MAGIC  0x4e55574du      /* "NUWM" */
+static RTC_NOINIT_ATTR uint32_t s_warm_magic;
+static RTC_NOINIT_ATTR int s_warm_porch;
+static RTC_NOINIT_ATTR uint32_t s_warm_duty;
+static bool s_warm;
+static uint32_t s_duty;
+#define BL_HZ       300000          /* retroilluminazione: vedi lcd_init */
+#define BL_FULL     256             /* 8 bit: 256 = sempre accesa */
+
+void lcd_warm_handover(void)
+{
+    s_warm_porch = s_porch;
+    s_warm_duty = s_duty;
+    s_warm_magic = WARM_MAGIC;
+}
+
+bool lcd_warm(void)
+{
+    return s_warm;
+}         /* righe di pausa verticale, VFP + VBP (B5h, 2 + 2 dopo il reset) */
 
 static spi_device_handle_t s_wr, s_rd;
 static uint16_t *s_buf[NBUF];
@@ -332,15 +361,142 @@ uint64_t lcd_bytes_sent(void)
     return s_bytes;
 }
 
+void lcd_sleep(bool on)
+{
+    lcd_wait_idle();
+    if (on) {
+        lcd_cmd(0x28, NULL, 0);
+        lcd_cmd(0x10, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(6));
+    } else {
+        lcd_cmd(0x11, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(6));       /* 5 ms dopo lo sleep out prima del comando successivo */
+        lcd_cmd(0x29, NULL, 0);
+    }
+}
+
 void lcd_set_backlight(float level)
 {
     if (PIN_BL < 0) {
         return;
     }
     level = level < 0 ? 0 : (level > 1 ? 1 : level);
-    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, (uint32_t) (level * 1023 + 0.5f));
+    s_duty = level >= 1 ? BL_FULL : (uint32_t) (level * (BL_FULL - 1) + 0.5f);
+    ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, s_duty);
     ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
 }
+
+#if NUCLEO_BL_TEST
+/*
+ * Prova di integrita' del bus con la retroilluminazione in PWM: uno schema pseudo-casuale scritto a
+ * 80 MHz e riletto dal pannello (2Eh, a 5 MHz, una riga per volta), contando i pixel diversi.
+ */
+static uint8_t bit_at(const uint8_t *b, int bit)
+{
+    return (uint8_t) ((b[bit >> 3] >> (7 - (bit & 7))) & 1);
+}
+
+static uint8_t byte_at(const uint8_t *b, int bitoff)
+{
+    uint8_t v = 0;
+    for (int i = 0; i < 8; i++) {
+        v = (uint8_t) (v << 1 | bit_at(b, bitoff + i));
+    }
+    return v;
+}
+
+static int row_errors(const uint8_t *rx, const uint16_t *exp, int shift, int npix)
+{
+    int bad = 0;
+    for (int x = 0; x < npix; x++) {
+        const uint16_t e = __builtin_bswap16(exp[x]);
+        const uint8_t r = byte_at(rx, shift + x * 24), g = byte_at(rx, shift + x * 24 + 8),
+                      b = byte_at(rx, shift + x * 24 + 16);
+        bad += (r >> 3) != (e >> 11) || (g >> 2) != ((e >> 5) & 63) || (b >> 3) != (e & 31);
+    }
+    return bad;
+}
+
+static void bus_test(void)
+{
+    if (!s_rd) {
+        return;
+    }
+    uint16_t *b = s_buf[0];
+    uint8_t *rx = heap_caps_malloc(LCD_W * 3 + 8, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    static const struct { uint32_t freq; int res; float level; const char *what; } cases[] = {
+        { 20000, 10, 1.0f, "100% (PWM fermo)" }, { 20000, 10, 0.5f, "50% a 20 kHz" },
+        { 300000, 8, 0.5f, "50% a 300 kHz" }, { 300000, 8, 0.2f, "20% a 300 kHz" },
+        { 1250000, 6, 0.5f, "50% a 1,25 MHz" }, { 1250000, 6, 0.2f, "20% a 1,25 MHz" },
+        { 200, 10, 0.5f, "50% a 200 Hz" },
+    };
+    int shift = -1;
+    uint32_t seed = 12345;
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        ledc_timer_config_t tc = {
+            .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = (ledc_timer_bit_t) cases[c].res,
+            .timer_num = LEDC_TIMER_0, .freq_hz = cases[c].freq, .clk_cfg = LEDC_AUTO_CLK,
+        };
+        ledc_timer_config(&tc);
+        const uint32_t full = (1u << cases[c].res) - (cases[c].level >= 1 ? 0 : 1);
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, cases[c].level >= 1 ? (1u << cases[c].res) : (uint32_t) (full * cases[c].level));
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0);
+        vTaskDelay(pdMS_TO_TICKS(50));
+        int bad_px = 0, bad_strips = 0;
+        const int rounds = 80;
+        for (int r = 0; r < rounds; r++) {
+            const int y0 = (r * LCD_STRIP_ROWS) % (LCD_H - LCD_STRIP_ROWS);
+            for (int i = 0; i < LCD_STRIP_PIX; i++) {
+                seed = seed * 1103515245u + 12345u;
+                b[i] = (uint16_t) (seed >> 8);
+            }
+            uint8_t ca[4] = { 0, 0, (LCD_W - 1) >> 8, (LCD_W - 1) & 0xff };
+            uint8_t ra[4] = { y0 >> 8, y0 & 0xff, (y0 + LCD_STRIP_ROWS - 1) >> 8, (y0 + LCD_STRIP_ROWS - 1) & 0xff };
+            lcd_cmd(0x2A, ca, 4);
+            lcd_cmd(0x2B, ra, 4);
+            lcd_cmd(0x2C, NULL, 0);
+            spi_transaction_t t = { .length = LCD_STRIP_PIX * 16, .tx_buffer = b };
+            spi_device_polling_transmit(s_wr, &t);
+            int strip_bad = 0;
+            for (int y = 0; y < LCD_STRIP_ROWS; y++) {
+                const int yy = y0 + y;
+                uint8_t r1[4] = { yy >> 8, yy & 0xff, yy >> 8, yy & 0xff };
+                lcd_cmd(0x2B, r1, 4);
+                spi_transaction_t q = { .cmd = 0x2E, .rxlength = (LCD_W * 3 + 4) * 8, .rx_buffer = rx };
+                gpio_set_level(PIN_DC, 0);
+                spi_device_polling_transmit(s_rd, &q);
+                gpio_set_level(PIN_CS, 1);
+                gpio_set_level(PIN_CS, 0);
+                gpio_set_level(PIN_DC, 1);
+                if (shift < 0) {
+                    /* il primo giro trova dove cominciano i pixel (byte o ciclo fittizio) */
+                    int best = 0, best_bad = 1 << 30;
+                    for (int sh = 0; sh < 24; sh++) {
+                        const int e = row_errors(rx, b + y * LCD_W, sh, 64);
+                        if (e < best_bad) {
+                            best_bad = e;
+                            best = sh;
+                        }
+                    }
+                    shift = best;
+                    ESP_LOGI(TAG, "[BUS] lettura 2Eh: pixel dal bit %d (%d errori su 64)", shift, best_bad);
+                }
+                strip_bad += row_errors(rx, b + y * LCD_W, shift, LCD_W);
+            }
+            bad_px += strip_bad;
+            bad_strips += strip_bad > 0;
+        }
+        ESP_LOGI(TAG, "[BUS] %-18s: %d strisce rovinate su %d, %d pixel sbagliati", cases[c].what, bad_strips, rounds,
+                 bad_px);
+    }
+    heap_caps_free(rx);
+    ledc_timer_config_t tc = {
+        .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT, .timer_num = LEDC_TIMER_0,
+        .freq_hz = 20000, .clk_cfg = LEDC_AUTO_CLK,
+    };
+    ledc_timer_config(&tc);
+}
+#endif
 
 /* Sequenza d'avvio dei moduli ILI9341 (come Adafruit e TFT_eSPI), con il refresh di Nucleo */
 static const struct {
@@ -393,20 +549,36 @@ static void gpio_out(int pin, int level)
 
 void lcd_init(void)
 {
+    s_warm = s_warm_magic == WARM_MAGIC && esp_reset_reason() == ESP_RST_SW;
+    s_warm_magic = 0;
+    if (s_warm) {
+        /* il riavvio puo' essere caduto a meta' di un byte: un fronte di CS rimette in passo il pannello */
+        gpio_out(PIN_CS, 1);
+        esp_rom_delay_us(1);
+    }
     gpio_out(PIN_CS, 0);            /* unico dispositivo sul bus */
     gpio_out(PIN_DC, 1);
     gpio_out(PIN_RST, 1);
 
-    /* Retroilluminazione: LEDC a 20 kHz, 10 bit, spenta finche' lo schermo non e' pulito */
+    /*
+     * Retroilluminazione: LEDC a 300 kHz, 8 bit, spenta finche' lo schermo non e' pulito.
+     * Non 20 kHz: sul modulo vero i gradini di corrente del LED (S8050 dietro 1 kOhm) disturbano
+     * l'alimentazione del pannello e la scrittura a 80 MHz perde bit (immagine che salta sotto il
+     * 100%). Misurato rileggendo la memoria del pannello: a 20 kHz e al 50% 31 strisce su 80 rovinate,
+     * a 2 kHz 23, a 200 Hz 3; a 300 kHz e 1,25 MHz nessuna: il transistor non si spegne del tutto
+     * fra un impulso e l'altro e la corrente resta quasi continua (prova: -D NUCLEO_BL_TEST=1).
+     */
     if (PIN_BL >= 0) {
         ledc_timer_config_t tc = {
-            .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_10_BIT, .timer_num = LEDC_TIMER_0,
-            .freq_hz = 20000, .clk_cfg = LEDC_AUTO_CLK,
+            .speed_mode = LEDC_LOW_SPEED_MODE, .duty_resolution = LEDC_TIMER_8_BIT, .timer_num = LEDC_TIMER_0,
+            .freq_hz = BL_HZ, .clk_cfg = LEDC_AUTO_CLK,
         };
         ledc_timer_config(&tc);
+        /* a caldo la luce resta com'era: il PWM ha continuato durante il riavvio */
+        s_duty = s_warm ? s_warm_duty : 0;
         ledc_channel_config_t cc = {
             .gpio_num = PIN_BL, .speed_mode = LEDC_LOW_SPEED_MODE, .channel = LEDC_CHANNEL_0, .timer_sel = LEDC_TIMER_0,
-            .duty = 0,
+            .duty = s_duty,
         };
         ledc_channel_config(&cc);
     }
@@ -450,6 +622,17 @@ void lcd_init(void)
         assert(s_buf[i]);
     }
 
+    if (s_warm) {
+        s_porch = s_warm_porch >= 4 && s_warm_porch <= 254 ? s_warm_porch : 4;
+        const uint32_t pm = PIN_MISO >= 0 ? read24(0x0A, NULL, NULL) : 0;
+        if (PIN_MISO >= 0) {
+            probe_scanline();
+        }
+        ESP_LOGI(TAG, "riavvio caldo: pannello non toccato, stato 0Ah %06lx (9c.. = acceso), pausa %d righe",
+                 (unsigned long) pm, s_porch);
+        return;
+    }
+
     /* Reset: hardware se c'e' il filo, altrimenti software */
     if (PIN_RST >= 0) {
         gpio_set_level(PIN_RST, 0);
@@ -477,7 +660,7 @@ void lcd_init(void)
 
     /* GRAM a nero prima di accendere: niente rumore all'avvio */
     lcd_window(0, 0, LCD_W, LCD_H);
-    for (int y = 0; y < LCD_H; y += 32) {
+    for (int y = 0; y < LCD_H; y += LCD_STRIP_ROWS) {
         uint16_t *b = lcd_get_buffer();
         memset(b, 0, LCD_STRIP_PIX * 2);
         lcd_push(b, LCD_STRIP_PIX);
@@ -499,6 +682,9 @@ void lcd_init(void)
         probe_scanline();
     }
     lcd_set_backlight(1);
+#if NUCLEO_BL_TEST
+    bus_test();
+#endif
 #if CONFIG_NUCLEO_LCD_TEST
     /*
      * Velocita' del bus a confronto: ogni colore pieno scritto (comandi compresi) a un clock
@@ -538,7 +724,7 @@ void lcd_init(void)
             for (int i = 0; i < LCD_STRIP_PIX; i++) {
                 b[i] = v;
             }
-            for (int y = 0; y < LCD_H; y += 32) {
+            for (int y = 0; y < LCD_H; y += LCD_STRIP_ROWS) {
                 spi_transaction_t t = { .length = LCD_STRIP_PIX * 16, .tx_buffer = b };
                 spi_device_polling_transmit(dv[k], &t);
             }

@@ -22,6 +22,7 @@
 #include "storage.h"
 #include "runloop.h"
 #include "media.h"
+#include "kernel.h"
 #if NUCLEO_FULL
 #include "mp4.h"
 #endif
@@ -609,14 +610,76 @@ static void restart_stream(double t)
     bands_setup(E.src->rate);
 }
 
+static kservice_t s_player;      /* il servizio del lettore, piu' sotto */
+
 static void close_src(void)
 {
     if (E.src) {
         audio_stream_close();
         E.src->close(E.src);
         E.src = NULL;
+        audio_release();            /* il kernel spegne l'uscita audio se non serve ad altri */
+        k_release(&s_player);
     }
     E.state = MEDIA_IDLE;
+}
+
+/*
+ * Il servizio "player" (kernel.h): buffer PCM e storico delle bande esistono solo mentre c'e'
+ * una sorgente, piu' 5 s. Li usa il task media (che li prende e li lascia) e la UI legge le
+ * bande sotto E.lock, quindi lo spegnimento non la coglie a meta'.
+ */
+static bool player_start(void)
+{
+    hist_t *h = big_calloc(HIST, sizeof(hist_t));
+    int16_t *p = heap_caps_malloc(PCM_MAX * sizeof(int16_t), MALLOC_CAP_INTERNAL);
+    if (!h || !p) {
+        heap_caps_free(h);
+        heap_caps_free(p);
+        return false;
+    }
+    portENTER_CRITICAL(&E.lock);
+    E.hist = h;
+    E.hist_w = 0;
+    E.hist_gen++;
+    E.pcm = p;
+    portEXIT_CRITICAL(&E.lock);
+    return true;
+}
+
+static void player_stop(void)
+{
+    portENTER_CRITICAL(&E.lock);
+    hist_t *h = E.hist;
+    int16_t *p = E.pcm;
+    E.hist = NULL;
+    E.pcm = NULL;
+    portEXIT_CRITICAL(&E.lock);
+    heap_caps_free(h);
+    heap_caps_free(p);
+}
+
+static kservice_t s_player = {
+    .name = "player",
+    .ram = HIST * sizeof(hist_t) + PCM_MAX * sizeof(int16_t),
+    .linger_ms = 5000,
+    .start = player_start,
+    .stop = player_stop,
+};
+
+/* Uscita audio e buffer del lettore per la sorgente appena aperta; se non partono la si chiude */
+static bool claim_audio(void)
+{
+    if (k_acquire(&s_player)) {
+        if (audio_acquire()) {
+            return true;
+        }
+        k_release(&s_player);
+    }
+    E.src->close(E.src);
+    E.src = NULL;
+    E.nomem = true;
+    return false;
 }
 
 static void start_track(int i)
@@ -628,7 +691,7 @@ static void start_track(int i)
     E.track = i;
     E.src = mp3_open(E.music[i].path);
     E.nomem = !E.src && s_open_nomem;
-    if (!E.src) {
+    if (!E.src || !claim_audio()) {
         return;
     }
     E.src_music = true;
@@ -728,6 +791,9 @@ static void handle(const cmd_t *c)
     case C_SOURCE:
         close_src();
         E.src = c->src;
+        if (!claim_audio()) {
+            break;
+        }
         E.src_music = false;
         E.duration = E.src->duration;
         restart_stream(0);
@@ -921,14 +987,23 @@ static void media_task(void *arg)
 void media_init(void)
 {
     E.q = xQueueCreate(8, sizeof(cmd_t));
+#if NUCLEO_NET
+    /*
+     * Profilo Rete (kernel.h): niente lettore ne' microSD. Musica e File girano nel profilo
+     * Grafica, e qui i 33 KB di liste, task e scheda servono alla radio e al TLS. La libreria
+     * resta vuota e i comandi restano in coda senza effetto.
+     */
+    return;
+#endif
     E.music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
     E.video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
     E.photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
     E.spare_music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
     E.spare_video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
     E.spare_photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
-    E.hist = big_calloc(HIST, sizeof(hist_t));
-    E.pcm = heap_caps_malloc(PCM_MAX * sizeof(int16_t), MALLOC_CAP_INTERNAL);
+#if NUCLEO_FULL
+    k_acquire(&s_player);           /* con la PSRAM i buffer del lettore restano, come prima */
+#endif
     esp_mp3_dec_register();
     esp_aac_dec_register();
     storage_init();
@@ -1083,12 +1158,14 @@ void media_status(media_status_t *st)
 void media_bands(float out[MEDIA_BANDS])
 {
     memset(out, 0, sizeof(float) * MEDIA_BANDS);
-    if (!E.hist || E.state != MEDIA_PLAYING) {
+    if (E.state != MEDIA_PLAYING) {
         return;
     }
     const int64_t played = (int64_t) audio_stream_played();
+    /* sotto il lock: il player puo' spegnersi e liberare lo storico (al massimo 256 voci) */
+    portENTER_CRITICAL(&E.lock);
     const uint32_t w = E.hist_w, gen = E.hist_gen;
-    for (uint32_t k = 1; k <= HIST && k <= w; k++) {
+    for (uint32_t k = 1; E.hist && k <= HIST && k <= w; k++) {
         const hist_t *h = &E.hist[(w - k) % HIST];
         if (h->gen != gen) {
             break;
@@ -1097,7 +1174,8 @@ void media_bands(float out[MEDIA_BANDS])
             for (int b = 0; b < MEDIA_BANDS; b++) {
                 out[b] = h->b[b] * (1.0f / 255.0f);
             }
-            return;
+            break;
         }
     }
+    portEXIT_CRITICAL(&E.lock);
 }

@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nucleo · Spotify</title>
+<!--
+  Nucleo per ESP32 (profilo Rete): la pagina che il telecomando Spotify serve sulla rete di casa.
+  Il browser fa il login OAuth (PKCE, con il Client ID dell'app sviluppatore dell'utente) e consegna
+  il refresh token a Nucleo con POST /api/spotify; da li' Nucleo fa da solo (spotify_lite.c).
+  redirect_uri e' un indirizzo di loopback: Spotify accetta solo HTTPS o 127.0.0.1. Sul telefono il
+  ritorno atterra su una pagina che non si carica e l'indirizzo si incolla qui; nell'emulatore (pagina
+  servita su http://127.0.0.1:8080) il browser torna direttamente qui. SHA-256 e' in JavaScript:
+  crypto.subtle esiste solo nei contesti sicuri, e http://192.168.x.y non lo e'.
+-->
+<style>
+  :root { --bg: #000; --tile: #161616; --tile2: #262626; --text: #f4f4f4; --text2: #8e8e8e; --green: #1ed760; --bad: #ff4433; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 16px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  main { max-width: 520px; margin: 0 auto; padding: 28px 18px 60px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.02em; }
+  .sub { color: var(--text2); margin: 0 0 22px; }
+  .card { background: var(--tile); border-radius: 18px; padding: 18px; margin: 0 0 14px; }
+  .card h2 { font-size: 13px; letter-spacing: 0.12em; text-transform: uppercase; color: var(--text2); margin: 0 0 10px; font-weight: 600; }
+  label { display: block; font-size: 14px; color: var(--text2); margin: 0 0 6px; }
+  input, textarea { width: 100%; background: var(--tile2); color: var(--text); border: 0; border-radius: 12px; padding: 12px; font: 15px/1.3 ui-monospace, Menlo, monospace; }
+  textarea { min-height: 84px; resize: vertical; }
+  button { border: 0; border-radius: 999px; padding: 12px 18px; font: 600 15px system-ui, sans-serif; cursor: pointer; }
+  .go { background: var(--green); color: #000; width: 100%; margin-top: 12px; }
+  .ghost { background: var(--tile2); color: var(--text); }
+  .sm { padding: 6px 12px; font-size: 13px; }
+  .row { display: flex; gap: 8px; align-items: center; justify-content: space-between; }
+  code { font: 14px ui-monospace, Menlo, monospace; background: var(--tile2); padding: 3px 7px; border-radius: 7px; }
+  ol { margin: 6px 0 0; padding-left: 20px; color: var(--text2); }
+  ol li { margin: 4px 0; }
+  a { color: var(--green); }
+  .msg { margin-top: 10px; font-size: 14px; }
+  .bad { color: var(--bad); }
+  .ok { color: var(--green); }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Spotify on Nucleo</h1>
+  <p class="sub" id="status">Checking…</p>
+
+  <section class="card" id="logged" hidden>
+    <div class="row">
+      <div><h2>Logged in</h2><div id="who"></div></div>
+      <button class="ghost sm" id="logout">Log out</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>1 · Your Spotify app</h2>
+    <label for="cid">Client ID</label>
+    <input id="cid" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="32 letters and digits">
+    <ol>
+      <li>Create an app at <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> (Web API).</li>
+      <li>Add this Redirect URI: <code id="redir"></code> <button class="ghost sm" id="copy">Copy</button></li>
+      <li>In User Management, add the email of the Spotify account you log in with.</li>
+    </ol>
+  </section>
+
+  <section class="card">
+    <h2>2 · Log in</h2>
+    <p class="sub" style="margin:0">Spotify opens in this browser. At the end it sends you to a page that doesn't load: that's expected.</p>
+    <button class="go" id="login">Log in with Spotify</button>
+  </section>
+
+  <section class="card">
+    <h2>3 · Paste the address</h2>
+    <label for="back">The address of the page you landed on (it starts with http://127.0.0.1:8080/?code=)</label>
+    <textarea id="back" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
+    <button class="go" id="finish">Finish</button>
+    <div class="msg" id="msg"></div>
+  </section>
+</main>
+<script>
+'use strict';
+var REDIRECT = 'http://127.0.0.1:8080/';
+var SCOPES = 'user-read-playback-state user-modify-playback-state user-read-currently-playing user-read-private ' +
+    'playlist-read-private playlist-read-collaborative user-library-read';
+var KEY = 'nucleoSpotifyPkce';
+var $ = function (id) { return document.getElementById(id); };
+
+var sha256 = (function () {
+    var K = [], H0 = [], comp = {}, n = 0;
+    for (var c = 2; n < 64; c++) {
+        if (!comp[c]) {
+            for (var i = 0; i < 313; i += c) { comp[i] = 1; }
+            H0[n] = Math.pow(c, 1 / 2) * 4294967296 | 0;
+            K[n++] = Math.pow(c, 1 / 3) * 4294967296 | 0;
+        }
+    }
+    var rotr = function (x, r) { return x >>> r | x << 32 - r; };
+    return function (bytes) {
+        var l = bytes.length, len = (l + 9 + 63 >> 6) << 6, m = new Uint8Array(len), w = new Int32Array(64);
+        m.set(bytes);
+        m[l] = 0x80;
+        var bits = l * 8, hi = Math.floor(bits / 4294967296);
+        m[len - 8] = hi >>> 24; m[len - 7] = hi >>> 16 & 255; m[len - 6] = hi >>> 8 & 255; m[len - 5] = hi & 255;
+        m[len - 4] = bits >>> 24 & 255; m[len - 3] = bits >>> 16 & 255; m[len - 2] = bits >>> 8 & 255; m[len - 1] = bits & 255;
+        var h = H0.slice(0, 8);
+        for (var o = 0; o < len; o += 64) {
+            for (var j = 0; j < 64; j++) {
+                if (j < 16) {
+                    w[j] = m[o + 4 * j] << 24 | m[o + 4 * j + 1] << 16 | m[o + 4 * j + 2] << 8 | m[o + 4 * j + 3];
+                } else {
+                    var a15 = w[j - 15], a2 = w[j - 2];
+                    w[j] = w[j - 16] + (rotr(a15, 7) ^ rotr(a15, 18) ^ a15 >>> 3) + w[j - 7] + (rotr(a2, 17) ^ rotr(a2, 19) ^ a2 >>> 10) | 0;
+                }
+            }
+            var A = h[0], B = h[1], C = h[2], D = h[3], E = h[4], F = h[5], G = h[6], HH = h[7];
+            for (j = 0; j < 64; j++) {
+                var t1 = HH + (rotr(E, 6) ^ rotr(E, 11) ^ rotr(E, 25)) + (E & F ^ ~E & G) + K[j] + w[j] | 0;
+                var t2 = (rotr(A, 2) ^ rotr(A, 13) ^ rotr(A, 22)) + (A & B ^ A & C ^ B & C) | 0;
+                HH = G; G = F; F = E; E = D + t1 | 0; D = C; C = B; B = A; A = t1 + t2 | 0;
+            }
+            h[0] = h[0] + A | 0; h[1] = h[1] + B | 0; h[2] = h[2] + C | 0; h[3] = h[3] + D | 0;
+            h[4] = h[4] + E | 0; h[5] = h[5] + F | 0; h[6] = h[6] + G | 0; h[7] = h[7] + HH | 0;
+        }
+        var out = new Uint8Array(32);
+        for (j = 0; j < 8; j++) {
+            out[4 * j] = h[j] >>> 24; out[4 * j + 1] = h[j] >>> 16 & 255; out[4 * j + 2] = h[j] >>> 8 & 255; out[4 * j + 3] = h[j] & 255;
+        }
+        return out;
+    };
+})();
+
+function b64url(bytes) {
+    var s = '';
+    for (var i = 0; i < bytes.length; i++) { s += String.fromCharCode(bytes[i]); }
+    return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function randomString(n) {
+    var abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_', r = new Uint8Array(n), s = '';
+    crypto.getRandomValues(r);
+    for (var i = 0; i < n; i++) { s += abc[r[i] & 63]; }
+    return s;
+}
+
+function query(q) {
+    return '?' + Object.keys(q).map(function (k) { return k + '=' + encodeURIComponent(q[k]); }).join('&');
+}
+
+function attempts() {
+    var a = {};
+    try { a = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch (e) { a = {}; }
+    var now = Date.now();
+    Object.keys(a).forEach(function (k) { if (!a[k] || now - a[k].t > 3600000) { delete a[k]; } });
+    return a;
+}
+
+function saveAttempts(a) {
+    try { localStorage.setItem(KEY, JSON.stringify(a)); } catch (e) { /* senza localStorage il login non riprende */ }
+}
+
+function say(text, bad) {
+    $('msg').textContent = text || '';
+    $('msg').className = 'msg ' + (bad ? 'bad' : 'ok');
+}
+
+function parseBack(text) {
+    var s = String(text || '').trim().replace(/\s+/g, '');
+    if (!s) { throw new Error('Paste the address of the page you landed on first.'); }
+    if (!/^[a-z][a-z0-9+.\-]*:\/\//i.test(s)) { s = 'http://' + s.replace(/^\/+/, ''); }
+    var u;
+    try { u = new URL(s); } catch (e) { throw new Error("That doesn't look like a web address."); }
+    var p = u.searchParams;
+    if (p.get('error')) {
+        throw new Error(p.get('error') === 'access_denied' ? 'The login was cancelled on Spotify.' : 'Spotify reported an error: ' + p.get('error') + '.');
+    }
+    if (!p.get('code')) {
+        throw new Error('That address has no login code in it. Copy the full address (it starts with http://127.0.0.1:8080/ and contains ?code=).');
+    }
+    return { code: p.get('code'), state: p.get('state') || '' };
+}
+
+async function postForm(url, form) {
+    var r;
+    try {
+        r = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: query(form).slice(1) });
+    } catch (e) {
+        throw new Error("Couldn't reach Spotify. Logging in needs internet on this phone or computer.");
+    }
+    var j = null;
+    try { j = await r.json(); } catch (e) { j = null; }
+    if (!r.ok) {
+        var code = j && j.error, d = j && j.error_description || '';
+        throw new Error(code === 'invalid_grant' ? 'Spotify refused the login code (' + (d || 'expired or already used') + '). Log in again.' :
+            code === 'invalid_client' ? "Spotify doesn't accept this Client ID (" + (d || 'invalid client') + ').' :
+            'Spotify refused the login: ' + (d || code || 'HTTP ' + r.status) + '.');
+    }
+    return j;
+}
+
+async function me(token) {
+    try {
+        var r = await fetch('https://api.spotify.com/v1/me', { headers: { Authorization: 'Bearer ' + token } });
+        if (r.status === 403) {
+            throw new Error("Spotify didn't let this account use the app. Add the email of your Spotify account under User Management in the app's settings.");
+        }
+        return r.ok ? await r.json() : null;
+    } catch (e) {
+        if (/User Management/.test(e.message)) { throw e; }
+        return null;
+    }
+}
+
+async function finish(code, state) {
+    var all = attempts(), att = all[state];
+    if (!att) {
+        var mine = Object.keys(all);
+        if (!state && mine.length === 1) { state = mine[0]; att = all[state]; }
+        else { throw new Error('This address belongs to an older login. Press "Log in with Spotify" again and paste the new address.'); }
+    }
+    say('Finishing…');
+    var tok = await postForm('https://accounts.spotify.com/api/token', {
+        grant_type: 'authorization_code', code: code, redirect_uri: REDIRECT, client_id: att.client_id, code_verifier: att.verifier
+    });
+    delete all[state];
+    saveAttempts(all);
+    if (!tok.refresh_token) { throw new Error('Spotify did not return a refresh token.'); }
+    var m = await me(tok.access_token);
+    var r = await fetch('/api/spotify', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, cache: 'no-store',
+        body: JSON.stringify({ client_id: att.client_id, refresh_token: tok.refresh_token,
+                               user: m ? m.display_name || m.id || '' : '', product: m && m.product || '' })
+    });
+    if (!r.ok) { throw new Error("Nucleo didn't accept the login (HTTP " + r.status + ')'); }
+    $('back').value = '';
+    say('Done: Nucleo is logged in' + (m && (m.display_name || m.id) ? ' as ' + (m.display_name || m.id) : '') + '.');
+    load();
+}
+
+async function load() {
+    try {
+        var r = await fetch('/api/spotify', { cache: 'no-store' });
+        var j = await r.json();
+        $('status').textContent = j.logged_in ? 'Nucleo is ready: open Spotify on it.' : 'Nucleo is not logged in yet.';
+        $('logged').hidden = !j.logged_in;
+        $('who').textContent = j.user ? j.user + (j.product === 'premium' ? ' · Premium' : '') : 'Spotify account';
+        if (j.client_id && !$('cid').value) { $('cid').value = j.client_id; }
+    } catch (e) {
+        $('status').textContent = "Can't reach Nucleo. Keep the Spotify app open on it.";
+    }
+}
+
+$('redir').textContent = REDIRECT;
+$('copy').onclick = function () {
+    var done = function () { $('copy').textContent = 'Copied'; };
+    if (navigator.clipboard && window.isSecureContext) { navigator.clipboard.writeText(REDIRECT).then(done); }
+    else { var t = document.createElement('textarea'); t.value = REDIRECT; document.body.appendChild(t); t.select(); try { document.execCommand('copy'); done(); } catch (e) { /* niente */ } t.remove(); }
+};
+$('login').onclick = function () {
+    var cid = $('cid').value.trim();
+    if (!/^[0-9a-f]{32}$/i.test(cid)) { say('The Client ID has 32 letters and digits: copy it from your app on the Spotify dashboard.', true); return; }
+    var verifier = randomString(64), state = randomString(24), all = attempts();
+    all[state] = { client_id: cid, verifier: verifier, t: Date.now() };
+    saveAttempts(all);
+    location.href = 'https://accounts.spotify.com/authorize' + query({
+        client_id: cid, response_type: 'code', redirect_uri: REDIRECT, code_challenge_method: 'S256',
+        code_challenge: b64url(sha256(new TextEncoder().encode(verifier))), state: state, scope: SCOPES
+    });
+};
+$('finish').onclick = function () {
+    try {
+        var b = parseBack($('back').value);
+        finish(b.code, b.state).catch(function (e) { say(e.message, true); });
+    } catch (e) { say(e.message, true); }
+};
+$('logout').onclick = function () {
+    fetch('/api/spotify', { method: 'DELETE' }).then(load);
+};
+/* nell'emulatore Spotify torna direttamente qui */
+(function () {
+    var q = new URLSearchParams(location.search);
+    if (q.get('code') || q.get('error')) {
+        var href = location.href;
+        history.replaceState(null, '', '/');
+        try {
+            var b = parseBack(href);
+            finish(b.code, b.state).catch(function (e) { say(e.message, true); });
+        } catch (e) { say(e.message, true); }
+    }
+})();
+load();
+</script>
+</body>
+</html>

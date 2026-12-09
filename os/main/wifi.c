@@ -1,0 +1,541 @@
+/*
+ * Nucleo - Wi-Fi del profilo Rete (vedi wifi.h)
+ *
+ * Un task (core 0) esegue le richieste in ordine: uso, ricerca, collegamento, oblio. Il driver
+ * (radio o, nell'emulatore, Ethernet) e' il servizio "wifi" del kernel: lo acquisisce il primo
+ * uso, lo rilascia l'ultimo, e il kernel lo spegne dopo un minuto restituendo la sua RAM.
+ * Lo stato si pubblica sotto un lock e la UI ne legge una copia.
+ */
+#include <stdio.h>
+#include <string.h>
+#include <stdlib.h>
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
+#include "esp_log.h"
+#include "esp_event.h"
+#include "esp_netif.h"
+#include "esp_heap_caps.h"
+#include "sdkconfig.h"
+#if CONFIG_NUCLEO_NET_EMULATOR
+#include "esp_eth.h"
+#include "esp_eth_mac_openeth.h"
+#else
+#include "esp_wifi.h"
+#endif
+#include "runloop.h"
+#include "kernel.h"
+#include "net.h"
+#include "wifi.h"
+
+static const char *TAG = "wifi";
+
+#define EMU_SSID    "QEMU network"
+#define RETRIES     3
+
+enum { OP_USE, OP_SCAN, OP_JOIN, OP_FORGET };
+
+typedef struct {
+    int op;
+    int on;
+    char ssid[33];
+    char pass[65];
+} op_t;
+
+static struct {
+    QueueHandle_t q;
+    portMUX_TYPE lock;
+    wifi_info_t info;
+    int users;                      /* del task di rete: quante richieste d'uso aperte */
+    bool base_ready;
+    bool want;                      /* c'e' una rete da raggiungere */
+    volatile bool standby;          /* radio ferma per lo standby: le disconnessioni non si riprovano */
+    int retries;
+    char pass[65];
+    esp_netif_t *netif;
+#if CONFIG_NUCLEO_NET_EMULATOR
+    esp_eth_handle_t eth;
+    esp_eth_mac_t *mac;
+    esp_eth_phy_t *phy;
+    esp_eth_netif_glue_handle_t glue;
+#endif
+} N = { .lock = portMUX_INITIALIZER_UNLOCKED };
+
+/* ---------------------------------------------------------------- stato pubblicato */
+
+static void publish(wifi_state_t st, const char *err)
+{
+    portENTER_CRITICAL(&N.lock);
+    N.info.state = st;
+    if (err) {
+        snprintf(N.info.error, sizeof(N.info.error), "%s", err);
+    }
+    if (st != WIFI_CONNECTED) {
+        N.info.ip[0] = 0;
+    }
+    N.info.ver++;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+void wifi_brief(wifi_state_t *state, int8_t *rssi)
+{
+    portENTER_CRITICAL(&N.lock);
+    *state = N.info.state;
+    *rssi = N.info.rssi;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+void wifi_status(wifi_state_t *state, int8_t *rssi, char *ssid, char *err)
+{
+    portENTER_CRITICAL(&N.lock);
+    *state = N.info.state;
+    *rssi = N.info.rssi;
+    memcpy(ssid, N.info.ssid, sizeof(N.info.ssid));
+    memcpy(err, N.info.error, sizeof(N.info.error));
+    portEXIT_CRITICAL(&N.lock);
+}
+
+void wifi_info(wifi_info_t *out)
+{
+    portENTER_CRITICAL(&N.lock);
+    *out = N.info;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+static void set_ssid(const char *ssid)
+{
+    portENTER_CRITICAL(&N.lock);
+    snprintf(N.info.ssid, sizeof(N.info.ssid), "%s", ssid);
+    N.info.ver++;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+/* ---------------------------------------------------------------- eventi */
+
+static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void) arg;
+    if (base == IP_EVENT && (id == IP_EVENT_STA_GOT_IP || id == IP_EVENT_ETH_GOT_IP)) {
+        const ip_event_got_ip_t *e = data;
+        portENTER_CRITICAL(&N.lock);
+        snprintf(N.info.ip, sizeof(N.info.ip), IPSTR, IP2STR(&e->ip_info.ip));
+        N.info.state = N.want ? WIFI_CONNECTED : WIFI_IDLE;
+        N.info.error[0] = 0;
+        N.info.rssi = -60;          /* finche' il task di rete non legge quello vero */
+        N.info.ver++;
+        portEXIT_CRITICAL(&N.lock);
+        N.retries = 0;
+        ESP_LOGI(TAG, "collegato, indirizzo %s", N.info.ip);
+        return;
+    }
+#if !CONFIG_NUCLEO_NET_EMULATOR
+    if (base != WIFI_EVENT) {
+        return;
+    }
+    if (id == WIFI_EVENT_STA_START && N.want) {
+        esp_wifi_connect();
+    } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *d = data;
+        if (N.standby) {
+            publish(WIFI_CONNECTING, NULL);     /* si ricollega al risveglio */
+        } else if (!N.want) {
+            publish(WIFI_IDLE, NULL);
+        } else if (N.info.state == WIFI_CONNECTED || ++N.retries < RETRIES) {
+            publish(WIFI_CONNECTING, NULL);     /* caduta o primo tentativo andato male: si riprova */
+            esp_wifi_connect();
+        } else {
+            const char *why = d->reason == WIFI_REASON_NO_AP_FOUND ? "NOT FOUND"
+                              : (d->reason == WIFI_REASON_4WAY_HANDSHAKE_TIMEOUT || d->reason == WIFI_REASON_AUTH_FAIL ||
+                                 d->reason == WIFI_REASON_HANDSHAKE_TIMEOUT || d->reason == WIFI_REASON_MIC_FAILURE)
+                                ? "WRONG PASSWORD" : "CAN'T CONNECT";
+            ESP_LOGW(TAG, "collegamento non riuscito (motivo %d)", d->reason);
+            N.want = false;
+            publish(WIFI_FAILED, why);
+        }
+    } else if (id == WIFI_EVENT_SCAN_DONE) {
+        uint16_t n = 0;
+        esp_wifi_scan_get_ap_num(&n);
+        n = n > 24 ? 24 : n;
+        wifi_ap_record_t *r = heap_caps_malloc(sizeof(wifi_ap_record_t) * (n ? n : 1), MALLOC_CAP_8BIT);
+        wifi_ap_t ap[WIFI_SCAN_MAX];
+        int k = 0;
+        if (r && esp_wifi_scan_get_ap_records(&n, r) == ESP_OK) {
+            /* gia' in ordine di segnale: si tiene la prima voce di ogni nome */
+            for (int i = 0; i < n && k < WIFI_SCAN_MAX; i++) {
+                const char *s = (const char *) r[i].ssid;
+                if (!s[0]) {
+                    continue;
+                }
+                bool dup = false;
+                for (int j = 0; j < k; j++) {
+                    dup |= !strcmp(ap[j].ssid, s);
+                }
+                if (dup) {
+                    continue;
+                }
+                snprintf(ap[k].ssid, sizeof(ap[k].ssid), "%s", s);
+                ap[k].rssi = r[i].rssi;
+                ap[k].secure = r[i].authmode != WIFI_AUTH_OPEN;
+                k++;
+            }
+        } else {
+            esp_wifi_clear_ap_list();
+        }
+        heap_caps_free(r);
+        portENTER_CRITICAL(&N.lock);
+        memcpy(N.info.ap, ap, sizeof(wifi_ap_t) * k);
+        N.info.nap = k;
+        N.info.scanning = false;
+        N.info.ver++;
+        portEXIT_CRITICAL(&N.lock);
+    }
+#endif
+}
+
+static void base_init(void)
+{
+    if (N.base_ready) {
+        return;
+    }
+    esp_netif_init();
+    const esp_err_t e = esp_event_loop_create_default();
+    if (e != ESP_OK && e != ESP_ERR_INVALID_STATE) {
+        ESP_LOGE(TAG, "event loop: %s", esp_err_to_name(e));
+    }
+    esp_event_handler_register(IP_EVENT, ESP_EVENT_ANY_ID, on_event, NULL);
+#if !CONFIG_NUCLEO_NET_EMULATOR
+    esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_event, NULL);
+    N.netif = esp_netif_create_default_wifi_sta();
+#endif
+    N.base_ready = true;
+}
+
+static void load_saved(void);
+#if !CONFIG_NUCLEO_NET_EMULATOR
+static void set_config(void);
+#endif
+
+/* ---------------------------------------------------------------- driver (servizio del kernel) */
+
+#if CONFIG_NUCLEO_NET_EMULATOR
+
+static bool radio_start(void)
+{
+    base_init();
+    esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
+    N.netif = esp_netif_new(&cfg);
+    eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
+    eth_phy_config_t phy_cfg = ETH_PHY_DEFAULT_CONFIG();
+    phy_cfg.autonego_timeout_ms = 100;
+    N.mac = esp_eth_mac_new_openeth(&mac_cfg);
+    N.phy = esp_eth_phy_new_dp83848(&phy_cfg);
+    esp_eth_config_t ec = ETH_DEFAULT_CONFIG(N.mac, N.phy);
+    if (!N.netif || !N.mac || !N.phy || esp_eth_driver_install(&ec, &N.eth) != ESP_OK) {
+        ESP_LOGW(TAG, "nessuna scheda di rete (lancia l'emulatore con --http PORTA)");
+        return false;
+    }
+    N.glue = esp_eth_new_netif_glue(N.eth);
+    esp_netif_attach(N.netif, N.glue);
+    esp_eth_start(N.eth);
+    publish(WIFI_IDLE, NULL);
+    return true;
+}
+
+static void radio_stop(void)
+{
+    if (N.eth) {
+        esp_eth_stop(N.eth);
+        esp_eth_del_netif_glue(N.glue);
+        esp_eth_driver_uninstall(N.eth);
+        N.eth = NULL;
+    }
+    if (N.phy) {
+        N.phy->del(N.phy);
+        N.phy = NULL;
+    }
+    if (N.mac) {
+        N.mac->del(N.mac);
+        N.mac = NULL;
+    }
+    if (N.netif) {
+        esp_netif_destroy(N.netif);
+        N.netif = NULL;
+    }
+    publish(WIFI_OFF, NULL);
+}
+
+static void radio_connect(void)
+{
+    /* la LAN di QEMU c'e' gia': l'indirizzo arriva col DHCP, o e' gia' arrivato */
+    esp_netif_ip_info_t ip = { 0 };
+    if (N.netif && esp_netif_get_ip_info(N.netif, &ip) == ESP_OK && ip.ip.addr) {
+        portENTER_CRITICAL(&N.lock);
+        snprintf(N.info.ip, sizeof(N.info.ip), IPSTR, IP2STR(&ip.ip));
+        N.info.state = WIFI_CONNECTED;
+        N.info.error[0] = 0;
+        N.info.ver++;
+        portEXIT_CRITICAL(&N.lock);
+        return;
+    }
+    publish(WIFI_CONNECTING, NULL);
+}
+
+static void radio_scan(void)
+{
+    portENTER_CRITICAL(&N.lock);
+    snprintf(N.info.ap[0].ssid, sizeof(N.info.ap[0].ssid), EMU_SSID);
+    N.info.ap[0].rssi = -42;
+    N.info.ap[0].secure = true;     /* qualunque password va bene: cosi' anche la tastiera si prova */
+    N.info.nap = 1;
+    N.info.scanning = false;
+    N.info.ver++;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+#else
+
+static bool radio_start(void)
+{
+    base_init();
+    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
+    esp_err_t e = esp_wifi_init(&cfg);
+    if (e != ESP_OK) {
+        ESP_LOGW(TAG, "radio non avviata: %s", esp_err_to_name(e));
+        return false;
+    }
+    esp_wifi_set_storage(WIFI_STORAGE_RAM);
+    esp_wifi_set_mode(WIFI_MODE_STA);
+    /* la rete salvata si imposta prima dell'avvio: il collegamento parte una volta, da STA_START */
+    load_saved();
+    if (N.want) {
+        set_config();
+        publish(WIFI_CONNECTING, "");
+    }
+    e = esp_wifi_start();
+    if (e != ESP_OK) {
+        esp_wifi_deinit();
+        ESP_LOGW(TAG, "radio non avviata: %s", esp_err_to_name(e));
+        return false;
+    }
+    publish(WIFI_IDLE, NULL);
+    return true;
+}
+
+static void radio_stop(void)
+{
+    N.want = false;
+    esp_wifi_disconnect();
+    esp_wifi_stop();
+    esp_wifi_deinit();
+    publish(WIFI_OFF, NULL);
+}
+
+static void set_config(void)
+{
+    wifi_config_t c = { 0 };
+    /* 32 caratteri di nome e 64 di password riempiono i campi del driver: lo zero finale non serve */
+    memcpy(c.sta.ssid, N.info.ssid, strnlen(N.info.ssid, sizeof(c.sta.ssid)));
+    memcpy(c.sta.password, N.pass, strnlen(N.pass, sizeof(c.sta.password)));
+    c.sta.threshold.authmode = N.pass[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    c.sta.pmf_cfg.capable = true;
+    esp_wifi_set_config(WIFI_IF_STA, &c);
+    N.retries = 0;
+}
+
+static void radio_connect(void)
+{
+    esp_wifi_disconnect();
+    set_config();
+    publish(WIFI_CONNECTING, "");
+    esp_wifi_connect();
+}
+
+static void radio_scan(void)
+{
+    if (esp_wifi_scan_start(NULL, false) != ESP_OK) {
+        portENTER_CRITICAL(&N.lock);
+        N.info.scanning = false;
+        portEXIT_CRITICAL(&N.lock);
+    }
+}
+
+#endif
+
+static kservice_t s_radio = {
+    .name = "wifi",
+    .ram = 40 * 1024,
+    .linger_ms = 60000,             /* passare da un'app all'altra non deve ricollegare */
+    .start = radio_start,
+    .stop = radio_stop,
+};
+
+void wifi_standby(bool sleep)
+{
+#if CONFIG_NUCLEO_NET_EMULATOR
+    (void) sleep;                   /* nell'emulatore la rete e' un cavo: non dorme */
+#else
+    if (!k_running(&s_radio)) {
+        return;
+    }
+    if (sleep) {
+        N.standby = true;
+        esp_wifi_stop();
+    } else {
+        N.standby = false;
+        N.retries = 0;
+        esp_wifi_start();           /* STA_START: si ricollega alla rete salvata */
+    }
+#endif
+}
+
+/* ---------------------------------------------------------------- task di rete */
+
+static void load_saved(void)
+{
+    char ssid[33] = "";
+    cfg_get("wifi_ssid", ssid, sizeof(ssid));
+    cfg_get("wifi_pass", N.pass, sizeof(N.pass));
+#if CONFIG_NUCLEO_NET_EMULATOR
+    /* nell'emulatore la LAN di QEMU c'e' sempre, come una rete di casa gia' nota */
+    if (!ssid[0]) {
+        snprintf(ssid, sizeof(ssid), EMU_SSID);
+    }
+#endif
+    set_ssid(ssid);
+    N.want = ssid[0] != 0;
+}
+
+static void use(bool on)
+{
+    if (on) {
+        if (N.users++ == 0) {
+            if (!k_acquire(&s_radio)) {
+                N.users = 0;
+                publish(WIFI_FAILED, "NOT ENOUGH MEMORY");
+                return;
+            }
+#if CONFIG_NUCLEO_NET_EMULATOR
+            load_saved();
+            if (N.want) {
+                radio_connect();
+            }
+#endif
+        }
+    } else if (N.users > 0 && --N.users == 0) {
+        k_release(&s_radio);        /* il kernel spegne la radio fra un minuto, se nessuno la riprende */
+    }
+}
+
+/* segnale della rete collegata, per le tacche della barra di stato */
+static void update_rssi(void)
+{
+    int8_t r = 0;
+#if CONFIG_NUCLEO_NET_EMULATOR
+    r = -42;
+#else
+    wifi_ap_record_t ap;
+    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        r = ap.rssi;
+    }
+#endif
+    portENTER_CRITICAL(&N.lock);
+    N.info.rssi = r;
+    portEXIT_CRITICAL(&N.lock);
+}
+
+static void net_task(void *arg)
+{
+    (void) arg;
+    op_t o;
+    for (;;) {
+        if (xQueueReceive(N.q, &o, pdMS_TO_TICKS(3000)) != pdTRUE) {
+            if (N.info.state == WIFI_CONNECTED) {
+                update_rssi();
+            }
+            continue;
+        }
+        switch (o.op) {
+        case OP_USE:
+            use(o.on);
+            break;
+        case OP_SCAN:
+            if (k_running(&s_radio)) {
+                radio_scan();
+            }
+            break;
+        case OP_JOIN:
+            /* si salva prima: anche se il collegamento cade, al prossimo avvio si riprova */
+            cfg_put("wifi_ssid", o.ssid);
+            cfg_put("wifi_pass", o.pass);
+            set_ssid(o.ssid);
+            snprintf(N.pass, sizeof(N.pass), "%s", o.pass);
+            N.want = true;
+            if (k_running(&s_radio)) {
+                radio_connect();
+            }
+            break;
+        case OP_FORGET:
+            cfg_put("wifi_ssid", "");
+            cfg_put("wifi_pass", "");
+            N.pass[0] = 0;
+            N.want = false;
+            set_ssid("");
+#if !CONFIG_NUCLEO_NET_EMULATOR
+            if (k_running(&s_radio)) {
+                esp_wifi_disconnect();
+            }
+#endif
+            publish(k_running(&s_radio) ? WIFI_IDLE : WIFI_OFF, "");
+            break;
+        }
+        memset(&o, 0, sizeof(o));   /* la password non resta in giro sullo stack */
+    }
+}
+
+static void post(const op_t *o)
+{
+    if (N.q) {
+        xQueueSend(N.q, o, 0);
+    }
+}
+
+void wifi_use(bool on)
+{
+    const op_t o = { .op = OP_USE, .on = on };
+    post(&o);
+}
+
+void wifi_scan(void)
+{
+    portENTER_CRITICAL(&N.lock);
+    N.info.scanning = true;
+    N.info.ver++;
+    portEXIT_CRITICAL(&N.lock);
+    const op_t o = { .op = OP_SCAN };
+    post(&o);
+}
+
+void wifi_join(const char *ssid, const char *pass)
+{
+    op_t o = { .op = OP_JOIN };
+    snprintf(o.ssid, sizeof(o.ssid), "%s", ssid);
+    snprintf(o.pass, sizeof(o.pass), "%s", pass ? pass : "");
+    post(&o);
+    memset(&o, 0, sizeof(o));
+}
+
+void wifi_forget(void)
+{
+    const op_t o = { .op = OP_FORGET };
+    post(&o);
+}
+
+void wifi_init(void)
+{
+    N.q = xQueueCreate(6, sizeof(op_t));
+    char ssid[33] = "";
+    cfg_get("wifi_ssid", ssid, sizeof(ssid));
+    set_ssid(ssid);
+    N.info.state = WIFI_OFF;
+    xTaskCreatePinnedToCore(net_task, "net", 4096, NULL, RL_PRIO_UTILITY, NULL, 0);
+}

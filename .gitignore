@@ -16,12 +16,16 @@
 /os/*
 !/os/main/
 !/os/web/
+!/os/web-lite/
 !/os/assets/
+!/os/tools/
 !/os/CMakeLists.txt
 !/os/sdkconfig.defaults
 !/os/sdkconfig.board
 !/os/sdkconfig.esp32
 !/os/sdkconfig.esp32.board
+!/os/sdkconfig.esp32.net
+!/os/sdkconfig.esp32.netemu
 !/os/partitions_esp32.csv
 !/os/partitions.csv
 !/os/dependencies.lock

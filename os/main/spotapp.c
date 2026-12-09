@@ -67,7 +67,11 @@ static struct {
     float x0, y0;
     int played_row;                 /* toccata ora: si evidenzia subito */
     float played_until;
-} S = { .optimistic = -1, .vol_set = -1, .played_row = -1 };
+    /* copertina mostrata: quella che arriva, quella che se ne va, e la dissolvenza fra le due */
+    const uint16_t *cov_cur, *cov_prev;
+    uint32_t cov_ver;
+    float cov_t;
+} S = { .optimistic = -1, .vol_set = -1, .played_row = -1, .cov_t = 1 };
 
 /* ---------------------------------------------------------------- utilita' */
 
@@ -149,9 +153,24 @@ static void bars(float x, float y, float s, uint16_t c, float a, float t, bool l
 typedef struct {
     const uint16_t *px;
     int x, y;
+    int a;                          /* opacita' 0..32: sotto c'e' gia' quello che e' stato disegnato */
 } blit_t;
 
-static blit_t s_cover_blit;
+static blit_t s_cover_blit[2];      /* la copertina che se ne va e quella che arriva */
+
+/* RGB565 (ordine normale) sparso in 32 bit, per miscelare i tre canali con una moltiplicazione */
+static inline uint32_t spread565(uint16_t c)
+{
+    return (c | ((uint32_t) c << 16)) & 0x07E0F81FU;
+}
+
+/* pixel della copertina (ordine del pannello) su quello che c'e' sotto, con opacita' a (0..32) */
+static inline uint16_t IRAM_ATTR over(uint16_t fg_px, uint16_t bg_px, int a)
+{
+    const uint32_t fg = spread565(__builtin_bswap16(fg_px)), bg = spread565(__builtin_bswap16(bg_px));
+    const uint32_t o = ((fg * a + bg * (32 - a)) >> 5) & 0x07E0F81FU;
+    return __builtin_bswap16((uint16_t) (o | (o >> 16)));
+}
 
 static void IRAM_ATTR cover_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1,
                                    int y1)
@@ -159,9 +178,34 @@ static void IRAM_ATTR cover_raster(void *ctx, uint16_t *buf, int stride, int bx0
     const blit_t *b = ctx;
     const int cx0 = x0 > b->x ? x0 : b->x, cx1 = x1 < b->x + SPOT_COVER ? x1 : b->x + SPOT_COVER;
     const int ry0 = y0 > b->y ? y0 : b->y, ry1 = y1 < b->y + SPOT_COVER ? y1 : b->y + SPOT_COVER;
-    for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
-        memcpy(buf + (y - by0) * stride + (cx0 - bx0), b->px + (y - b->y) * SPOT_COVER + (cx0 - b->x), (cx1 - cx0) * 2);
+#if NUCLEO_FULL
+    if (b->a >= 32) {
+        for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
+            memcpy(buf + (y - by0) * stride + (cx0 - bx0), b->px + (y - b->y) * SPOT_COVER + (cx0 - b->x),
+                   (cx1 - cx0) * 2);
+        }
+        return;
     }
+    for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
+        uint16_t *d = buf + (y - by0) * stride + (cx0 - bx0);
+        const uint16_t *s = b->px + (y - b->y) * SPOT_COVER + (cx0 - b->x);
+        for (int x = cx0; x < cx1; x++, d++, s++) {
+            *d = over(*s, *d, b->a);
+        }
+    }
+#else
+    /* ESP32: la copertina sta nella IRAM, che si legge solo a parole da 32 bit (due pixel ciascuna) */
+    const volatile uint32_t *w = (const volatile uint32_t *) b->px;
+    for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
+        uint16_t *d = buf + (y - by0) * stride + (cx0 - bx0);
+        const int row = (y - b->y) * SPOT_COVER;
+        for (int x = cx0 - b->x; x < cx1 - b->x; x++, d++) {
+            const uint32_t v = w[(row + x) >> 1];
+            const uint16_t px = (uint16_t) ((x & 1) ? v >> 16 : v);
+            *d = b->a >= 32 ? px : over(px, *d, b->a);
+        }
+    }
+#endif
 }
 
 static bool playing(void)
@@ -232,13 +276,34 @@ static void draw_player(float ox, float oy)
     draw_device_pill(ox, oy, S.st.device[0] ? S.st.device : "DEVICES");
     draw_lib_button(ox, oy);
 
-    /* copertina (opaca: si copia, non si miscela) */
-    if (S.st.cover) {
-        s_cover_blit = (blit_t) { .px = S.st.cover, .x = (int) lroundf(ox) + COVER_X, .y = (int) lroundf(oy) + COVER_Y };
-        gfx_custom(s_cover_blit.x, s_cover_blit.y, SPOT_COVER, SPOT_COVER, cover_raster, &s_cover_blit, S.st.cover_ver);
-    } else {
+    /*
+     * Copertina. Al cambio la vecchia sfuma e la nuova entra sfumando: con due immagini (S3, due
+     * buffer) e' una dissolvenza incrociata; sull'ESP32 il buffer e' uno solo, la vecchia sparisce
+     * nel riquadro di sfondo prima che la nuova venga scritta (spotify_lite.c aspetta) e poi entra.
+     */
+    const float ct = clampf(S.cov_t, 0, 1), ease = ct * ct * (3 - 2 * ct);
+    const int covx = (int) lroundf(ox) + COVER_X, covy = (int) lroundf(oy) + COVER_Y;
+    if (!S.cov_cur || S.cov_prev || ease < 1) {
         gfx_rect(ox + COVER_X, oy + COVER_Y, SPOT_COVER, SPOT_COVER, 10, C_TILE, 1);
         bars(ox + W / 2 - 16, oy + COVER_Y + SPOT_COVER / 2 + 16, 2.0f, C_TEXT3, 1, 0, false);
+    }
+    const blit_t *layers[2] = { NULL, NULL };
+    if (S.cov_prev) {
+        const int a = S.cov_cur ? 32 : (int) lroundf((1 - ease) * 32);
+        s_cover_blit[0] = (blit_t) { .px = S.cov_prev, .x = covx, .y = covy, .a = a };
+        layers[0] = a > 0 ? &s_cover_blit[0] : NULL;
+    }
+    if (S.cov_cur) {
+        const int a = (int) lroundf(ease * 32);
+        s_cover_blit[1] = (blit_t) { .px = S.cov_cur, .x = covx, .y = covy, .a = a };
+        layers[1] = a > 0 ? &s_cover_blit[1] : NULL;
+    }
+    for (int k = 0; k < 2; k++) {
+        if (layers[k]) {
+            /* la versione cambia con l'opacita': durante la dissolvenza la zona si ridisegna */
+            gfx_custom(covx, covy, SPOT_COVER, SPOT_COVER, cover_raster, (void *) layers[k],
+                       S.st.cover_ver * 64u + (uint32_t) layers[k]->a * 2u + (uint32_t) k);
+        }
     }
 
     char t[96], a[96];
@@ -449,7 +514,19 @@ static void spot_draw(float ox, float oy)
         case SPOT_LOGGED_OUT:
             gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "SPOTIFY", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
             bars(ox + W / 2 - 24, oy + 112, 3.0f, SP_GREEN, 1, S.now, true);
+#if NUCLEO_FULL
             center_msg(ox, oy, "LOG IN", "SETTINGS > SYNC, THEN OPEN", "SPOTIFY IN THE WEB APP");
+#else
+            {
+                /* ESP32: la pagina di login la serve l'app stessa, da aprire su un telefono */
+                char url[40];
+                if (spot_login_url(url, sizeof(url))) {
+                    center_msg(ox, oy, "LOG IN", "OPEN ON YOUR PHONE", url);
+                } else {
+                    center_msg(ox, oy, "LOG IN", "STARTING THE LOGIN PAGE", NULL);
+                }
+            }
+#endif
             break;
         case SPOT_CONNECTING:
             gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "SPOTIFY", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
@@ -462,7 +539,8 @@ static void spot_draw(float ox, float oy)
         case SPOT_ERROR:
             gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "SPOTIFY", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
             center_msg(ox, oy, S.st.status == SPOT_OFFLINE ? "OFFLINE" : "ERROR", S.st.error,
-                       !strcmp(S.st.error, "NEEDS HOME WI-FI") ? "SAVE IT FROM THE WEB APP" : NULL);
+                       !strcmp(S.st.error, "NEEDS HOME WI-FI") ? "SAVE IT FROM THE WEB APP"
+                       : !strcmp(S.st.error, "NO WI-FI") ? "SETTINGS > WI-FI" : NULL);
             break;
         case SPOT_IDLE: {
             draw_device_pill(ox, oy, "DEVICES");
@@ -506,6 +584,9 @@ static void spot_app_open(void)
     spring_init(&S.lib_btn_s, 1, 0.3f, 0.7f);
     spring_init(&S.idle_btn_s, 1, 0.3f, 0.7f);
     scroller_init(&S.list, 0, 0);
+    S.cov_cur = S.cov_prev = NULL;
+    S.cov_ver = 0;
+    S.cov_t = 1;
     S.vol_set = -1;
     S.played_row = -1;
     S.g = G_NONE;
@@ -525,6 +606,20 @@ static void spot_frame(float now, float dt)
 {
     S.now = now;
     spot_state(&S.st);
+    if (S.st.cover_ver != S.cov_ver) {
+        S.cov_ver = S.st.cover_ver;
+        if (S.st.cover != S.cov_cur) {
+            S.cov_prev = S.cov_cur;
+            S.cov_cur = S.st.cover;
+            S.cov_t = 0;
+        }
+    }
+    /* 0,25 s: la meta' dell'attesa di spotify_lite.c prima di riscrivere il buffer */
+    S.cov_t += dt / 0.25f;
+    if (S.cov_t >= 1) {
+        S.cov_t = 1;
+        S.cov_prev = NULL;
+    }
     if (S.optimistic >= 0 && (now > S.optimistic_until || (S.st.playing == (S.optimistic == 1)))) {
         S.optimistic = -1;
     }

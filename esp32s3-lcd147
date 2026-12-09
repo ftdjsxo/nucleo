@@ -38,6 +38,8 @@
 #   --wav FILE              registra l'audio del buzzer in un file WAV invece di suonarlo
 #   --instance NOME         seconda istanza accanto a un'altra della stessa scheda: stato e
 #                           socket di controllo propri (state/qmp-<macchina>-NOME.sock)
+#   --extra OFFSET FILE     scrive FILE nella flash a OFFSET a ogni avvio (es. il secondo profilo
+#                           di Nucleo per ESP32 nella sua partizione); si puo' ripetere
 #   --http PORTA            rete emulata (Ethernet di QEMU, il Wi-Fi non e' emulato) e server
 #                           web della scheda su http://127.0.0.1:PORTA del Mac (default in
 #                           finestra: 8080 se libera; 0 = niente rete)
@@ -76,6 +78,7 @@ http=""
 
 usage() { sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 
+extras=()
 while [ $# -gt 0 ]; do
     case "$1" in
         -b|--board)   board="$2"; shift 2 ;;
@@ -97,6 +100,7 @@ while [ $# -gt 0 ]; do
         --mute)       mute=1; shift ;;
         --wav)        wav="$2"; shift 2 ;;
         --instance)   instance="$2"; shift 2 ;;
+        --extra)      extras+=("$2" "$3"); shift 3 ;;
         --http)       http="$2"; shift 2 ;;
         -h|--help)    usage 0 ;;
         -*)           echo "Opzione sconosciuta: $1" >&2; usage 1 ;;
@@ -168,6 +172,19 @@ open(sys.argv[2], 'wb').write(data + b'\xff' * (size - len(data)))
 EOF
     echo "$sum" > "$src_stamp"
     echo "Flash da $flash_mb MB preparata da $(basename "$fw_file")"
+fi
+
+# Immagini in piu' (--extra): ogni volta, cosi' una build nuova del secondo profilo entra subito
+if [ "${#extras[@]}" -gt 0 ]; then
+    python3 - "$flash" "${extras[@]}" <<'PYEOF'
+import sys
+flash, rest = sys.argv[1], sys.argv[2:]
+with open(flash, 'r+b') as out:
+    for off, path in zip(rest[0::2], rest[1::2]):
+        data = open(path, 'rb').read()
+        out.seek(int(off, 0))
+        out.write(data)
+PYEOF
 fi
 
 # Socket QMP per tools/boardctl.py (i path unix su macOS stanno entro 104 caratteri)
@@ -278,7 +295,6 @@ fi
 
 # Rete: la scheda vede una LAN (DHCP 10.0.2.15), il Mac raggiunge il suo server web da localhost
 port_free() { python3 -c "import socket,sys; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(('127.0.0.1', int(sys.argv[1])))" "$1" 2>/dev/null; }
-[ "$chip" = esp32 ] && http=0     # la versione per ESP32 non ha rete
 if [ -z "$http" ] && [ "$headless" = 0 ]; then
     if port_free 8080; then http=8080; else http=0; echo "Porta 8080 occupata: niente rete (usa --http PORTA)"; fi
 fi

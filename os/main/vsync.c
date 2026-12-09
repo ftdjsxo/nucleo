@@ -272,6 +272,16 @@ int64_t vsync_next_line_time(double line, int64_t after)
     return (int64_t) t;
 }
 
+void vsync_resync(void)
+{
+    if (!V.ok) {
+        return;
+    }
+    calibrate();
+    V.last_target = 0;
+    V.bad_run = 0;
+}
+
 int64_t vsync_frame_time(void)
 {
     return (int64_t) V.last_target;

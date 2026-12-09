@@ -29,6 +29,16 @@
 #endif
 
 void audio_init(void);
+
+/*
+ * Servizio a richiesta (kernel.h): I2S, DMA, anello e mixer esistono solo fra un'acquisizione e
+ * il rilascio, piu' 3 s. Senza PSRAM sono 24 KB di RAM interna che tornano liberi. Dalla UI le
+ * versioni asincrone; il flusso si apre solo dopo un'acquisizione riuscita.
+ */
+bool audio_acquire(void);
+void audio_release(void);
+void audio_acquire_async(void);
+void audio_release_async(void);
 void audio_set_mute(bool mute);
 void audio_set_volume(float v);         /* 0..1 */
 
@@ -37,6 +47,8 @@ void audio_stream_open(int rate);
 int audio_stream_write(const int16_t *pcm, int n, int timeout_ms);
 void audio_stream_pause(bool pause);   /* con dissolvenza di 5 ms: niente click */
 bool audio_stream_paused(void);
+/* il servizio audio e' acceso (qualcosa suona o ha appena suonato) */
+bool audio_running(void);
 void audio_stream_flush(void);          /* scarta quanto e' in coda (salti, cambi di brano) */
 void audio_stream_close(void);
 /* Campioni in coda non ancora suonati (0 = il flusso ha finito) */

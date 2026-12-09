@@ -38,3 +38,5 @@ void vsync_stats(float *err_lines, int *waits, float *wait_ms, float *period_us)
 
 /* Lettura della linea a bus libero e correzione della fase */
 void vsync_correct(void);
+/* Dopo lo sleep del pannello la scansione riparte da capo: si rimisura */
+void vsync_resync(void);

@@ -25,4 +25,5 @@ bool lock_has_pin(void);
 void lock_setup(void);              /* imposta, cambia o togli il codice (tastierino sopra le impostazioni) */
 int lock_autolock_s(void);          /* 0 = mai */
 void lock_cycle_autolock(void);     /* mai -> 30 s -> 1 min -> 5 min -> mai */
-void lock_set_test_pin(const char *pin);    /* solo per il copione del benchmark (in RAM) */
+void lock_set_test_pin(const char *pin);
+void lock_skip(void);               /* dopo un cambio di profilo (kernel.h): la shell era gia' sbloccata */    /* solo per il copione del benchmark (in RAM) */

@@ -8,6 +8,7 @@
 #include <string.h>
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "nucleo_cfg.h"
 #include "net.h"
 #include "syncui.h"
 
@@ -58,6 +59,13 @@ bool cfg_put(const char *key, const char *val)
     return ok;
 }
 
+#if !NUCLEO_BOARD_ILI9341
+/* sull'ESP32 la pagina e' quella del Wi-Fi (wifiui.c) */
+bool syncui_keyboard(void)
+{
+    return false;
+}
+
 void syncui_enter(void)
 {
 }
@@ -93,3 +101,4 @@ int syncui_touch(int phase, float x, float y)
     (void) y;
     return 1;
 }
+#endif

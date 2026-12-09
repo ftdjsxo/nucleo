@@ -26,5 +26,8 @@ void board_touch(touch_state_t *out, int64_t t_frame_us);
 float board_battery_v(void);
 float board_temp_c(void);
 bool board_boot_pressed(void);
+/* Standby (ESP32 + ILI9341): il task del touch si ferma; il tocco (T_IRQ, GPIO32) e BOOT svegliano dal light sleep */
+void board_touch_pause(bool on);
+void board_standby_arm(bool on);
 /* ESP32 + ILI9341: bus SPI condiviso tra il touch e la microSD del modulo */
 int board_sd_spi_host(void);

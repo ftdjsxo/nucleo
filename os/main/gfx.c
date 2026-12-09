@@ -1255,7 +1255,12 @@ static void (*s_write_hook)(int phase, int x0, int y0, int x1, int y1);
 /*
  * Secondo disegnatore sul core 0: le strisce si disegnano a coppie, la prima
  * sul core 1 e la seconda qui, e partono verso il pannello nell'ordine giusto.
+ * Il core 0 e' anche quello del Wi-Fi: se quando il core 1 ha finito la sua striscia
+ * l'altra non e' ancora cominciata (il disegnatore e' fermo dietro alla radio), se la
+ * prende il core 1 invece di aspettare con il bus che si svuota.
  */
+enum { W_IDLE, W_POSTED, W_RUNNING, W_STOLEN };
+
 static struct {
     TaskHandle_t task;
     SemaphoreHandle_t go, done;
@@ -1263,15 +1268,39 @@ static struct {
     grect_t S;
     const gcmd_t *list;
     int n;
+    volatile uint32_t state;
+    uint32_t stolen;
 } s_w;
+
+static bool w_claim(uint32_t to)
+{
+    uint32_t exp = W_POSTED;
+    return __atomic_compare_exchange_n(&s_w.state, &exp, to, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+}
 
 static void gfx_worker(void *arg)
 {
     for (;;) {
         xSemaphoreTake(s_w.go, portMAX_DELAY);
+        if (!w_claim(W_RUNNING)) {
+            continue;               /* l'ha gia' disegnata il core 1 */
+        }
         render_strip(s_w.buf, s_w.S, s_w.list, s_w.n);
+        __atomic_store_n(&s_w.state, W_IDLE, __ATOMIC_RELEASE);
         xSemaphoreGive(s_w.done);
     }
+}
+
+/* la seconda striscia della coppia: fatta dal disegnatore, o qui se non e' ancora partito */
+static void w_finish(void)
+{
+    if (w_claim(W_STOLEN)) {
+        render_strip(s_w.buf, s_w.S, s_w.list, s_w.n);
+        __atomic_store_n(&s_w.state, W_IDLE, __ATOMIC_RELEASE);
+        s_w.stolen++;
+        return;
+    }
+    xSemaphoreTake(s_w.done, portMAX_DELAY);
 }
 
 static void start_worker(void)
@@ -1281,6 +1310,7 @@ static void start_worker(void)
     }
     s_w.go = xSemaphoreCreateBinary();
     s_w.done = xSemaphoreCreateBinary();
+    /* sopra lwIP (18) e il tocco (19); audio (21), timer (22) e Wi-Fi (23) restano sopra */
     xTaskCreatePinnedToCore(gfx_worker, "gfx0", 6144, NULL, RL_PRIO_RENDER, &s_w.task, 0);
 }
 
@@ -1344,13 +1374,14 @@ void gfx_present(bool full, gfx_stats_t *st)
                 s_w.S = (grect_t) { D.x0, (int16_t) ya, D.x1, (int16_t) yb };
                 s_w.list = L;
                 s_w.n = nl;
+                __atomic_store_n(&s_w.state, W_POSTED, __ATOMIC_RELEASE);
                 xSemaphoreGive(s_w.go);
             }
             render_strip(a, (grect_t) { D.x0, (int16_t) y, D.x1, (int16_t) ya }, L, nl);
             if (!started) {
                 if (pair) {
                     /* anche la seconda striscia pronta: il bus parte e non si ferma */
-                    xSemaphoreTake(s_w.done, portMAX_DELAY);
+                    w_finish();
                 }
                 st->lat_render_us = (uint32_t) (esp_timer_get_time() - t1);
                 /*
@@ -1378,7 +1409,7 @@ void gfx_present(bool full, gfx_stats_t *st)
                     lcd_push(b, w * (yb - ya));
                 }
             } else if (pair) {
-                xSemaphoreTake(s_w.done, portMAX_DELAY);
+                w_finish();
                 lcd_push(b, w * (yb - ya));
             }
             st->wait_us += t1 - t0;

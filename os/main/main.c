@@ -27,6 +27,14 @@
 #include "autopilot.h"
 #include "vsync.h"
 #include "runloop.h"
+#include "clock.h"
+#include "kernel.h"
+#include "esp_sleep.h"
+#include "esp_rom_uart.h"
+#include "apps.h"
+#if NUCLEO_NET
+#include "wifi.h"
+#endif
 #include "audio.h"
 #include "media.h"
 
@@ -41,6 +49,9 @@ static esp_timer_handle_t s_once;
 static int64_t s_t_hook;
 
 static void finish_pending(void);
+#if NUCLEO_BOARD_ILI9341
+static void standby_run(void);
+#endif
 
 /*
  * Prima di toccare il bus: il frame precedente puo' essere ancora in DMA (il
@@ -268,6 +279,7 @@ static void ui_task(void *arg)
     ui_init();
 
     int64_t t_prev = esp_timer_get_time(), t_stats = t_prev;
+    bool full_next = false;
     int frames = 0, dropped = 0;
     uint64_t bytes0 = lcd_bytes_sent();
     uint64_t ui_cycles = 0, diff_cycles = 0;
@@ -352,7 +364,8 @@ static void ui_task(void *arg)
             finish_pending();
         }
         const int64_t tp = esp_timer_get_time();
-        gfx_present(false, &st);
+        gfx_present(full_next, &st);
+        full_next = false;
         const int64_t tq = esp_timer_get_time();
         diff_cycles += st.diff_cycles;
         frames++;
@@ -433,8 +446,101 @@ static void ui_task(void *arg)
             bytes0 = bytes;
             t_stats = now;
         }
+#if NUCLEO_BOARD_ILI9341
+        if (ui_standby_ready()) {
+            standby_run();
+            full_next = true;               /* il pannello si e' riacceso: tutto da capo */
+            ts_prev = 0;
+            t_stats = esp_timer_get_time();
+            frames = dropped = 0;
+            F.presented = F.late = 0;
+        }
+#endif
     }
 }
+
+#if NUCLEO_BOARD_ILI9341
+/*
+ * Standby: dopo qualche secondo sulla schermata di blocco (o con BOOT) la luce si e' gia' spenta
+ * (ui.c). Qui il pannello va in sleep, il touch si ferma e l'ESP32 entra in light sleep: RAM e stato
+ * restano, la CPU e i clock si fermano. Svegliano il tocco (PENIRQ dell'XPT2046 su GPIO32) e BOOT;
+ * un timer ogni secondo guarda comunque il touch, nel caso T_IRQ non fosse collegato. Con la musica
+ * che suona o una sessione SSH aperta la CPU resta sveglia: si spengono solo pannello e luce.
+ */
+static void standby_run(void)
+{
+    lcd_wait_idle();
+    finish_pending();
+    lcd_set_backlight(0);
+    for (int i = 0; i < 100 && board_boot_pressed(); i++) {
+        vTaskDelay(pdMS_TO_TICKS(10));      /* BOOT ancora premuto: sveglierebbe subito */
+    }
+    lcd_sleep(true);
+    bool deep = !audio_running();
+#if NUCLEO_NET
+    deep = deep && !terminal_busy();
+#endif
+    ESP_LOGI(TAG, "standby: schermo spento%s", deep ? ", light sleep" : ", CPU sveglia (musica o SSH)");
+    board_touch_pause(true);
+#if NUCLEO_NET
+    if (deep) {
+        wifi_standby(true);
+    }
+#endif
+    const int64_t t_in = esp_timer_get_time();
+    int64_t slept = 0;
+    int wakes = 0;
+    const char *why = "tocco";
+    board_standby_arm(true);
+    esp_sleep_enable_timer_wakeup(1000000);
+    for (;;) {
+        if (deep) {
+            esp_rom_output_tx_wait_idle(CONFIG_ESP_CONSOLE_UART_NUM);
+            const int64_t a = esp_timer_get_time();
+            esp_light_sleep_start();
+            slept += esp_timer_get_time() - a;
+            wakes++;
+            if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO) {
+                why = board_boot_pressed() ? "BOOT" : "tocco (T_IRQ)";
+                break;
+            }
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(1000));
+        }
+        /* riserva: il touch letto per un attimo */
+        board_touch_pause(false);
+        vTaskDelay(pdMS_TO_TICKS(30));
+        touch_state_t ts;
+        board_touch(&ts, esp_timer_get_time());
+        board_touch_pause(true);
+        if (ts.down || board_boot_pressed()) {
+            why = ts.down ? "tocco (lettura)" : "BOOT";
+            break;
+        }
+#ifdef NUCLEO_STANDBY_TEST
+        if (esp_timer_get_time() - t_in > 6000000) {
+            why = "prova";
+            break;
+        }
+#endif
+    }
+    board_standby_arm(false);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_ALL);
+    board_touch_pause(false);
+#if NUCLEO_NET
+    if (deep) {
+        wifi_standby(false);
+    }
+#endif
+    lcd_sleep(false);
+    ui_standby_wake();                      /* luce accesa prima di misurare: la frequenza del pannello ne dipende */
+    vTaskDelay(pdMS_TO_TICKS(40));          /* la scansione riparte: la si misura quando e' regolare */
+    vsync_resync();
+    const double secs = (esp_timer_get_time() - t_in) / 1e6;
+    ESP_LOGI(TAG, "standby: sveglia (%s) dopo %.1f s, %.0f%% in light sleep, %d risvegli", why, secs,
+             secs > 0 ? slept / 1e4 / secs : 0, wakes);
+}
+#endif
 
 /* RAM interna libera dopo ogni passo dell'avvio: senza PSRAM e' la risorsa che finisce prima */
 static void heap_step(const char *what)
@@ -527,6 +633,13 @@ void app_main(void)
     ESP_LOGI(TAG, "Nucleo 0.1");
     heap_step("l'avvio");
     rl_init();
+    k_init();                       /* servizi a richiesta (kernel.h) */
+#if NUCLEO_NET
+    wifi_init();                    /* profilo Rete: il Wi-Fi si accende quando serve */
+#if (defined(NUCLEO_AUTOPILOT) && !defined(NUCLEO_BENCH_NOWIFI)) || defined(NUCLEO_STANDBY_TEST)
+    wifi_use(true);                 /* benchmark del profilo Rete: con la radio collegata */
+#endif
+#endif
     heap_step("runloop");
 #if NUCLEO_BOARD_ILI9341
     on_core1(lcd_init, NULL);       /* il display e' del core 1, come la UI (vedi on_core1) */
@@ -536,6 +649,7 @@ void app_main(void)
 #endif
     heap_step("display");
     board_init();
+    clock_init();                   /* ora di sistema e fuso (clock.h), dopo l'NVS */
     heap_step("touch");
     audio_init();
     heap_step("audio");
@@ -568,6 +682,15 @@ void app_main(void)
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));
     heap_step("3 s");
+#if NUCLEO_WARM_TEST
+    /* prova: un riavvio caldo, una volta sola (dopo, lcd_warm() e' vero e non si ripete) */
+    if (!lcd_warm()) {
+        vTaskDelay(pdMS_TO_TICKS(2000));
+        ESP_LOGI(TAG, "prova: riavvio caldo adesso (t = %lld ms)", (long long) (esp_timer_get_time() / 1000));
+        lcd_warm_handover();
+        esp_restart();
+    }
+#endif
 #if NUCLEO_WIFI_PROBE
     wifi_probe();
 #endif

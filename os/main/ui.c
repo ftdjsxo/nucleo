@@ -11,6 +11,12 @@
 #include "esp_timer.h"
 #include "gfx.h"
 #include "lcd.h"
+#include "clock.h"
+#include "dtpage.h"
+#include "kernel.h"
+#if NUCLEO_BOARD_ILI9341
+#include "wifi.h"
+#endif
 #include "esp_heap_caps.h"
 #include "motion.h"
 #include "ui.h"
@@ -45,9 +51,15 @@ static const uint8_t ICON_GLYPH[7]    = { 0x08, 0x2A, 0x1C, 0x7F, 0x1C, 0x2A, 0x
 static const uint8_t ICON_SUN[7]      = { 0x49, 0x22, 0x1C, 0x5D, 0x1C, 0x22, 0x49 };
 
 enum { APP_SETTINGS, APP_TIMER, APP_SYSTEM, APP_GLYPH, APP_3D, APP_WATER, APP_PIANO, APP_MUSIC, APP_VIDEO, APP_PHOTOS,
-       APP_FILES, APP_SPOTIFY, APP_COUNT };
-static const char *APP_NAMES[APP_COUNT] = { "Settings", "Timer", "System", "Glyph" };
-static const uint8_t *APP_ICONS[APP_COUNT] = { ICON_SETTINGS, ICON_TIMER, ICON_SYSTEM, ICON_GLYPH };
+       APP_FILES, APP_SPOTIFY, APP_TERMINAL, APP_COUNT };
+/* tre barre: il suono che arriva da lontano (come in spotapp.c, per il tile del profilo Grafica) */
+static const uint8_t ICON_SPOTIFY_TILE[7] = { 0x00, 0x7E, 0x00, 0x3C, 0x00, 0x18, 0x00 };
+/* ">_" come in termapp.c */
+static const uint8_t ICON_TERMINAL_TILE[7] = { 0x00, 0x40, 0x20, 0x10, 0x20, 0x4F, 0x00 };
+static const char *APP_NAMES[APP_COUNT] = { "Settings", "Timer", "System", "Glyph", [APP_SPOTIFY] = "Spotify",
+                                            [APP_TERMINAL] = "Terminal" };
+static const uint8_t *APP_ICONS[APP_COUNT] = { ICON_SETTINGS, ICON_TIMER, ICON_SYSTEM, ICON_GLYPH,
+                                               [APP_SPOTIFY] = ICON_SPOTIFY_TILE, [APP_TERMINAL] = ICON_TERMINAL_TILE };
 /* App nei loro file, con l'interfaccia di apps.h, e ordine dei tile nella home */
 /* (le coordinate dei tocchi di autopilot.c dipendono da quest'ordine: aggiornarle insieme) */
 #if NUCLEO_FULL
@@ -57,6 +69,20 @@ static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &
                                              [APP_SPOTIFY] = &app_spotify };
 static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_PHOTOS, APP_FILES, APP_SPOTIFY,
                                     APP_MUSIC, APP_VIDEO, APP_GLYPH, APP_TIMER, APP_SYSTEM, APP_SETTINGS };
+#elif NUCLEO_BOARD_ILI9341
+/*
+ * ESP32 senza PSRAM: niente Video e Photos. Spotify c'e' nel profilo Rete (kernel.h); nel profilo
+ * Grafica il suo tile fa il cambio. In fondo alla lista: le posizioni degli altri tile (e le
+ * coordinate del copione del benchmark) restano quelle di prima.
+ */
+static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
+                                             [APP_MUSIC] = &app_music, [APP_FILES] = &app_files,
+#if NUCLEO_NET
+                                             [APP_SPOTIFY] = &app_spotify, [APP_TERMINAL] = &app_terminal,
+#endif
+};
+static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_FILES, APP_MUSIC, APP_GLYPH,
+                                    APP_TIMER, APP_SYSTEM, APP_SETTINGS, APP_SPOTIFY, APP_TERMINAL };
 #else
 /* versione leggera (senza PSRAM): niente Video, Photos e Spotify */
 static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
@@ -125,10 +151,13 @@ static struct {
     int app;                /* app aperta, -1 nessuna */
     int switch_to;          /* app da aprire al posto di quella aperta (dal frame successivo) */
     bool sync_on;           /* pagina Sync aperta nelle impostazioni: rete e server accesi */
+    bool dt_on;             /* pagina Data e ora */
     float last_touch;       /* per il blocco automatico */
     float lock_t0;
     bool boot_was_down;
-    spring_t sync_p;
+    int standby;            /* 0 acceso, 1 la luce si spegne, 2 pronto per lo standby (main.c) */
+    bool woke;
+    spring_t sync_p, dt_p;
     int app_tile;
     spring_t app_p;         /* 0 = nel suo tile, 1 = a schermo intero */
     spring_t win_dx, win_dy;    /* la scheda presa in mano segue il dito; al rilascio torna a 0 */
@@ -215,13 +244,21 @@ static void parse_build_date(void)
     s_build_wday = (h + 6) % 7;
 }
 
-/* L'orologio parte dalle 09:41 */
+/* L'ora di sistema (clock.h): impostata in Impostazioni > Data e ora */
 static void clock_hm(int *hh, int *mm, int *ss)
 {
-    const int t = (int) uptime() + 9 * 3600 + 41 * 60;
-    *hh = (t / 3600) % 24;
-    *mm = (t / 60) % 60;
-    *ss = t % 60;
+    struct tm t;
+    clock_now(&t);
+    *hh = t.tm_hour;
+    *mm = t.tm_min;
+    *ss = t.tm_sec;
+}
+
+static void date_text(char *b, size_t n)
+{
+    struct tm t;
+    clock_now(&t);
+    snprintf(b, n, "%.3s  %02d  %.3s", WDAYS + 3 * t.tm_wday, t.tm_mday, MONTHS + 3 * t.tm_mon);
 }
 
 /* ---------------------------------------------------------------- layout della home */
@@ -293,12 +330,45 @@ static float battery_pct(void)
     return 100;
 }
 
+#if NUCLEO_BOARD_ILI9341
+/*
+ * Wi-Fi al posto del punto: quattro colonne di punti. Collegato: accese secondo il segnale.
+ * In collegamento: si accendono una dopo l'altra, nel colore d'accento. Spento o senza rete
+ * (e sempre nel profilo Grafica, che la radio non ce l'ha): tutte spente.
+ */
+static void draw_wifi_glyph(float alpha)
+{
+    wifi_state_t st = WIFI_OFF;
+    int8_t rssi = 0;
+#if NUCLEO_NET
+    wifi_brief(&st, &rssi);
+#endif
+    int lit = 0;
+    uint16_t on = C_TEXT;
+    if (st == WIFI_CONNECTED) {
+        lit = rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -78 ? 2 : 1;
+    } else if (st == WIFI_CONNECTING) {
+        lit = 1 + (int) (U.now * 3.0f) % 4;
+        on = accent();
+    }
+    for (int k = 0; k < 4; k++) {
+        for (int d = 0; d <= k; d++) {
+            gfx_dot(6.5f + k * 3.6f, 17.0f - d * 3.3f, 2.4f, k < lit ? on : C_TEXT3, alpha);
+        }
+    }
+}
+#endif
+
 static void draw_status_bar(float alpha, bool opaque)
 {
     if (opaque) {
         gfx_rect(0, 0, W, 24, 0, C_BG, 1);
     }
+#if NUCLEO_BOARD_ILI9341
+    draw_wifi_glyph(alpha);
+#else
     gfx_dot(14, 12, 6, accent(), alpha);
+#endif
     gfx_text(22, 16, &font_label, "NUCLEO", C_TEXT, alpha, ALIGN_LEFT, 1.4f);
     if (board_battery_v() < 0) {
         gfx_text(W - 12, 16, &font_label, "USB", C_TEXT, alpha, ALIGN_RIGHT, 1.4f);     /* niente batteria */
@@ -344,8 +414,7 @@ static void draw_home(float alpha)
 
     /* Data */
     char date[24];
-    snprintf(date, sizeof(date), "%.3s  %02d  %.3s", WDAYS + 3 * s_build_wday, s_build_day,
-             MONTHS + 3 * (s_build_month - 1));
+    date_text(date, sizeof(date));
     gfx_text(W / 2, 98 - so + (1 - boot_k(0.25f)) * 10, &font_label, date, C_TEXT2, alpha * boot_k(0.25f),
              ALIGN_CENTER, 2.0f);
 
@@ -461,14 +530,17 @@ static void fmt_sw(char *b, size_t n, float t)
 #define SET_ROW_Y(i)   (66 + (i) * 58)
 /* Luminosita' minima dello slider: la luce segue il quadrato (circa 4% qui), lo schermo resta leggibile
    e non si puo' spegnere per sbaglio */
+/* secondi sulla schermata di blocco prima dello standby (schermo e CPU spenti) */
+#define STANDBY_S   8.0f
 #define BRIGHT_MIN  0.2f
 
 /* righe delle impostazioni: 0 accento, 1 prestazioni, 2 meno movimento, 3 luminosita', 4 Sync,
-   5 codice, 6 blocco automatico, 7 display, 8 versione. Senza rete (build leggera) niente Sync */
-#if NUCLEO_FULL
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 7, 8 };
+   5 codice, 6 blocco automatico, 9 data e ora, 7 display, 8 versione. Senza rete (build leggera) niente Sync */
+#if NUCLEO_FULL || NUCLEO_BOARD_ILI9341
+/* sull'ESP32 la riga 4 e' il Wi-Fi: la sua pagina sta nel profilo Rete (kernel.h) */
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 9, 7, 8 };
 #else
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 7, 8 };
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 9, 7, 8 };
 #endif
 #define SET_ROWS        ((int) sizeof(SET_IDS))
 #define SETTINGS_H      (SET_ROW_Y(SET_ROWS) + 12)
@@ -478,8 +550,9 @@ static void app_window(frect_t *r, float *radius);
 
 static void draw_app_settings(float ox, float oy)
 {
-    /* pagina Sync che entra da destra, la lista scivola un po' a sinistra e si scurisce */
-    const float p = U.sync_p.x;
+    /* pagina Sync (o Data e ora) che entra da destra, la lista scivola un po' a sinistra e si scurisce */
+    const bool dt = U.dt_on || U.dt_p.x > U.sync_p.x;
+    const float p = dt ? U.dt_p.x : U.sync_p.x;
     if (p < 0.999f) {
         /* la lista scorre e la barra di stato le sta sopra senza fondo: si taglia sotto la barra,
            come nella home */
@@ -496,7 +569,11 @@ static void draw_app_settings(float ox, float oy)
     }
     if (p > 0.001f) {
         gfx_rect(ox + (1 - p) * W, oy, W, H, 0, C_BG, 1);
-        syncui_draw(ox + (1 - p) * W, oy);
+        if (dt) {
+            dtpage_draw(ox + (1 - p) * W, oy);
+        } else {
+            syncui_draw(ox + (1 - p) * W, oy);
+        }
     }
 }
 
@@ -543,9 +620,15 @@ static void draw_settings_list(float ox, float oy)
         case 4: {
             char ip[16];
             const bool on = syncui_running(ip, sizeof(ip));
+#if NUCLEO_BOARD_ILI9341
+            gfx_text(tx, y + 20, &font_body, "Wi-Fi", C_TEXT, 1, ALIGN_LEFT, 0);
+            gfx_text(tx, y + 38, &font_label, on ? (ip[0] ? ip : "CONNECTING") : "OFF", on ? accent() : C_TEXT2, 1,
+                     ALIGN_LEFT, 0.8f);
+#else
             gfx_text(tx, y + 20, &font_body, "Sync", C_TEXT, 1, ALIGN_LEFT, 0);
             gfx_text(tx, y + 38, &font_label, on ? (ip[0] ? ip : "STARTING") : "FROM A BROWSER",
                      on ? accent() : C_TEXT2, 1, ALIGN_LEFT, 0.8f);
+#endif
             /* freccia a punti: si entra in una pagina */
             for (int k = -2; k <= 2; k++) {
                 gfx_dot(ox + W - M - 22 + (2 - (k < 0 ? -k : k)) * 2.2f, y + 25 + k * 2.2f, 2.6f, C_TEXT2, 1);
@@ -572,6 +655,16 @@ static void draw_settings_list(float ox, float oy)
             }
             gfx_text(tx, ty, &font_body, "Auto-lock", C_TEXT, 1, ALIGN_LEFT, 0);
             gfx_text(ox + W - M - 14, ty, &font_label, v, C_TEXT2, 1, ALIGN_RIGHT, 0.8f);
+            break;
+        }
+        case 9: {
+            char v[48];
+            dtpage_text(v, sizeof(v));
+            gfx_text(tx, y + 20, &font_body, "Date & Time", C_TEXT, 1, ALIGN_LEFT, 0);
+            gfx_text(tx, y + 38, &font_label, v, C_TEXT2, 1, ALIGN_LEFT, 0.8f);
+            for (int k = -2; k <= 2; k++) {
+                gfx_dot(ox + W - M - 22 + (2 - (k < 0 ? -k : k)) * 2.2f, y + 25 + k * 2.2f, 2.6f, C_TEXT2, 1);
+            }
             break;
         }
         case 7:
@@ -806,8 +899,32 @@ static float cc_offset(void)
     return (s - 1) * H;
 }
 
+#if NUCLEO_BOARD_ILI9341
+/* Wi-Fi vero: stato, segnale, rete. Nel profilo Grafica la radio non c'e': spento */
+static wifi_state_t cc_wifi(int8_t *rssi, char ssid[33], char err[32])
+{
+    wifi_state_t st = WIFI_OFF;
+    *rssi = 0;
+    ssid[0] = err[0] = 0;
+#if NUCLEO_NET
+    wifi_status(&st, rssi, ssid, err);
+#endif
+    return st;
+}
+#endif
+
 static bool cc_toggle_state(int i)
 {
+#if NUCLEO_BOARD_ILI9341
+    if (i == 0) {
+        int8_t r;
+        char ss[33], er[32];
+        return cc_wifi(&r, ss, er) == WIFI_CONNECTED;
+    }
+    if (i == 1) {
+        return false;               /* sull'ESP32 di Nucleo il Bluetooth non c'e' */
+    }
+#endif
     if (i == 4) {
         return U.hud;
     }
@@ -849,6 +966,35 @@ static void draw_cc(void)
         const float x = r.x + r.w * (1 - sc) / 2, y = oy + r.y + r.h * (1 - sc) / 2;
         gfx_rect(x, y, r.w * sc, r.h * sc, 18 * sc, gfx_mix(C_TILE, accent(), t), 1);
         const uint16_t fg = gfx_mix(C_TEXT, C_BG, U.accent == 2 ? t : t);
+#if NUCLEO_BOARD_ILI9341
+        if (i == 0) {
+            /* Wi-Fi: quattro tacche crescenti, la potenza in percentuale e lo stato vero */
+            int8_t rssi;
+            char ssid[33], err[32], sub[33];
+            const wifi_state_t st = cc_wifi(&rssi, ssid, err);
+            const int lit = st == WIFI_CONNECTED ? (rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -78 ? 2 : 1)
+                            : st == WIFI_CONNECTING ? 1 + (int) (U.now * 3.0f) % 4 : 0;
+            const uint16_t off = gfx_mix(C_TEXT3, C_BG, t);
+            for (int k = 0; k < 4; k++) {
+                const float bh = (5 + k * 3.5f) * sc;
+                gfx_rect(x + (10 + k * 6) * sc, y + 22 * sc - bh, 4 * sc, bh, 1.5f * sc, k < lit ? fg : off, 1);
+            }
+            if (st == WIFI_CONNECTED) {
+                /* -100 dBm = 0%, -50 dBm o meglio = 100% */
+                const int pct = rssi >= -50 ? 100 : rssi <= -100 ? 0 : 2 * (rssi + 100);
+                char pc[8];
+                snprintf(pc, sizeof(pc), "%d%%", pct);
+                gfx_text(x + r.w * sc - 10 * sc, y + 21 * sc, &font_body, pc, fg, 1, ALIGN_RIGHT, 0);
+            }
+            gfx_text(x + 10 * sc, y + 36 * sc, &font_body, "Wi-Fi", fg, 1, ALIGN_LEFT, 0);
+            snprintf(sub, sizeof(sub), "%s", st == WIFI_CONNECTED ? ssid : st == WIFI_CONNECTING ? "CONNECTING"
+                                             : st == WIFI_FAILED ? (err[0] ? err : "NOT CONNECTED")
+                                             : st == WIFI_IDLE ? "NOT CONNECTED" : "OFF");
+            ui_fit(sub, sizeof(sub), &font_label, 0.6f, r.w - 18);
+            gfx_text(x + 10 * sc, y + 48 * sc, &font_label, sub, gfx_mix(C_TEXT2, C_BG, t), 1, ALIGN_LEFT, 0.6f);
+            continue;
+        }
+#endif
         gfx_dot(x + 14 * sc, y + 15 * sc, 7 * sc, fg, t > 0.5f ? 1 : 0.35f + 0.3f * t);
         gfx_text(x + 10 * sc, y + 36 * sc, &font_body, CC_NAMES[i], fg, 1, ALIGN_LEFT, 0);
         gfx_text(x + 10 * sc, y + 48 * sc, &font_label, cc_toggle_state(i) ? "ON" : "OFF",
@@ -917,7 +1063,143 @@ static void draw_hud(void)
 
 /* ---------------------------------------------------------------- gesti */
 
+static void open_app_here(int tile, int app);
+
+#if NUCLEO_BOARD_ILI9341
+/*
+ * Profili (kernel.h). Water, Musica e File vogliono tutta la RAM (superfici, decoder, microSD):
+ * girano nel profilo senza radio. Le altre app restano dove sono. Il cambio parte all'inizio del frame dopo,
+ * a bus fermo, e il nuovo profilo riceve lo stato della shell e riapre l'app dal suo riquadro.
+ */
+typedef struct {
+    uint8_t version;
+    int8_t app, tile, page;         /* page 1: la pagina Wi-Fi delle impostazioni */
+    uint8_t accent, toggles, hud, reduce_motion;
+    float brightness;
+    int64_t epoch_us;               /* l'ora, se l'RTC non la tenesse nel riavvio */
+} ui_handover_t;
+
+static struct {
+    bool pending;
+    k_profile_t to;
+    int8_t app, tile, page;
+} s_sw;
+static struct {
+    int8_t app, tile, page;
+} s_reopen = { -1, -1, 0 };
+
+static k_profile_t app_profile(int app)
+{
+    /* Water vuole le superfici, Musica e File il lettore e la microSD, che il profilo Rete non ha;
+       Spotify vuole la rete */
+    if (app == APP_SPOTIFY || app == APP_TERMINAL) {
+        return K_RETE;
+    }
+    return app == APP_WATER || app == APP_MUSIC || app == APP_FILES ? K_GRAFICA : k_profile();
+}
+
+static bool want_switch(k_profile_t to, int app, int tile, int page)
+{
+#if defined(NUCLEO_AUTOPILOT) && NUCLEO_NET
+    return false;                   /* benchmark del profilo Rete: tutto qui, col Wi-Fi acceso */
+#endif
+    if (to == k_profile() || !k_profile_available(to)) {
+        rl_log("profilo %s non disponibile: si resta qui", to == K_RETE ? "Rete" : "Grafica");
+        return false;
+    }
+    s_sw.pending = true;
+    s_sw.to = to;
+    s_sw.app = app;
+    s_sw.tile = tile;
+    s_sw.page = page;
+    return true;
+}
+
+static void do_switch(void)
+{
+    s_sw.pending = false;
+    ui_handover_t h = { .version = 1, .app = s_sw.app, .tile = s_sw.tile, .page = s_sw.page,
+                        .accent = (uint8_t) U.accent, .hud = U.hud, .reduce_motion = U.reduce_motion,
+                        .brightness = U.brightness, .epoch_us = clock_epoch_us() };
+    for (int i = 0; i < 4; i++) {
+        h.toggles |= U.toggles[i] ? 1 << i : 0;
+    }
+    k_switch(s_sw.to, &h, sizeof(h));
+    /* non riuscito: si resta qui e l'app si apre comunque */
+    if (s_sw.app >= 0 && U.app != s_sw.app) {
+        open_app_here(s_sw.tile, s_sw.app);
+    }
+}
+
+static void take_handover(void)
+{
+    ui_handover_t h;
+    if (k_handover(&h, sizeof(h)) != sizeof(h) || h.version != 1) {
+        return;
+    }
+    U.accent = h.accent < 3 ? h.accent : 0;
+    U.accent_from = U.accent_to = ACCENTS[U.accent];
+    for (int i = 0; i < 4; i++) {
+        U.toggles[i] = (h.toggles >> i) & 1;
+        spring_set(&U.toggle_t[i], U.toggles[i]);
+    }
+    U.hud = h.hud;
+    spring_set(&U.toggle_t[4], U.hud);
+    spring_set(&U.sw_t[0], U.hud);
+    U.reduce_motion = h.reduce_motion;
+    spring_set(&U.toggle_t[5], !U.reduce_motion);
+    spring_set(&U.sw_t[1], U.reduce_motion);
+    U.brightness = clampf(h.brightness, BRIGHT_MIN, 1);
+    clock_restore(h.epoch_us);
+    lock_skip();
+    s_reopen.app = h.app;
+    s_reopen.tile = h.tile;
+    s_reopen.page = h.page;
+}
+#endif
+
+#if NUCLEO_BOARD_ILI9341
+static void sync_page(bool on);
+
+static int settings_tile(void)
+{
+    for (int k = 0; k < N_TILE_APPS; k++) {
+        if (TILE_APP[k] == APP_SETTINGS) {
+            return 2 + k;
+        }
+    }
+    return 2;
+}
+
+/* dal centro di controllo: la pagina Wi-Fi delle impostazioni, nel profilo Rete */
+static void open_wifi_page(void)
+{
+    spring_to(&U.cc, 0);
+    if (k_profile() != K_RETE) {
+        want_switch(K_RETE, APP_SETTINGS, settings_tile(), 1);
+        return;
+    }
+    if (U.app != APP_SETTINGS) {
+        if (U.app >= 0 && EXT[U.app]) {
+            EXT[U.app]->close();
+        }
+        open_app_here(settings_tile(), APP_SETTINGS);
+    }
+    sync_page(true);
+}
+#endif
+
 static void open_app(int tile, int app)
+{
+#if NUCLEO_BOARD_ILI9341
+    if (app_profile(app) != k_profile() && want_switch(app_profile(app), app, tile, 0)) {
+        return;
+    }
+#endif
+    open_app_here(tile, app);
+}
+
+static void open_app_here(int tile, int app)
 {
     U.app = app;
     U.app_tile = tile;
@@ -965,6 +1247,21 @@ static void sync_page(bool on)
     }
     tune(&U.sync_p, 0.34f, 0.92f);
     spring_to(&U.sync_p, on ? 1 : 0);
+}
+
+static void dt_page(bool on)
+{
+    if (on == U.dt_on) {
+        return;
+    }
+    U.dt_on = on;
+    if (on) {
+        dtpage_enter();
+    } else {
+        dtpage_leave();
+    }
+    tune(&U.dt_p, 0.34f, 0.92f);
+    spring_to(&U.dt_p, on ? 1 : 0);
 }
 
 static void press_begin(spring_t *s)
@@ -1027,6 +1324,12 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
             }
             break;
         }
+        if (U.dt_on) {
+            if (dtpage_touch(phase, x, y, vy)) {
+                dt_page(false);
+            }
+            break;
+        }
         const float yy = y + U.settings.pos;
         if (phase == 2) {
             for (int r = 0; r < SET_ROWS; r++) {
@@ -1048,11 +1351,21 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
 #if NUCLEO_FULL
                     } else if (i == 4) {
                         sync_page(true);
+#elif NUCLEO_BOARD_ILI9341
+                    } else if (i == 4) {
+                        /* la pagina Wi-Fi e' del profilo Rete: da Grafica ci si passa e la si riapre */
+                        if (k_profile() == K_RETE) {
+                            sync_page(true);
+                        } else {
+                            want_switch(K_RETE, APP_SETTINGS, U.app_tile, 1);
+                        }
 #endif
                     } else if (i == 5) {
                         lock_setup();
                     } else if (i == 6) {
                         lock_cycle_autolock();
+                    } else if (i == 9) {
+                        dt_page(true);
                     }
                 }
             }
@@ -1119,16 +1432,19 @@ static void touch_begin(float x, float y)
         return;
     }
     if (app_open) {
-        if (y > H - 28) {
+        /* con la tastiera aperta i suoi tasti arrivano ai bordi: i gesti di chiusura si spengono */
+        const bool kbd = (U.app == APP_SETTINGS && U.sync_on && syncui_keyboard()) ||
+                         (EXT[U.app] && EXT[U.app]->keyboard && EXT[U.app]->keyboard());
+        if (y > H - 28 && !kbd) {
             U.g = G_APP_DISMISS_UP;
             return;
         }
-        if (x < 14) {
+        if (x < 14 && !kbd) {
             U.g = G_APP_DISMISS_BACK;
             return;
         }
         U.g = G_PENDING;
-        if (U.app == APP_SETTINGS && !U.sync_on) {
+        if (U.app == APP_SETTINGS && !U.sync_on && !U.dt_on) {
             /* barra della luminosita': sulla manopola si trascina subito, altrove decide il primo movimento */
             const float yrow = SET_ROW_Y(3) - U.settings.pos;
             const float bx = M + 14, bw = W - 2 * M - 28;
@@ -1195,7 +1511,7 @@ static void touch_move(float x, float y)
         if (U.cc.target > 0.5f || U.cc.x > 0.02f) {
             U.g = G_CC_DRAG;
         } else if (app_open) {
-            if (U.app == APP_SETTINGS && !U.sync_on && on_slider && fabsf(dx) >= fabsf(dy)) {
+            if (U.app == APP_SETTINGS && !U.sync_on && !U.dt_on && on_slider && fabsf(dx) >= fabsf(dy)) {
                 /* partito sulla barra della luminosita' e mosso in orizzontale: e' lo slider */
                 U.press = -1;
                 U.g = G_SLIDER;
@@ -1203,7 +1519,7 @@ static void touch_move(float x, float y)
                 U.slider_x0 = x;
                 tune(&U.knob_s, 0.2f, 0.8f);
                 spring_to(&U.knob_s, 1.3f);
-            } else if (U.app == APP_SETTINGS && !U.sync_on && fabsf(dy) > fabsf(dx)) {
+            } else if (U.app == APP_SETTINGS && !U.sync_on && !U.dt_on && fabsf(dy) > fabsf(dx)) {
                 U.press = -1;
                 U.g = G_APP_SCROLL;
                 scroller_grab(&U.settings, U.y0);
@@ -1278,7 +1594,15 @@ static void touch_end(float x, float y, float vx, float vy)
             if (U.press >= 200) {
                 const int i = U.press - 200;
                 cancel_press();
+#if NUCLEO_BOARD_ILI9341
+                if (i == 0) {
+                    open_wifi_page();       /* il Wi-Fi non e' un interruttore: si apre la sua pagina */
+                } else if (i != 1) {
+                    set_toggle(i, !cc_toggle_state(i));
+                }
+#else
                 set_toggle(i, !cc_toggle_state(i));
+#endif
             } else {
                 const float oy = cc_offset();
                 bool used = false;
@@ -1387,7 +1711,22 @@ void ui_clock_hm(int *hh, int *mm)
 
 void ui_date_text(char *b, size_t n)
 {
-    snprintf(b, n, "%.3s  %02d  %.3s", WDAYS + 3 * s_build_wday, s_build_day, MONTHS + 3 * (s_build_month - 1));
+    date_text(b, n);
+}
+
+bool ui_standby_ready(void)
+{
+    return U.standby == 2;
+}
+
+void ui_standby_wake(void)
+{
+    U.standby = 0;
+    U.woke = true;
+    U.boot_was_down = board_boot_pressed();     /* il BOOT che ha svegliato non rispegne */
+    /* luce subito al suo livello, come un telefono: il pannello ha ancora la schermata di blocco */
+    spring_set(&U.backlight, U.brightness);
+    lcd_set_backlight(U.brightness * U.brightness);
 }
 
 void ui_switch_app(const app_t *app)
@@ -1486,6 +1825,7 @@ void ui_init(void)
     U.app = -1;
     U.switch_to = -1;
     spring_init(&U.sync_p, 0, 0.34f, 0.92f);
+    spring_init(&U.dt_p, 0, 0.34f, 0.92f);
     lock_init();
     U.press = -1;
     U.boot_t0 = 0.15f;
@@ -1514,16 +1854,37 @@ void ui_init(void)
 #else
     U.brightness = 0.8f;
 #endif
+#if NUCLEO_BOARD_ILI9341
+    take_handover();                /* dopo un cambio di profilo: impostazioni e app da riaprire */
+#endif
     spring_init(&U.bright_s, U.brightness, 0.3f, 1.0f);
     spring_init(&U.knob_s, 1, 0.3f, 0.7f);
     spring_init(&U.win_dx, 0, 0.34f, 0.9f);
     spring_init(&U.win_dy, 0, 0.34f, 0.9f);
+#if NUCLEO_BOARD_ILI9341
+    /* dopo un riavvio caldo la luce e' gia' accesa: niente dissolvenza d'accensione */
+    spring_init(&U.backlight, lcd_warm() ? U.brightness : 0, 0.6f, 1.0f);
+#else
     spring_init(&U.backlight, 0, 0.6f, 1.0f);
+#endif
     spring_to(&U.backlight, U.brightness);
 }
 
 void ui_frame(float now, float dt, const touch_state_t *t)
 {
+#if NUCLEO_BOARD_ILI9341
+    if (s_sw.pending) {
+        do_switch();                /* all'inizio del frame: il bus e' fermo dopo lcd_wait_idle */
+    }
+    if (s_reopen.app >= 0 && now > U.boot_t0) {
+        const int a = s_reopen.app, tile = s_reopen.tile, page = s_reopen.page;
+        s_reopen.app = -1;
+        open_app_here(tile, a);
+        if (a == APP_SETTINGS && page == 1) {
+            sync_page(true);
+        }
+    }
+#endif
     U.now = now;
     U.dt = dt;
 
@@ -1579,11 +1940,30 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     }
 
     /* blocco: pulsante BOOT, inattivita' (non mentre si guarda un video) */
+    if (U.woke) {
+        U.woke = false;
+        U.last_touch = now;
+    }
+    if (t->down) {
+        U.last_touch = now;
+        if (U.standby == 1) {
+            U.standby = 0;          /* toccato mentre la luce si spegneva: resta acceso */
+        }
+    }
     const bool boot_down = board_boot_pressed();
     if (boot_down && !U.boot_was_down) {
         lock_now();
+#if NUCLEO_BOARD_ILI9341
+        U.standby = U.standby ? U.standby : 1;      /* come il tasto di accensione: blocca e spegne */
+#endif
     }
     U.boot_was_down = boot_down;
+#if NUCLEO_BOARD_ILI9341
+    /* qualche secondo sulla schermata di blocco senza tocchi: si spegne davvero (main.c, standby) */
+    if (!U.standby && lock_covers() && now - U.last_touch > STANDBY_S) {
+        U.standby = 1;
+    }
+#endif
     if (!lock_active() && lock_autolock_s() > 0 && now - U.last_touch > lock_autolock_s() &&
         U.app != APP_VIDEO && !U.down) {
         lock_now();
@@ -1618,10 +1998,21 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     }
     spring_step(&U.knob_s, dt);
     spring_step(&U.bright_s, dt);
+#if NUCLEO_BOARD_ILI9341
+    if (U.cc.x > 0.001f) {
+        spring_to(&U.toggle_t[0], cc_toggle_state(0) ? 1 : 0);     /* il riquadro Wi-Fi segue la radio */
+        spring_to(&U.toggle_t[1], 0);
+    }
+#endif
     spring_step(&U.sync_p, dt);
     if (U.sync_on || U.sync_p.x > 0.001f) {
         syncui_frame(now, dt);
     }
+    spring_step(&U.dt_p, dt);
+    if (U.dt_on || U.dt_p.x > 0.001f) {
+        dtpage_frame(now, dt);
+    }
+    clock_tick();
     U.brightness = U.bright_s.x;
     if (U.g != G_APP_DISMISS_UP && U.g != G_APP_DISMISS_BACK) {
         spring_step(&U.win_dx, dt);
@@ -1634,6 +2025,10 @@ void ui_frame(float now, float dt, const touch_state_t *t)
             if (U.app == APP_SETTINGS && U.sync_on) {
                 sync_page(false);
                 spring_set(&U.sync_p, 0);
+            }
+            if (U.app == APP_SETTINGS && U.dt_on) {
+                dt_page(false);
+                spring_set(&U.dt_p, 0);
             }
             U.app = -1;
             U.nripple = 0;
@@ -1652,11 +2047,18 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     }
 
     /* Retroilluminazione: accensione dolce, poi segue la luminosita' */
+#if NUCLEO_BL_TEST
+    U.brightness = ((int) (now / 5) & 1) ? 1.0f : 0.5f;     /* prova: 50% e 100% ogni 5 s */
+#endif
     if (now > U.boot_t0) {
-        spring_to(&U.backlight, U.brightness);
+        spring_to(&U.backlight, U.standby ? 0 : U.brightness);
     }
-    if (spring_step(&U.backlight, dt) || U.backlight.x != U.brightness) {
+    if (spring_step(&U.backlight, dt) || U.backlight.x != U.backlight.target) {
         lcd_set_backlight(U.backlight.x * U.backlight.x);    /* percezione ~ quadratica */
+    }
+    if (U.standby == 1 && U.backlight.x < 0.02f) {
+        lcd_set_backlight(0);
+        U.standby = 2;
     }
 
     /* Scena */

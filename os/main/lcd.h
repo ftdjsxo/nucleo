@@ -30,7 +30,13 @@
 #define LCD_SPI_HZ      80000000
 #define LCD_NAME        (LCD_W == 172 ? "JD9853  172X320" : "JD9853  240X320")
 #endif
-#define LCD_STRIP_PIX   (LCD_W * 32)    /* pixel per buffer di striscia (11 KB a 172, 15 KB a 240) */
+#if NUCLEO_NET && !defined(NUCLEO_STRIP32)
+/* profilo Rete (kernel.h): strisce piu' basse, 15 KB in meno per la radio e il TLS (stessa pipeline) */
+#define LCD_STRIP_ROWS  24
+#else
+#define LCD_STRIP_ROWS  32
+#endif
+#define LCD_STRIP_PIX   (LCD_W * LCD_STRIP_ROWS)    /* pixel per buffer di striscia (11 KB a 172, 15 KB a 240) */
 
 void lcd_init(void);
 
@@ -62,10 +68,16 @@ int lcd_read_scanline(int64_t *t_a, int64_t *t_b);
  * varia da modulo a modulo. true se ha cambiato la temporizzazione (va rimisurata).
  */
 bool lcd_tune_refresh(double measured_hz);
+
+/* Riavvio caldo (cambio di profilo): prima del riavvio software, e dopo per sapere se lo e' stato */
+void lcd_warm_handover(void);
+bool lcd_warm(void);
 #endif
 
 /* Retroilluminazione 0..1 (PWM 10 bit) */
 void lcd_set_backlight(float level);
+/* Standby: pannello spento e in sleep (28h, 10h), poi di nuovo acceso (11h, 29h; la memoria resta) */
+void lcd_sleep(bool on);
 
 /* Statistiche: byte inviati e tempo di bus occupato (us) dall'avvio */
 uint64_t lcd_bytes_sent(void);

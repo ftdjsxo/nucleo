@@ -24,6 +24,7 @@ cd "$(dirname "$0")/.."
 cmd="${1:-build}"
 shift || true
 baud="${ESPBAUD:-230400}"
+NET_OFFSET=0x200000     # partizione del profilo Rete (os/partitions_esp32.csv)
 
 port_arg() {
     local p="${1:-}"
@@ -34,19 +35,17 @@ port_arg() {
     echo "$p"
 }
 
-cfg() {     # build dir, poi opzioni CMake in piu' (emulatore: il modulo nel suo verso)
-    local b="$1"
-    shift
+# build dir, file di default in piu' (separati da ;), poi opzioni CMake
+cfg_with() {
+    local b="$1" more="$2"
+    shift 2
     echo -C os -B "$b" -D IDF_TARGET=esp32 -D SDKCONFIG="$PWD/$b/sdkconfig" \
-        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.esp32" "$@"
+        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.esp32$more" "$@"
 }
-
-cfg_board() {   # la scheda vera: in piu' come e' montato il display (sdkconfig.esp32.board)
-    local b="$1"
-    shift
-    echo -C os -B "$b" -D IDF_TARGET=esp32 -D SDKCONFIG="$PWD/$b/sdkconfig" \
-        -D "SDKCONFIG_DEFAULTS=sdkconfig.defaults;sdkconfig.esp32;sdkconfig.esp32.board" "$@"
-}
+cfg() { local b="$1"; shift; cfg_with "$b" "" "$@"; }                  # emulatore: il modulo nel suo verso
+cfg_net() { local b="$1"; shift; cfg_with "$b" ";sdkconfig.esp32.net;sdkconfig.esp32.netemu" -D NUCLEO_NET=1 "$@"; }
+cfg_board() { local b="$1"; shift; cfg_with "$b" ";sdkconfig.esp32.board" "$@"; }  # come e' montato il display
+cfg_board_net() { local b="$1"; shift; cfg_with "$b" ";sdkconfig.esp32.board;sdkconfig.esp32.net" -D NUCLEO_NET=1 "$@"; }
 
 console() {     # porta, secondi, file; si ferma prima su "pilota: fine"
     python - "$1" "$2" "$3" <<'PY'
@@ -94,14 +93,19 @@ EOF
     ;;
 build)
     . tools/idfenv.sh >/dev/null
+    # i due profili (kernel.h): Grafica nella prima partizione, Rete (-D NUCLEO_NET=1) nella seconda
     # shellcheck disable=SC2046
     idf.py $(cfg_board os/build-esp32-board) build
+    # shellcheck disable=SC2046
+    idf.py $(cfg_board_net os/build-esp32-board-net) build
     ;;
 flash)
     p=$(port_arg "${1:-}")
+    "$0" build > /dev/null || { echo "build fallita: tools/esp32.sh build" >&2; exit 1; }
     . tools/idfenv.sh >/dev/null
-    # shellcheck disable=SC2046
-    idf.py $(cfg_board os/build-esp32-board) -p "$p" -b "$baud" flash
+    # bootloader, tabella, otadata e Grafica come idf.py flash, piu' Rete nella sua partizione
+    ( cd os/build-esp32-board && python -m esptool --chip esp32 -p "$p" -b "$baud" --before default_reset \
+        --after hard_reset write_flash @flash_args "$NET_OFFSET" ../build-esp32-board-net/nucleo.bin )
     ;;
 log)
     p=$(port_arg "${1:-}")
@@ -114,7 +118,7 @@ bench)
     . tools/idfenv.sh >/dev/null
     mkdir -p run
     # shellcheck disable=SC2046
-    idf.py $(cfg_board os/build-esp32-board-bench -D NUCLEO_AUTOPILOT=1) -p "$p" -b "$baud" flash
+    idf.py $(cfg_board os/build-esp32-board-bench -D NUCLEO_AUTOPILOT=1) -p "$p" -b 460800 flash
     console "$p" 150 run/esp32-bench.txt | grep --line-buffered -E "memoria:|lcd:|pilota: (risultati|fine)|^.{0,40}pilota: [^s]" || true
     echo "Log completo in run/esp32-bench.txt"
     ;;
@@ -131,7 +135,10 @@ emu)
     if [ "${1:-}" != "--bench" ]; then
         # shellcheck disable=SC2046
         idf.py $(cfg "$b") build > /dev/null || { echo "build fallita: idf.py -B $b build" >&2; exit 1; }
-        exec ./esp32s3-lcd147 -b esp32 "$@" "$b"
+        # shellcheck disable=SC2046
+        idf.py $(cfg_net "$b-net") build > /dev/null ||
+            { echo "build fallita: idf.py -B $b-net build" >&2; exit 1; }
+        exec ./esp32s3-lcd147 -b esp32 --extra "$NET_OFFSET" "$b-net/nucleo.bin" "$@" "$b"
     fi
     # --bench: il copione a tempo esatto a 240 MHz; a "pilota: fine" chiude e stampa la tabella
     shift

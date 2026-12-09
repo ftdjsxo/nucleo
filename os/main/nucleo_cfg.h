@@ -23,6 +23,11 @@
 #define NUCLEO_FULL 0
 #endif
 
+/* Profilo del firmware (kernel.h): Rete con -D NUCLEO_NET=1, altrimenti Grafica */
+#ifndef NUCLEO_NET
+#define NUCLEO_NET 0
+#endif
+
 #if CONFIG_IDF_TARGET_ESP32S3 && !defined(NUCLEO_NO_PIE)
 #define NUCLEO_HAS_PIE 1
 #else

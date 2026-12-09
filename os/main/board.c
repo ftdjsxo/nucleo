@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
+#include "esp_sleep.h"
 #include "esp_timer.h"
 #include "esp_log.h"
 #include "board.h"
@@ -223,6 +224,30 @@ static int med3(int a, int b, int c)
     return a > b ? (b > c ? b : (a > c ? c : a)) : (a > c ? a : (b > c ? c : b));
 }
 
+/* T_IRQ dell'XPT2046 (PENIRQ, basso col dito sul vetro): solo per svegliare dallo standby */
+#define PIN_TP_IRQ      GPIO_NUM_32
+static volatile bool s_tp_pause;
+
+void board_touch_pause(bool on)
+{
+    s_tp_pause = on;
+    if (on) {
+        vTaskDelay(pdMS_TO_TICKS(12));      /* la lettura in corso finisce; l'ultimo comando lascia PENIRQ attivo */
+    }
+}
+
+void board_standby_arm(bool on)
+{
+    if (on) {
+        gpio_wakeup_enable(GPIO_NUM_0, GPIO_INTR_LOW_LEVEL);
+        gpio_wakeup_enable(PIN_TP_IRQ, GPIO_INTR_LOW_LEVEL);
+        esp_sleep_enable_gpio_wakeup();
+    } else {
+        gpio_wakeup_disable(GPIO_NUM_0);
+        gpio_wakeup_disable(PIN_TP_IRQ);
+    }
+}
+
 static void touch_task(void *arg)
 {
     static const uint8_t cmd[8] = { 0xB1, 0xC1, 0x91, 0x91, 0x91, 0xD1, 0xD1, 0xD0 };
@@ -235,6 +260,11 @@ static void touch_task(void *arg)
     TickType_t last = xTaskGetTickCount();
     for (;;) {
         vTaskDelayUntil(&last, pdMS_TO_TICKS(5));
+        if (s_tp_pause) {
+            pressed = 0;
+            last = xTaskGetTickCount();
+            continue;
+        }
         spi_transaction_t t = { .length = sizeof(tx) * 8, .tx_buffer = tx, .rx_buffer = rx };
         if (spi_device_polling_transmit(s_xpt, &t) != ESP_OK) {
             continue;
@@ -359,6 +389,9 @@ void board_init(void)
     ESP_LOGI(TAG, "touch XPT2046 su SPI2 (CLK %d, DIN %d, DO %d, CS %d), calibrazione %d..%d x %d..%d",
              CONFIG_NUCLEO_PIN_TP_CLK, CONFIG_NUCLEO_PIN_TP_DIN, CONFIG_NUCLEO_PIN_TP_DO, CONFIG_NUCLEO_PIN_TP_CS,
              s_cal[0], s_cal[1], s_cal[2], s_cal[3]);
+    gpio_config_t irq = { .pin_bit_mask = BIT64(PIN_TP_IRQ), .mode = GPIO_MODE_INPUT, .pull_up_en = GPIO_PULLUP_ENABLE };
+    gpio_config(&irq);
+    ESP_LOGI(TAG, "T_IRQ (GPIO32) a riposo: %s", gpio_get_level(PIN_TP_IRQ) ? "alto" : "basso");
     xTaskCreatePinnedToCore(touch_task, "touch", 3072, NULL, RL_PRIO_INPUT, &s_tp_task, 0);
 }
 #else

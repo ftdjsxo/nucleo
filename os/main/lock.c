@@ -213,6 +213,11 @@ void lock_init(void)
 #endif
 }
 
+void lock_skip(void)
+{
+    L.state = L_UNLOCKED;
+}
+
 void lock_now(void)
 {
     if (L.state == L_LOCKED || L.state == L_PIN) {

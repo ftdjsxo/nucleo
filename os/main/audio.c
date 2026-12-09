@@ -10,6 +10,7 @@
 #include "esp_heap_caps.h"
 #include "driver/i2s_pdm.h"
 #include "audio.h"
+#include "kernel.h"
 #include "runloop.h"
 
 #include "nucleo_cfg.h"
@@ -55,6 +56,20 @@ static struct {
 } A = { .volume = 0.8f, .lock = portMUX_INITIALIZER_UNLOCKED };
 
 static int16_t s_sine[SINE_N];
+
+/* Il servizio (vedi kernel.h): I2S, DMA, anello e mixer esistono solo mentre qualcuno suona */
+static TaskHandle_t s_task;
+static volatile bool s_quit;
+static SemaphoreHandle_t s_done;
+static bool audio_start(void);
+static void audio_stop(void);
+static kservice_t s_svc = {
+    .name = "audio",
+    .ram = RING * sizeof(int16_t) + DMA_DESC * DMA_FRAMES * sizeof(int16_t) + 4096 + 1024,
+    .linger_ms = 3000,                  /* un brano dopo l'altro, un tasto dopo l'altro: resta acceso */
+    .start = audio_start,
+    .stop = audio_stop,
+};
 
 static inline uint32_t ring_count(void)
 {
@@ -161,13 +176,15 @@ static void mix_block(int16_t *out, int n)
 static void audio_task(void *arg)
 {
     int16_t block[BLOCK];
-    for (;;) {
+    while (!s_quit) {
         mix_block(block, BLOCK);
         size_t done = 0;
-        /* la DMA detta il ritmo: si blocca finche' un buffer non si libera */
-        i2s_channel_write(A.tx, block, sizeof(block), &done, portMAX_DELAY);
+        /* la DMA detta il ritmo: si blocca finche' un buffer non si libera (5 ms, mai 100) */
+        i2s_channel_write(A.tx, block, sizeof(block), &done, pdMS_TO_TICKS(100));
         A.written_out += done / sizeof(int16_t);
     }
+    xSemaphoreGive(s_done);
+    vTaskDelete(NULL);
 }
 
 void audio_init(void)
@@ -175,16 +192,49 @@ void audio_init(void)
     for (int i = 0; i < SINE_N; i++) {
         s_sine[i] = (int16_t) (sinf(i * 6.2831853f / SINE_N) * 32767);
     }
-    A.ring = big_malloc(RING * sizeof(int16_t));
     A.space = xSemaphoreCreateBinary();
+    s_done = xSemaphoreCreateBinary();
+#if NUCLEO_FULL
+    /* con la PSRAM l'audio non costa RAM interna: sempre acceso, come prima del kernel */
+    k_acquire(&s_svc);
+#endif
+}
 
+bool audio_acquire(void)
+{
+    return k_acquire(&s_svc);
+}
+
+void audio_release(void)
+{
+    k_release(&s_svc);
+}
+
+void audio_acquire_async(void)
+{
+    k_acquire_async(&s_svc);
+}
+
+void audio_release_async(void)
+{
+    k_release_async(&s_svc);
+}
+
+static bool audio_start(void)
+{
+    A.ring = big_malloc(RING * sizeof(int16_t));
+    if (!A.ring) {
+        return false;
+    }
     i2s_chan_config_t cc = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     cc.dma_desc_num = DMA_DESC;
     cc.dma_frame_num = DMA_FRAMES;
     cc.auto_clear = true;
     if (i2s_new_channel(&cc, &A.tx, NULL) != ESP_OK) {
         ESP_LOGE(TAG, "I2S0 non disponibile");
-        return;
+        heap_caps_free(A.ring);
+        A.ring = NULL;
+        return false;
     }
     i2s_pdm_tx_config_t pc = {
         .clk_cfg = I2S_PDM_TX_CLK_DEFAULT_CONFIG(AUDIO_RATE_HZ),
@@ -196,12 +246,42 @@ void audio_init(void)
     };
     if (i2s_channel_init_pdm_tx_mode(A.tx, &pc) != ESP_OK || i2s_channel_enable(A.tx) != ESP_OK) {
         ESP_LOGE(TAG, "PDM sul GPIO%d non configurabile", BUZZER_GPIO);
-        return;
+        i2s_del_channel(A.tx);
+        A.tx = NULL;
+        heap_caps_free(A.ring);
+        A.ring = NULL;
+        return false;
+    }
+    s_quit = false;
+    /* sul core 0, sopra al disegno: un buco nell'audio si sente piu' di un frame */
+    if (xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, RL_PRIO_AUDIO, &s_task, 0) != pdPASS) {
+        i2s_channel_disable(A.tx);
+        i2s_del_channel(A.tx);
+        A.tx = NULL;
+        heap_caps_free(A.ring);
+        A.ring = NULL;
+        return false;
     }
     A.ok = true;
-    /* sul core 0, sopra al disegno: un buco nell'audio si sente piu' di un frame */
-    xTaskCreatePinnedToCore(audio_task, "audio", 4096, NULL, RL_PRIO_AUDIO, NULL, 0);
-    ESP_LOGI(TAG, "PDM %.1f Hz sul GPIO%d", (double) AUDIO_RATE, BUZZER_GPIO);
+    return true;
+}
+
+/* Solo senza utenti (kernel): nessun flusso aperto, nessun tasto del piano */
+static void audio_stop(void)
+{
+    s_quit = true;
+    xSemaphoreTake(s_done, pdMS_TO_TICKS(500));
+    s_task = NULL;
+    A.ok = false;
+    i2s_channel_disable(A.tx);
+    i2s_del_channel(A.tx);
+    A.tx = NULL;
+    portENTER_CRITICAL(&A.lock);
+    A.open = false;
+    int16_t *r = A.ring;
+    A.ring = NULL;
+    portEXIT_CRITICAL(&A.lock);
+    heap_caps_free(r);
 }
 
 void audio_set_mute(bool mute)
@@ -324,4 +404,9 @@ void audio_tone_on(float freq)
 void audio_tone_off(void)
 {
     A.held = false;
+}
+
+bool audio_running(void)
+{
+    return k_running(&s_svc);
 }

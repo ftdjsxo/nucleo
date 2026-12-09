@@ -21,7 +21,7 @@
 #define RL_PRIO_AUDIO       21
 #define RL_PRIO_MAIN        20
 #define RL_PRIO_INPUT       19
-#define RL_PRIO_RENDER      18
+#define RL_PRIO_RENDER      20      /* il secondo disegnatore, sul core 0 (gfx.c): sopra tocco e lwIP, sotto l'audio */
 #define RL_PRIO_INTERACTIVE 16
 #define RL_PRIO_UTILITY     8
 #define RL_PRIO_BACKGROUND  2

@@ -5747,6 +5747,65 @@ index 0000000..724559d
 +}
 +
 +type_init(esp32_gpspi_register_types)
+diff --git a/hw/ssi/esp32_spi.c b/hw/ssi/esp32_spi.c
+index 65ca666..54fd1ff 100644
+--- a/hw/ssi/esp32_spi.c
++++ b/hw/ssi/esp32_spi.c
+@@ -198,8 +198,30 @@ static inline int bitlen_to_bytes(uint32_t val)
+  * 4 mode bits at the end of a 28-bit address phase, so the two phases share a
+  * byte. Round down: IDF adds cycles to compensate for input delay, which the
+  * flash does not see as data.
++ *
++ * At 80 MHz in QIO those extra cycles reach a whole byte (28 address bits and 7
++ * dummy cycles on 4 lines: 7 bytes, where a GD25Q32 reads 3 address bytes, the
++ * mode byte and 4 dummy cycles: 6), and every read came back one byte late: NVS
++ * and esp_partition_read saw shifted data. For the fast reads the count is now
++ * capped at what the flash itself consumes; the cycles beyond it are the board's
++ * delay, which the emulator doesn't have.
+  */
+-static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits, int addr_bytes)
++static int esp32_spi_flash_bits(uint32_t cmd)
++{
++    switch (cmd & 0xff) {
++    case 0x0B:              /* fast read: 8 dummy cycles */
++    case 0x3B:              /* dual output */
++    case 0x6B:              /* quad output */
++    case 0xBB:              /* dual I/O: mode byte */
++        return 24 + 8;
++    case 0xEB:              /* quad I/O: mode byte and 4 dummy cycles on 4 lines */
++        return 24 + 8 + 16;
++    default:
++        return -1;
++    }
++}
++
++static int esp32_spi_dummy_bytes(Esp32SpiState *s, uint32_t cmd, int addr_bits, int addr_bytes)
+ {
+     const int cycles = FIELD_EX32(s->user1_reg, SPI_USER1, DUMMY_CYCLELEN) + 1;
+     int lines = 1;
+@@ -209,7 +231,12 @@ static int esp32_spi_dummy_bytes(Esp32SpiState *s, int addr_bits, int addr_bytes
+     } else if (FIELD_EX32(s->ctrl_reg, SPI_CTRL, FREAD_DIO)) {
+         lines = 2;
+     }
+-    return MAX((addr_bits + cycles * lines) / 8 - addr_bytes, 0);
++    int n = MAX((addr_bits + cycles * lines) / 8 - addr_bytes, 0);
++    const int need = esp32_spi_flash_bits(cmd);
++    if (need > 0 && addr_bytes > 0) {
++        n = MIN(n, MAX(need / 8 - addr_bytes, 0));
++    }
++    return n;
+ }
+ 
+ static void maybe_encrypt_data(Esp32SpiState *s)
+@@ -311,7 +338,7 @@ static void esp32_spi_do_command(Esp32SpiState* s, uint32_t cmd_reg)
+         if (FIELD_EX32(s->user_reg, SPI_USER, DUMMY)) {
+             const int addr_bits = t.addr_bytes ?
+                 FIELD_EX32(s->user1_reg, SPI_USER1, ADDR_BITLEN) + 1 : 0;
+-            t.dummy_bytes = esp32_spi_dummy_bytes(s, addr_bits, t.addr_bytes);
++            t.dummy_bytes = esp32_spi_dummy_bytes(s, t.cmd, addr_bits, t.addr_bytes);
+         }
+         if (FIELD_EX32(s->user_reg, SPI_USER, MOSI)) {
+             t.data = &s->data_reg[0];
 diff --git a/hw/ssi/esp32s3_gpspi.c b/hw/ssi/esp32s3_gpspi.c
 new file mode 100644
 index 0000000..79c407d

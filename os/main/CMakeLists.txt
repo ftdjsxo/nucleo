@@ -4,9 +4,15 @@
 #   PSRAM: niente Video, Photos, Spotify, Sync). -D NUCLEO_LITE=1 da' la versione leggera anche
 #   sull'S3, per provarla nell'emulatore (con -D NUCLEO_GLASS_240=1 -D NUCLEO_NO_PIE=1).
 set(srcs "main.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
-         "autopilot.c" "vsync.c" "runloop.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c")
+         "autopilot.c" "vsync.c" "runloop.c" "kernel.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c"
+         "clock.c" "picker.c" "dtpage.c")
 if(IDF_TARGET STREQUAL "esp32")
-    list(APPEND srcs "lcd_ili9341.c")
+    list(APPEND srcs "lcd_ili9341.c" "wifiui.c" "kbd.c")
+    if(NUCLEO_NET)
+        # profilo Rete (kernel.h): Wi-Fi e telecomando Spotify, con la sua pagina di login
+        list(APPEND srcs "wifi.c" "sjson.c" "spotify_lite.c" "spotapp.c" "ssh.c" "term.c" "termapp.c" "font_mono.c")
+        set(embed "../web-lite/spotify.html")
+    endif()
     set(nucleo_lite TRUE)
 else()
     list(APPEND srcs "lcd.c" "pie.S")
@@ -24,10 +30,11 @@ endif()
 
 idf_component_register(
     SRCS ${srcs}
+    EMBED_FILES ${embed}
     INCLUDE_DIRS "."
     REQUIRES esp_driver_gpio esp_driver_ledc esp_driver_i2s esp_driver_sdmmc esp_driver_sdspi esp_driver_spi fatfs sdmmc vfs
              esp_driver_i2c esp_driver_tsens esp_adc esp_timer hal soc esp_hw_support esp_rom
-             esp_event esp_netif esp_wifi esp_eth esp_http_server nvs_flash esp_http_client esp-tls mbedtls json
+             esp_event esp_netif esp_wifi esp_eth esp_http_server nvs_flash esp_http_client esp-tls mbedtls json app_update
 )
 
 # Webapp della sincronizzazione: ogni file di os/web compresso con gzip e messo in flash,
@@ -77,7 +84,31 @@ endif()
 if(NUCLEO_SPOTIFY_MOCK)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SPOTIFY_MOCK="${NUCLEO_SPOTIFY_MOCK}")
 endif()
+# Profilo Rete (kernel.h): lo stesso Nucleo con la radio, nella seconda partizione
+if(NUCLEO_NET)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_NET=1)
+endif()
+# Prova del riavvio caldo: Nucleo si riavvia una volta da solo, senza toccare il pannello
+if(NUCLEO_WARM_TEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_WARM_TEST=1)
+endif()
 # Misura della RAM che chiede il Wi-Fi sulla versione leggera (prova, non per l'uso)
+# Prova del Terminale nell'emulatore: un server gia' in elenco, -D NUCLEO_SSH_TEST=10.0.2.2:2222:utente
+if(NUCLEO_SSH_TEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SSH_TEST="${NUCLEO_SSH_TEST}")
+endif()
+if(NUCLEO_STANDBY_TEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_STANDBY_TEST=1)
+endif()
+if(NUCLEO_STRIP32)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_STRIP32=1)
+endif()
+if(NUCLEO_BENCH_NOWIFI)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_BENCH_NOWIFI=1)
+endif()
+if(NUCLEO_BL_TEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_BL_TEST=1)
+endif()
 if(NUCLEO_WIFI_PROBE)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_WIFI_PROBE=1)
 endif()

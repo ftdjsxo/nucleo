@@ -9,16 +9,30 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "nucleo_cfg.h"
+
+#if NUCLEO_FULL
 #define SPOT_COVER 136              /* copertina quadrata, lato in pixel */
+#else
+/* ESP32: 32 KB nella IRAM libera del profilo Rete, a parole da 32 bit (spotify_lite.c) */
+#define SPOT_COVER 128
+#endif
 #define SPOT_DEVICES 8
-#define SPOT_PLAYLISTS 50           /* la prima voce e' "Liked Songs" */
 #define SPOT_THUMB 40               /* miniatura delle playlist */
+#if NUCLEO_FULL
+#define SPOT_PLAYLISTS 50           /* la prima voce e' "Liked Songs" */
+#define SPOT_IMAGE_URL 256          /* i mosaici (copertine 2x2) hanno indirizzi di quasi 200 caratteri */
+#else
+/* ESP32 senza PSRAM (spotify_lite.c): meno playlist e niente miniature */
+#define SPOT_PLAYLISTS 30
+#define SPOT_IMAGE_URL 1
+#endif
 
 typedef struct {
     char name[64];
     char owner[32];
     char uri[72];
-    char image[256];                /* i mosaici (copertine 2x2) hanno indirizzi di quasi 200 caratteri */
+    char image[SPOT_IMAGE_URL];
     int tracks;
 } spot_playlist_t;
 
@@ -75,6 +89,11 @@ typedef struct {
 void spot_playlists(spot_playlists_t *out);
 const uint16_t *spot_thumb(int i);              /* SPOT_THUMB x SPOT_THUMB, NULL se non ancora arrivata */
 void spot_want_thumbs(int lo, int hi);          /* righe visibili: le loro miniature per prime */
+
+#if !NUCLEO_FULL
+/* ESP32: dove aprire la pagina di login dal telefono ("http://192.168.1.23/"), false senza rete */
+bool spot_login_url(char *out, int n);
+#endif
 
 /* login dalla webapp */
 bool spot_login(const char *client_id, const char *refresh_token, const char *user, const char *product);

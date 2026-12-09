@@ -142,6 +142,7 @@ static void piano_open(void)
     for (int i = 0; i < 2; i++) {
         spring_init(&P.btn_s[i], 1, 0.35f, 0.6f);
     }
+    audio_acquire_async();          /* l'uscita audio si accende mentre l'app si apre (kernel.h) */
 }
 
 static void piano_close(void)
@@ -150,6 +151,7 @@ static void piano_close(void)
     P.env = 0;
     P.note = -1;
     audio_tone_off();
+    audio_release_async();
 }
 
 static void piano_frame(float now, float dt)

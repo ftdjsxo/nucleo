@@ -1,0 +1,3 @@
+# Profilo Rete nell'emulatore: QEMU non emula la radio dell'ESP32, la rete e' la scheda Ethernet
+# virtuale (open_eth) con la LAN di QEMU; la pagina Wi-Fi la mostra come una rete "emulatore"
+CONFIG_NUCLEO_NET_EMULATOR=y
