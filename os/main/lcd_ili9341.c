@@ -369,9 +369,12 @@ void lcd_sleep(bool on)
         lcd_cmd(0x10, NULL, 0);
         vTaskDelay(pdMS_TO_TICKS(6));
     } else {
+        /* dopo lo sleep out il pannello rifa' le tensioni e l'autodiagnosi: fino a 120 ms in cui
+           puo' mostrare bianco. Si accende l'immagine dopo, e la luce dopo ancora (main.c) */
         lcd_cmd(0x11, NULL, 0);
-        vTaskDelay(pdMS_TO_TICKS(6));       /* 5 ms dopo lo sleep out prima del comando successivo */
+        vTaskDelay(pdMS_TO_TICKS(120));
         lcd_cmd(0x29, NULL, 0);
+        vTaskDelay(pdMS_TO_TICKS(20));      /* un refresh con l'immagine prima della luce */
     }
 }
 

@@ -157,6 +157,7 @@ static struct {
     bool boot_was_down;
     int standby;            /* 0 acceso, 1 la luce si spegne, 2 pronto per lo standby (main.c) */
     bool woke;
+    float woke_t;           /* risveglio: la nuvola riparte poco dopo, a frame regolari */
     spring_t sync_p, dt_p;
     int app_tile;
     spring_t app_p;         /* 0 = nel suo tile, 1 = a schermo intero */
@@ -1943,18 +1944,27 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     if (U.woke) {
         U.woke = false;
         U.last_touch = now;
+        U.woke_t = now;
+    }
+    if (U.woke_t > 0 && now - U.woke_t > 0.35f) {
+        U.woke_t = 0;
+        lock_motion(true);
     }
     if (t->down) {
         U.last_touch = now;
         if (U.standby == 1) {
             U.standby = 0;          /* toccato mentre la luce si spegneva: resta acceso */
+            lock_motion(true);
         }
     }
     const bool boot_down = board_boot_pressed();
     if (boot_down && !U.boot_was_down) {
         lock_now();
 #if NUCLEO_BOARD_ILI9341
-        U.standby = U.standby ? U.standby : 1;      /* come il tasto di accensione: blocca e spegne */
+        if (!U.standby) {
+            U.standby = 1;          /* come il tasto di accensione: blocca e spegne */
+            lock_motion(false);
+        }
 #endif
     }
     U.boot_was_down = boot_down;
@@ -1962,6 +1972,7 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     /* qualche secondo sulla schermata di blocco senza tocchi: si spegne davvero (main.c, standby) */
     if (!U.standby && lock_covers() && now - U.last_touch > STANDBY_S) {
         U.standby = 1;
+        lock_motion(false);         /* la nuvola rallenta mentre la luce si spegne */
     }
 #endif
     if (!lock_active() && lock_autolock_s() > 0 && now - U.last_touch > lock_autolock_s() &&

@@ -49,6 +49,8 @@ static struct {
     uint16_t order[NP];
     float depth[NP];
     float ry, rx, spin;             /* rotazione, velocita' del giro dato con il dito */
+    float ot;                       /* orologio della nuvola: si ferma con lo standby, l'ora vera no */
+    spring_t motion;                /* 1 la nuvola si muove, 0 ferma (standby) */
     spring_t pin_p;                 /* 0 nuvola grande e orologio, 1 nuvola piccola e tastierino */
     spring_t lift;                  /* contenuto sollevato dal dito (px) */
     spring_t pulse;                 /* battito a ogni cifra */
@@ -192,6 +194,7 @@ void lock_init(void)
     spring_init(&L.pulse, 0, 0.18f, 0.45f);
     spring_init(&L.shake, 0, 0.22f, 0.18f);
     spring_init(&L.explode, 0, 0.5f, 1.0f);
+    spring_init(&L.motion, 1, 0.45f, 1.0f);
     spring_init(&L.overlay, 0, 0.38f, 0.9f);
     for (int i = 0; i < 12; i++) {
         spring_init(&L.key_s[i], 1, 0.3f, 0.6f);
@@ -340,10 +343,14 @@ void lock_frame(float now, float dt)
     if (L.state == L_UNLOCKED) {
         return;
     }
-    /* la nuvola gira piano; il giro dato con il dito rallenta come una trottola */
-    L.ry += (0.45f + L.spin) * dt;
+    /* la nuvola gira piano; il giro dato con il dito rallenta come una trottola. Tutto col suo
+       orologio, moltiplicato per il moto: si ferma piano prima dello standby e riparte piano dopo */
+    spring_step(&L.motion, dt);
+    const float mdt = dt * L.motion.x;
+    L.ot += mdt;
+    L.ry += (0.45f + L.spin) * mdt;
     L.spin *= expf(-dt * 1.6f);
-    L.rx = 0.38f + 0.06f * fsin(now * 0.7f);
+    L.rx = 0.38f + 0.06f * fsin(L.ot * 0.7f);
     spring_step(&L.pin_p, dt);
     if (L.g != G_LIFT) {
         spring_step(&L.lift, dt);
@@ -376,7 +383,7 @@ static void draw_cloud(float cx, float cy, float rad, float alpha)
     const float cxr = fcos(L.rx), sxr = fsin(L.rx), cyr = fcos(L.ry), syr = fsin(L.ry);
     const float ex = L.explode.x, burst = 1 + 5.5f * ex * ex;
     const float pulse = L.pulse.x;
-    const float t = L.now;
+    const float t = L.ot;
     const float red = clampf((L.red_until - L.now) / 0.7f, 0, 1);
     const uint16_t acc = ui_accent();
     const float k = rad / 70.0f;    /* misura dei punti con la nuvola */
@@ -724,4 +731,9 @@ void lock_touch(int phase, float x, float y, float vx, float vy)
         break;
     }
     L.g = G_NONE;
+}
+
+void lock_motion(bool on)
+{
+    spring_to(&L.motion, on ? 1.0f : 0.0f);
 }

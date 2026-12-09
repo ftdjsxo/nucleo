@@ -26,4 +26,6 @@ void lock_setup(void);              /* imposta, cambia o togli il codice (tastie
 int lock_autolock_s(void);          /* 0 = mai */
 void lock_cycle_autolock(void);     /* mai -> 30 s -> 1 min -> 5 min -> mai */
 void lock_set_test_pin(const char *pin);
+/* la nuvola si ferma (prima dello standby) e riparte (dopo, a sistema pronto) */
+void lock_motion(bool on);
 void lock_skip(void);               /* dopo un cambio di profilo (kernel.h): la shell era gia' sbloccata */    /* solo per il copione del benchmark (in RAM) */
