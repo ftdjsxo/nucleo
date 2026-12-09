@@ -236,9 +236,56 @@ static void set_config(void);
 
 #if CONFIG_NUCLEO_NET_EMULATOR
 
+/*
+ * La radio vera costa piu' RAM dell'adattatore Ethernet di QEMU. Misurato sulla scheda: accenderla
+ * toglie REAL_RADIO_KB di RAM interna (stack di rete e interfaccia sono gia' creati all'avvio).
+ * L'emulatore occupa la differenza con blocchi della forma del driver Wi-Fi (pila del suo task,
+ * buffer di ricezione statici, il resto a pezzi da 1 KB) e li libera quando il kernel spegne il
+ * servizio: la RAM libera e la frammentazione seguono quelle della scheda.
+ */
+#define REAL_RADIO_KB   22
+#define BALLAST_MAX     32
+/* Sulla scheda il driver Wi-Fi ha anche variabili statiche, presenti dall'avvio anche a radio spenta
+   (DRAM statica 141,5 KB contro 123,7 dell'emulatore): a riposo la scheda ha ~11 KB liberi in meno */
+#define BOARD_STATIC_KB 11
+static void *s_ballast[BALLAST_MAX];
+static int s_nballast;
+
+static size_t ram_free(void)
+{
+    return heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
+static void ballast_take(size_t eth_cost)
+{
+    static const int SHAPE[] = { 3584 + 360, 1600, 1600, 1600, 1600 };     /* task Wi-Fi, 4 RX statici */
+    int need = REAL_RADIO_KB * 1024 - (int) eth_cost;
+    for (size_t i = 0; need > 0 && s_nballast < BALLAST_MAX; i++) {
+        const int want = i < sizeof(SHAPE) / sizeof(SHAPE[0]) ? SHAPE[i] : 1024;
+        const int n = want < need ? want : need;
+        void *p = heap_caps_malloc(n, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        if (!p) {
+            break;                  /* come la radio vera: con questa RAM non sarebbe partita del tutto */
+        }
+        s_ballast[s_nballast++] = p;
+        need -= n;
+    }
+    ESP_LOGI(TAG, "emulatore: radio come sulla scheda (Ethernet %u KB + %d KB di zavorra%s)",
+             (unsigned) (eth_cost / 1024), (REAL_RADIO_KB * 1024 - (int) eth_cost - (need > 0 ? need : 0)) / 1024,
+             need > 0 ? ", RAM finita" : "");
+}
+
+static void ballast_drop(void)
+{
+    while (s_nballast > 0) {
+        heap_caps_free(s_ballast[--s_nballast]);
+    }
+}
+
 static bool radio_start(void)
 {
     base_init();
+    const size_t before = ram_free();
     esp_netif_config_t cfg = ESP_NETIF_DEFAULT_ETH();
     N.netif = esp_netif_new(&cfg);
     eth_mac_config_t mac_cfg = ETH_MAC_DEFAULT_CONFIG();
@@ -254,12 +301,15 @@ static bool radio_start(void)
     N.glue = esp_eth_new_netif_glue(N.eth);
     esp_netif_attach(N.netif, N.glue);
     esp_eth_start(N.eth);
+    const size_t after = ram_free();
+    ballast_take(before > after ? before - after : 0);
     publish(WIFI_IDLE, NULL);
     return true;
 }
 
 static void radio_stop(void)
 {
+    ballast_drop();
     if (N.eth) {
         esp_eth_stop(N.eth);
         esp_eth_del_netif_glue(N.glue);
@@ -673,6 +723,12 @@ static void wifi_set_from_build(void)
 void wifi_init(void)
 {
     N.q = xQueueCreate(6, sizeof(op_t));
+#if CONFIG_NUCLEO_NET_EMULATOR
+    /* come la parte statica del driver Wi-Fi della scheda: presa all'avvio e mai resa */
+    if (heap_caps_malloc(BOARD_STATIC_KB * 1024, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL)) {
+        ESP_LOGI(TAG, "emulatore: %d KB fissi come le variabili statiche del Wi-Fi della scheda", BOARD_STATIC_KB);
+    }
+#endif
     /*
      * Stack TCP/IP, ciclo degli eventi e interfaccia restano per sempre (esp-netif non li smonta):
      * creati qui, all'avvio, stanno in fondo alla RAM. Creati alla prima accensione della radio
