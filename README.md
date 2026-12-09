@@ -84,13 +84,54 @@ The emulator is optimistic about memory: PSRAM, flash and cache misses cost noth
 
 ## ESP32 + ILI9341 (light version)
 
-Nucleo also runs on a classic **ESP32** (WROOM-32, 4 MB flash, no PSRAM) with a common **2.4"/2.8"/3.2" ILI9341 240 × 320 SPI module** (XPT2046 resistive touch, microSD slot). It has the same shell, springs and dot matrix, laid out for 240 × 320.
-- **Included:** lock screen, 3D, Water, Piano, Music, Files, Glyph, Timer, System and Settings.
-- **Left out:** Video, Photos, Spotify and Sync. They need PSRAM. Linking Wi-Fi alone costs 20 KB of static RAM, and switching it on fails with the shell running (measured on the board).
+Nucleo also runs on a classic **ESP32** (WROOM-32, 4 MB flash, no PSRAM) with a common **2.4"/2.8"/3.2" ILI9341 240 × 320 SPI module** (XPT2046 resistive touch, microSD slot). It has the same shell, springs and dot matrix, laid out for 240 × 320. Tested on an HW-394 DevKit (30 pins) with a LAFVIN 3.2" module (the lcdwiki MSP3218 board).
+
+Without PSRAM the internal RAM can't hold the graphics and the radio together. So the firmware comes as two **profiles**, two images in the two OTA slots of the flash. Nucleo switches between them by itself with a warm restart: under a second, the screen stays lit and the open app comes back.
+- **Grafica** (no radio): lock screen, 3D, Water, Piano, Music, Files, Glyph, Timer, System and Settings.
+- **Rete** (Wi-Fi): Settings › Wi-Fi, the Spotify remote and the SSH Terminal, plus Glyph, Timer, System and Settings.
+- **Left out:** Video, Photos and Sync, which need PSRAM. A Bluetooth keyboard doesn't fit either: Classic Bluetooth alone overflows the static RAM by 22 KB.
+
+### Flashing it, step by step
+
+1. **Tools (macOS):** ESP-IDF v5.5 in `~/esp/esp-idf` (or `$IDF_PATH`), then `tools/setup.sh` for the rest. A USB cable that carries data.
+2. **Wiring:** with the board unplugged, connect the module as in the table below. `tools/esp32.sh pins` prints it too. Keep the wires short, under 10 cm.
+3. **Orientation:** the board build assumes the display is mounted upside down, as on the test bench (`CONFIG_NUCLEO_LCD_ROTATE_180=y` in `os/sdkconfig.esp32.board`). If yours is the right way up, set it to `n`.
+4. **Flash:** plug the ESP32 in and run:
+   ```bash
+   tools/esp32.sh flash                       # the first /dev/cu.usbserial-*
+   tools/esp32.sh flash /dev/cu.usbserial-210 # or a given port
+   ```
+   It builds both profiles and writes the bootloader, the partition table, Grafica (0x20000) and Rete (0x200000).
+   - It overwrites the board's firmware. To keep a copy, first run `. tools/idfenv.sh && python -m esptool --chip esp32 -p PORT read_flash 0 0x400000 backup.bin`; `tools/esp32.sh restore backup.bin` writes it back.
+   - If writing fails with serial noise, slow it down: `ESPBAUD=115200 tools/esp32.sh flash`.
+5. **Check it:** `tools/esp32.sh log` restarts the board and shows 20 s of console. You should see `ILI9341 240x320, SPI 80 MHz`, `T_IRQ (GPIO32) a riposo: alto` and, every second, a line with `fps 60`.
+
+### First boot
+
+- **Unlock:** swipe up on the lock screen. Settings › Passcode adds a 4-digit code.
+- **Wi-Fi:** open Settings › Wi-Fi (the board moves to the Rete profile), pick the network and type the password on the on-screen keyboard. The network and its WPA2 key stay in the board's NVS.
+- **Spotify:** open Spotify. The board shows an address; open it on a phone or computer on the same network and follow the page.
+  - Create an app at developer.spotify.com/dashboard and add `http://127.0.0.1:8080/` as its Redirect URI.
+  - Paste the Client ID, log in, then paste back the address you land on.
+  - The board is a remote for the devices where Spotify plays. Playback commands need Spotify Premium, a rule of the Web API.
+- **Terminal:** tap "+ New server" and fill in host, port and user.
+  - The first time, the server's key fingerprint shows up. Compare it with the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`) and accept.
+  - Log in with the password. With "Save key on server" on, the board installs its own key in `~/.ssh/authorized_keys`, and later logins need no password.
+  - The server needs an ECDSA or RSA host key; OpenSSH has both by default.
+- **Date and time:** Settings › Date & Time. The board has no clock battery: after a power cut the time starts again from the last one saved, every 10 minutes.
+- **Standby:** a few seconds on the lock screen, or the BOOT button, turn the screen off and put the ESP32 in light sleep. A touch or BOOT wakes it.
+
+### If something is off
+
+- **White screen:** check SDO, CS and VCC. In the log, `0Ah` should read `9c…`.
+- **Image dirty or shifted:** use shorter wires, or set Clock SPI to 40 in `idf.py -B os/build-esp32-board menuconfig` › Nucleo. Full-screen animations then run at about 30 fps.
+- **Touch mirrored or rotated:** in the same menu, `NUCLEO_TP_INVERT_X`, `NUCLEO_TP_INVERT_Y` and `NUCLEO_TP_SWAP_XY`.
+- **Wi-Fi doesn't connect:** WPA3-only networks aren't supported. The Rete profile speaks WPA2; mixed WPA2/WPA3 routers are fine.
 
 ```bash
 tools/esp32.sh pins            # how to wire the module
-tools/esp32.sh flash           # build and flash (first /dev/cu.usbserial-*)
+tools/esp32.sh flash           # build and flash both profiles (first /dev/cu.usbserial-*)
+tools/esp32.sh log             # restart the board and show its console
 tools/esp32.sh bench           # scripted benchmark on the board: per-scene table in run/esp32-bench.txt
 tools/esp32.sh emu             # the same firmware in the emulator (esp32-ili9341 machine, below)
 ```
@@ -103,10 +144,10 @@ tools/esp32.sh emu             # the same firmware in the emulator (esp32-ili934
 | CS | GPIO27 | | T_CS | GPIO25 |
 | DC | GPIO26 | | SD_CS | GPIO4 |
 | RESET | GPIO33 | | audio (PDM, optional) | GPIO22 |
-| LED | GPIO21 (PWM) | | T_IRQ | GPIO32 (unused) |
+| LED | GPIO21 (PWM) | | T_IRQ | GPIO32 (wakes from standby) |
 | VCC | VIN (5 V, J1 open) | | GND | GND |
 
-SCK and SDI must stay on GPIO18 and GPIO23, the native VSPI pins: only there does the SPI bus reach 80 MHz. SDO lets Nucleo read the panel's scan line, so frames go out ahead of or behind the beam, never across it. Without it, Nucleo paces frames from a timer. The touch shares its bus with the microSD, not with the display, which keeps VSPI to itself. With J1 open the module has its own 3.3 V regulator, so VCC goes to the board's 5 V. Pins, SPI clock (80 or 40 MHz), refresh (59.3 or 61 Hz) and touch orientation are in `menuconfig` › Nucleo; on this module LED goes through 1 kΩ to the base of a transistor, so a GPIO can dim it. The card's DO has no pull-up on the module, so SD_MISO needs a pin with an internal pull-up (not 34–39).
+SCK and SDI must stay on GPIO18 and GPIO23, the native VSPI pins: only there does the SPI bus reach 80 MHz. SDO lets Nucleo read the panel's scan line, so frames go out ahead of or behind the beam, never across it. Without it, Nucleo paces frames from a timer. The touch shares its bus with the microSD, not with the display, which keeps VSPI to itself. With J1 open the module has its own 3.3 V regulator, so VCC goes to the board's 5 V. Pins, SPI clock (80 or 40 MHz) and touch orientation are in `menuconfig` › Nucleo; on this module LED goes through 1 kΩ to the base of a transistor, so a GPIO can dim it. The card's DO has no pull-up on the module, so SD_MISO needs a pin with an internal pull-up (not 34–39). The microSD pins are on the 4-pin J4 header, which some modules ship without pins soldered.
 
 **Measured on a real ESP32-D0WD-V3** at 240 MHz, SPI at 80 MHz, without a panel attached (timing from the timer):
 - **0 lost frames in every benchmark scene except Water.** Water loses 15 frames over 4.5 s of waves, about 56 fps, because its frames are full-screen and the photo is read from flash.
@@ -121,7 +162,7 @@ The module found three things the emulator couldn't:
 - **The frame rate divider must stay at 1.** With the oscillator halved (B1h 01 ..), the controller reports display on, sleep out and booster OK, but the glass stays white. Nucleo now runs the full oscillator.
 - **The panel's oscillator is 16% fast.** It refreshed at 71 Hz instead of 61, where a full screen (15.4 ms of bus at 80 MHz) no longer fits in a refresh. At boot Nucleo measures the real rate and lengthens the vertical blanking (B5h) to bring it to 60 Hz. The longer blanking also leaves more time to write without tearing.
 
-The backlight dims through GPIO21, which drives a transistor on the module. The brightness slider stops at 20%, about 4% of the light, so the screen can't be turned off by mistake. The emulated panel now answers register reads (0Ah, 0Bh, 0Ch, 0Dh, 0Fh, D3h) as this module does. It doesn't model the bit slip or the halved oscillator yet.
+The backlight dims through GPIO21, which drives a transistor on the module. The brightness slider stops at 20%, about 4% of the light, so the screen can't be turned off by mistake. The PWM runs at 300 kHz: at 20 kHz the steps in the LED current disturbed the module's supply, and the 80 MHz writes lost bits below 100% brightness (31 strips out of 80 corrupted at 50%, measured by reading the panel memory back; none at 300 kHz). The emulated panel now answers register reads (0Ah, 0Bh, 0Ch, 0Dh, 0Fh, D3h) as this module does. It doesn't model the bit slip or the halved oscillator yet.
 
 ### The ESP32 + ILI9341 emulator
 
@@ -177,7 +218,7 @@ The demo build (`-D NUCLEO_DEMO=1`) follows a fixed script in `os/main/autopilot
 
 ## Status and known limits
 
-- **Wi-Fi on the real board:** the code (own access point, or the home network saved from the web app) compiles, but it has not been run on hardware yet. Free internal RAM with the radio on is tight (85 KB of static DRAM left).
+- **Wi-Fi on the real ESP32-S3 board:** the code (own access point, or the home network saved from the web app) compiles, but it has not been run on that hardware yet. On the ESP32 + ILI9341 board Wi-Fi, Spotify and the SSH terminal run (Rete profile). Free internal RAM with the radio on is tight (85 KB of static DRAM left).
 - **Bluetooth audio:** not possible. The ESP32-S3 has no Bluetooth Classic (A2DP) and no LE Audio. The Spotify app sends playback to another device instead.
 - **Nucleo as a Spotify speaker (cspot):** paused. Since late 2025 Spotify refuses audio keys to unofficial receivers for most accounts.
 

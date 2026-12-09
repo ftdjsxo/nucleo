@@ -438,14 +438,73 @@ ricompila.
 
 Nucleo gira anche su un **ESP32** classico (WROOM-32, 4 MB di flash, niente PSRAM) con un comune
 **modulo ILI9341 240 × 320 SPI da 2,4"/2,8"/3,2"** (touch resistivo XPT2046, slot microSD). Shell, molle
-e matrice di punti sono gli stessi, disposti per 240 × 320.
-- **Ci sono:** schermata di blocco, 3D, Water, Piano, Music, Files, Glyph, Timer, System e Settings.
-- **Restano fuori:** Video, Photos, Spotify e Sync. Vogliono la PSRAM. Solo includere il Wi-Fi costa 20 KB di RAM
-  statica, e accenderlo con la shell in funzione fallisce (misurato sulla scheda).
+e matrice di punti sono gli stessi, disposti per 240 × 320. Provato su un DevKit HW-394 (30 pin) con un
+modulo LAFVIN da 3,2" (la scheda lcdwiki MSP3218).
+
+Senza PSRAM la RAM interna non regge grafica e radio insieme. Per questo il firmware è fatto di due
+**profili**, due immagini nei due slot OTA della flash. Nucleo passa dall'uno all'altro da solo con un
+riavvio a caldo: meno di un secondo, lo schermo resta acceso e l'app aperta ritorna.
+- **Grafica** (senza radio): schermata di blocco, 3D, Water, Piano, Music, Files, Glyph, Timer, System e Settings.
+- **Rete** (Wi-Fi): Impostazioni › Wi-Fi, il telecomando Spotify e il Terminale SSH, più Glyph, Timer, System e Settings.
+- **Restano fuori:** Video, Photos e Sync, che vogliono la PSRAM. Non ci sta nemmeno una tastiera Bluetooth:
+  il solo Bluetooth Classic sfora la RAM statica di 22 KB.
+
+### Caricarlo, passo per passo
+
+1. **Strumenti (macOS):** ESP-IDF v5.5 in `~/esp/esp-idf` (o `$IDF_PATH`), poi `tools/setup.sh` per il resto.
+   Un cavo USB che porti i dati.
+2. **Collegamenti:** a scheda staccata, collega il modulo come nella tabella qui sotto. Li stampa anche
+   `tools/esp32.sh pins`. Fili corti, sotto i 10 cm.
+3. **Verso del display:** la build per la scheda presume il display montato capovolto, come sul banco di prova
+   (`CONFIG_NUCLEO_LCD_ROTATE_180=y` in `os/sdkconfig.esp32.board`). Se il tuo è dritto, mettila a `n`.
+4. **Caricamento:** collega l'ESP32 e lancia:
+   ```bash
+   tools/esp32.sh flash                       # la prima /dev/cu.usbserial-*
+   tools/esp32.sh flash /dev/cu.usbserial-210 # o una porta precisa
+   ```
+   Compila i due profili e scrive bootloader, tabella delle partizioni, Grafica (0x20000) e Rete (0x200000).
+   - Sovrascrive il firmware della scheda. Per tenerne una copia, prima:
+     `. tools/idfenv.sh && python -m esptool --chip esp32 -p PORTA read_flash 0 0x400000 backup.bin`;
+     `tools/esp32.sh restore backup.bin` la riscrive.
+   - Se la scrittura fallisce per disturbi sulla seriale, rallentala: `ESPBAUD=115200 tools/esp32.sh flash`.
+5. **Verifica:** `tools/esp32.sh log` riavvia la scheda e mostra 20 s di console. Devono comparire
+   `ILI9341 240x320, SPI 80 MHz`, `T_IRQ (GPIO32) a riposo: alto` e, ogni secondo, una riga con `fps 60`.
+
+### Il primo avvio
+
+- **Sblocco:** scorri verso l'alto sulla schermata di blocco. Impostazioni › Passcode aggiunge un codice di 4 cifre.
+- **Wi-Fi:** apri Impostazioni › Wi-Fi (la scheda passa al profilo Rete), scegli la rete e scrivi la password
+  sulla tastiera a schermo. La rete e la sua chiave WPA2 restano nella NVS della scheda.
+- **Spotify:** apri Spotify. La scheda mostra un indirizzo: aprilo da un telefono o un computer sulla stessa
+  rete e segui la pagina.
+  - Crea un'app su developer.spotify.com/dashboard e aggiungi `http://127.0.0.1:8080/` come Redirect URI.
+  - Incolla il Client ID, fai il login e reincolla l'indirizzo su cui arrivi.
+  - La scheda è un telecomando per i dispositivi dove Spotify suona. I comandi di riproduzione vogliono
+    Spotify Premium, una regola della Web API.
+- **Terminale:** tocca "+ New server" e inserisci host, porta e utente.
+  - La prima volta compare l'impronta della chiave del server. Confrontala con quella del server
+    (`ssh-keygen -lf /etc/ssh/ssh_host_ecdsa_key.pub`) e accetta.
+  - Entra con la password. Con "Save key on server" acceso la scheda installa la sua chiave in
+    `~/.ssh/authorized_keys`, e dalla volta dopo la password non serve più.
+  - Il server deve avere una chiave host ECDSA o RSA; OpenSSH le ha tutte e due di serie.
+- **Data e ora:** Impostazioni › Date & Time. La scheda non ha la batteria dell'orologio: dopo che manca la
+  corrente l'ora riparte dall'ultima salvata, ogni 10 minuti.
+- **Standby:** qualche secondo sulla schermata di blocco, o il pulsante BOOT, spengono lo schermo e mettono
+  l'ESP32 in light sleep. Un tocco o BOOT lo svegliano.
+
+### Se qualcosa non va
+
+- **Schermo bianco:** controlla SDO, CS e VCC. Nel log `0Ah` deve valere `9c…`.
+- **Immagine sporca o spostata:** fili più corti, oppure Clock SPI a 40 in
+  `idf.py -B os/build-esp32-board menuconfig` › Nucleo. Le animazioni a schermo intero vanno allora a circa 30 fps.
+- **Touch specchiato o girato:** nello stesso menu, `NUCLEO_TP_INVERT_X`, `NUCLEO_TP_INVERT_Y` e `NUCLEO_TP_SWAP_XY`.
+- **Il Wi-Fi non si collega:** le reti solo WPA3 non sono supportate. Il profilo Rete parla WPA2; i router
+  misti WPA2/WPA3 vanno bene.
 
 ```bash
 tools/esp32.sh pins            # come collegare il modulo
-tools/esp32.sh flash           # compila e carica (la prima /dev/cu.usbserial-*)
+tools/esp32.sh flash           # compila e carica i due profili (la prima /dev/cu.usbserial-*)
+tools/esp32.sh log             # riavvia la scheda e mostra la console
 tools/esp32.sh bench           # benchmark a copione sulla scheda: tabella per scena in run/esp32-bench.txt
 tools/esp32.sh emu             # lo stesso firmware nell'emulatore (macchina esp32-ili9341, sotto)
 tools/esp32.sh restore FILE    # riscrive un'immagine intera della flash (per tornare al firmware di prima)
@@ -456,14 +515,15 @@ Collegamenti:
   va alla base di un transistor tramite 1 kΩ), VCC → VIN (5 V: con J1 aperto il modulo ha il suo
   regolatore a 3,3 V).
 - **Touch e microSD**, sullo stesso bus: CLK → 14, DIN/MOSI → 13, DO/MISO → 16, T_CS → 25, SD_CS → 4.
-  Il DO della scheda non ha pull-up sul modulo: serve un pin col pull-up interno (non 34-39).
-  T_IRQ → 32, non usato. Il display ha il VSPI tutto per sé.
+  Il DO della scheda non ha pull-up sul modulo: serve un pin col pull-up interno (non 34-39). I pin della
+  microSD sono sul connettore a 4 poli J4, che su alcuni moduli arriva senza pin saldati.
+  T_IRQ → 32: sveglia la scheda dallo standby. Il display ha il VSPI tutto per sé.
 - **Audio PDM (facoltativo):** 22.
 
 SCK e SDI devono stare su 18 e 23, i pin IOMUX del VSPI: solo lì l'SPI arriva a 80 MHz. Con l'SDO
 collegato Nucleo legge la riga di scansione del pannello e scrive davanti o dietro al fascio, mai
-attraverso. Senza, va al ritmo del timer. Pin, clock SPI (80 o 40 MHz), refresh (59,3 o 61 Hz) e
-orientamento del touch sono in `menuconfig` › Nucleo; lì c'è anche il pin della retroilluminazione.
+attraverso. Senza, va al ritmo del timer. Pin, clock SPI (80 o 40 MHz) e orientamento del touch sono in
+`menuconfig` › Nucleo; lì c'è anche il pin della retroilluminazione.
 
 **Misurato su un ESP32-D0WD-V3 vero** a 240 MHz, SPI a 80 MHz, senza pannello collegato (ritmo dal timer):
 - **0 frame persi in tutte le scene del benchmark tranne Water.** Water ne perde 15 in 4,5 s di onde
@@ -493,7 +553,9 @@ Il modulo ha scoperto tre cose che l'emulatore non poteva mostrare:
   scrivere senza strappi.
 
 La retroilluminazione si regola dal GPIO21, che sul modulo comanda un transistor. Lo slider della luminosità si
-ferma al 20%, circa il 4% della luce, così lo schermo non si spegne per sbaglio. Il pannello emulato ora risponde
+ferma al 20%, circa il 4% della luce, così lo schermo non si spegne per sbaglio. Il PWM va a 300 kHz: a 20 kHz i gradini
+della corrente del LED disturbavano l'alimentazione del modulo, e sotto il 100% la scrittura a 80 MHz perdeva bit
+(31 strisce su 80 rovinate al 50%, misurato rileggendo la memoria del pannello; nessuna a 300 kHz). Il pannello emulato ora risponde
 alle letture dei registri (0Ah, 0Bh, 0Ch, 0Dh, 0Fh, D3h) come questo modulo. Non modella ancora lo sfasamento di un
 bit né l'oscillatore dimezzato.
 

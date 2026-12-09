@@ -1,6 +1,7 @@
 #!/bin/bash
 # Nucleo su ESP32 (WROOM-32, 4 MB, senza PSRAM) con un modulo display ILI9341 240x320 SPI e
-# touch resistivo XPT2046: la versione leggera (niente Video, Photos, Spotify, Sync).
+# touch resistivo XPT2046: la versione leggera, in due profili (Grafica e Rete: Wi-Fi, Spotify, Terminale;
+# niente Video, Photos, Sync). Guida passo passo nel README, sezione ESP32 + ILI9341.
 #
 #   tools/esp32.sh pins                    come collegare il modulo
 #   tools/esp32.sh build                   compila per la scheda (os/build-esp32-board; l'emulatore usa os/build-esp32)
@@ -75,7 +76,7 @@ Modulo ILI9341 (2,4"/2,8"/3,2" SPI con touch)  ->  ESP32 DevKit (WROOM-32)
   GND    -> GND           T_CS   -> GPIO25         SD_MOSI -> GPIO13
   CS     -> GPIO27        T_DIN  -> GPIO13         SD_MISO -> GPIO16
   RESET  -> GPIO33        T_DO   -> GPIO16         SD_CS   -> GPIO4
-  DC     -> GPIO26        T_IRQ  -> GPIO32 (non usato)
+  DC     -> GPIO26        T_IRQ  -> GPIO32 (sveglia dallo standby)
   SDI    -> GPIO23        Audio (facoltativo): GPIO22 -> buzzer passivo con transistor,
   SCK    -> GPIO18          o filtro RC (1 kOhm + 10 nF) e amplificatore
   LED    -> GPIO21 (PWM: sul modulo va alla base di un transistor tramite 1 kOhm)
