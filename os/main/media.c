@@ -44,7 +44,11 @@ static const char *TAG = "media";
 #define OUT_BYTES   (1152 * 2 * 2)
 #define MP3_BUF     4096
 #endif
-#define HIST        256             /* bande dei blocchi in coda: ~6 s di musica */
+#if NUCLEO_FULL
+#define HIST        256             /* bande dei blocchi in coda: ~6 s di musica (anello audio di 2 s) */
+#else
+#define HIST        64              /* ~1,7 s: l'anello audio e' di 93 ms (6 KB -> 1,5 KB di RAM interna) */
+#endif
 #define PRIO_MEDIA  10
 
 /* ---------------------------------------------------------------- testo */
@@ -449,6 +453,29 @@ static void mp3_close(asrc_t *a)
     free(s);
 }
 
+/* Il primo frame alloca lo stato del decoder: lo si decodifica subito e si torna all'inizio del brano */
+static esp_audio_err_t mp3_prime(mp3src_t *s)
+{
+    esp_audio_err_t e = ESP_AUDIO_ERR_FAIL;
+    for (int tries = 0; tries < 8 && mp3_refill(s); tries++) {
+        mp3hdr_t h;
+        const int i = mp3_sync(s->in, (int) s->in_len, (int) s->in_pos, &h);
+        if (i < 0 || (uint32_t) i + h.len > s->in_len) {
+            s->in_pos = s->in_len > 3 ? s->in_len - 3 : s->in_len;
+            continue;
+        }
+        esp_audio_dec_in_raw_t raw = { .buffer = s->in + i, .len = (uint32_t) h.len };
+        esp_audio_dec_out_frame_t out = { .buffer = s->out, .len = s->out_len };
+        e = esp_audio_dec_process(s->dec, &raw, &out);
+        break;
+    }
+    s->tried = true;
+    s->in_len = s->in_pos = 0;
+    s->file_pos = s->mi.start;
+    lseek(s->fd, s->file_pos, SEEK_SET);
+    return e;
+}
+
 static asrc_t *mp3_open(const char *path)
 {
     mp3src_t *s = calloc(1, sizeof(*s));
@@ -480,6 +507,17 @@ static asrc_t *mp3_open(const char *path)
                          .close = mp3_close };
     s->file_pos = s->mi.start;
     lseek(s->fd, s->file_pos, SEEK_SET);
+    /* il decoder si prepara adesso, prima di uscita audio e buffer del lettore (claim_audio): i suoi
+       29 KB contigui si prendono per primi, finche' la RAM non e' ancora divisa in pezzi */
+    const size_t room = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const esp_audio_err_t pe = mp3_prime(s);
+    if (pe == ESP_AUDIO_ERR_MEM_LACK || (pe != ESP_AUDIO_ERR_OK && room < MP3_DEC_RAM)) {
+        ESP_LOGW(TAG, "decoder senza RAM: servono %u KB contigui, il blocco piu' grande e' %u KB",
+                 (unsigned) (MP3_DEC_RAM / 1024), (unsigned) (room / 1024));
+        s_open_nomem = true;
+        mp3_close(&s->base);
+        return NULL;
+    }
     return &s->base;
 }
 

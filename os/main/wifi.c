@@ -462,7 +462,7 @@ static void radio_scan(void)
 static kservice_t s_radio = {
     .name = "wifi",
     .ram = 40 * 1024,
-#if defined(NUCLEO_WIFI_CYCLE)
+#if defined(NUCLEO_WIFI_CYCLE) || defined(NUCLEO_LEAK_TEST)
     .linger_ms = 1000,
 #else
     .linger_ms = 60000,             /* passare da un'app all'altra non deve ricollegare */
@@ -637,9 +637,51 @@ void wifi_forget(void)
     post(&o);
 }
 
+#if defined(NUCLEO_WIFI_SET)
+/*
+ * Build di servizio: nome e password della rete da un file fuori dal repository
+ * (-D NUCLEO_WIFI_SET_FILE=percorso, due righe), salvati come dalla pagina Wi-Fi. Nel log nessun valore.
+ */
+extern const char wifi_set_start[] asm("_binary_wifi_set_txt_start");
+extern const char wifi_set_end[] asm("_binary_wifi_set_txt_end");
+
+static void wifi_set_from_build(void)
+{
+    char ssid[33] = "", pass[65] = "";
+    const char *p = wifi_set_start, *e = wifi_set_end, *nl = memchr(p, '\n', e - p);
+    if (!nl || nl - p > 32) {
+        ESP_LOGW(TAG, "rete della build: formato non valido");
+        return;
+    }
+    memcpy(ssid, p, nl - p);
+    p = nl + 1;
+    const char *end = memchr(p, '\n', e - p);
+    const size_t pl = end ? (size_t) (end - p) : (size_t) (e - p);
+    if (pl > 64) {
+        return;
+    }
+    memcpy(pass, p, pl);
+    cfg_put("wifi_ssid", ssid);
+    cfg_put("wifi_pass", pass);
+    cfg_put("wifi_psk", "");
+    memset(pass, 0, sizeof(pass));
+    ESP_LOGI(TAG, "rete della build salvata (nome di %u caratteri, password di %u)", (unsigned) strlen(ssid),
+             (unsigned) pl);
+}
+#endif
+
 void wifi_init(void)
 {
     N.q = xQueueCreate(6, sizeof(op_t));
+    /*
+     * Stack TCP/IP, ciclo degli eventi e interfaccia restano per sempre (esp-netif non li smonta):
+     * creati qui, all'avvio, stanno in fondo alla RAM. Creati alla prima accensione della radio
+     * finivano in mezzo al blocco libero piu' grande e lo spezzavano per sempre (misurato: da 61 a 14 KB).
+     */
+    base_init();
+#if defined(NUCLEO_WIFI_SET)
+    wifi_set_from_build();
+#endif
     char ssid[33] = "";
     cfg_get("wifi_ssid", ssid, sizeof(ssid));
     set_ssid(ssid);

@@ -18,6 +18,7 @@
 #include "wifi.h"
 #endif
 #include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "motion.h"
 #include "ui.h"
 #include "fastmath.h"
@@ -1869,6 +1870,9 @@ void ui_init(void)
     spring_init(&U.backlight, 0, 0.6f, 1.0f);
 #endif
     spring_to(&U.backlight, U.brightness);
+#if defined(NUCLEO_LEAK_TEST) && NUCLEO_NET
+    lock_skip();
+#endif
 #if defined(NUCLEO_SPOT_TEST) && NUCLEO_NET
     /* prova: Spotify aperto all'avvio, senza schermata di blocco (copertina e memoria nel log) */
     lock_skip();
@@ -1881,8 +1885,74 @@ void ui_init(void)
 #endif
 }
 
+#if defined(NUCLEO_LEAK_TEST) && NUCLEO_NET
+/*
+ * Prova delle perdite di memoria nel profilo Rete: Spotify, Terminale e pagina Wi-Fi, tre giri
+ * ciascuna (aperta 7 s, poi chiusa); a fine giro, con i servizi gia' spenti, la RAM a riposo.
+ * Se cala di giro in giro, qualcosa resta allocato.
+ */
+static void leak_test(float now)
+{
+    static const char *NAMES[3] = { "Spotify", "Terminale", "pagina Wi-Fi" };
+    static int step = -1;
+    static float t0;
+    static int phase;
+    if (step < 0) {
+        if (now < 6) {
+            return;
+        }
+        ESP_LOGI("perdite", "inizio: RAM libera %u (blocco %u)", (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+        step = 0;
+        t0 = now;
+        phase = 0;
+    }
+    if (step >= 9) {
+        /* le connessioni chiuse restano in TIME_WAIT 120 s: l'ultima misura le aspetta */
+        if (step == 9 && now - t0 > 100) {
+            ESP_LOGI("perdite", "fine, 100 s dopo: RAM libera %u (blocco %u)",
+                     (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+            step = 10;
+        }
+        return;
+    }
+    const int app = step / 3;
+    const float t = now - t0;
+    if (phase == 0) {
+        const int a = app == 0 ? APP_SPOTIFY : app == 1 ? APP_TERMINAL : APP_SETTINGS;
+        for (int k = 0; k < N_TILE_APPS; k++) {
+            if (TILE_APP[k] == a) {
+                open_app_here(2 + k, a);
+            }
+        }
+        phase = 1;
+    } else if (phase == 1 && app == 2 && t > 1.0f) {
+        sync_page(true);
+        phase = 2;
+    } else if ((phase == 1 || phase == 2) && t > 7.0f) {
+        if (phase == 2) {
+            sync_page(false);
+        }
+        close_app(0);
+        phase = 3;
+    } else if (phase == 3 && t > 13.5f) {
+        ESP_LOGI("perdite", "%s, giro %d: RAM libera %u (blocco %u, minimo dall'avvio %u)", NAMES[app], step % 3 + 1,
+                 (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                 (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT),
+                 (unsigned) heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT));
+        step++;
+        t0 = now;
+        phase = 0;
+    }
+}
+#endif
+
 void ui_frame(float now, float dt, const touch_state_t *t)
 {
+#if defined(NUCLEO_LEAK_TEST) && NUCLEO_NET
+    leak_test(now);
+#endif
 #if NUCLEO_BOARD_ILI9341
     if (s_sw.pending) {
         do_switch();                /* all'inizio del frame: il bus e' fermo dopo lcd_wait_idle */

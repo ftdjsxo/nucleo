@@ -25,7 +25,8 @@
 #if NUCLEO_FULL
 #define RING            (48000 * 2)     /* 2 s di flusso alla frequenza massima */
 #else
-#define RING            (8192)          /* senza PSRAM: 186 ms a 44,1 kHz, 16 KB di RAM interna */
+#define RING            (4096)          /* senza PSRAM: 93 ms a 44,1 kHz, 8 KB di RAM interna (16 KB non lasciavano
+                                           posto al decoder MP3 con Music aperta, misurato sulla scheda) */
 #endif
 #define SINE_N          1024
 
