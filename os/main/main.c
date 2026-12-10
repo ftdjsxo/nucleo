@@ -346,6 +346,13 @@ static void ui_task(void *arg)
     }
 
     for (;;) {
+#if defined(NUCLEO_LCD_SDTEST)
+        extern volatile bool g_lcd_hold;
+        if (g_lcd_hold) {
+            vTaskDelay(pdMS_TO_TICKS(20));      /* la prova dei disturbi ha il pannello */
+            continue;
+        }
+#endif
         int lost = 0;
         if (vsync_ok()) {
             /* Frame agganciato al refresh: si parte quando serve per scrivere davanti al fascio */
@@ -771,6 +778,10 @@ void app_main(void)
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));
     heap_step("3 s");
+#if defined(NUCLEO_LCD_SDTEST)
+    extern void lcd_sd_test_start(void);
+    lcd_sd_test_start();
+#endif
 #if defined(NUCLEO_SDK_TEST)
     extern void sdk_test_start(void);
     sdk_test_start();               /* prova dell'SDK: le app .par si aprono da sole (sdktest.c) */

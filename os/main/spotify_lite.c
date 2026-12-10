@@ -29,6 +29,7 @@
 #include "media.h"
 #include "wifi.h"
 #include "sjson.h"
+#include "swap.h"
 #include "nk.h"
 #include "spotify.h"
 #include "esp32/rom/tjpgd.h"
@@ -97,6 +98,34 @@ typedef struct {
     char cover_url[160];                /* la copertina mostrata */
 } spot_mem_t;
 static spot_mem_t *M;
+
+/*
+ * Miniature delle playlist (solo con lo swap): come le celle di una tabella, in RAM ci sono solo quelle
+ * delle righe sullo schermo (e le due dopo), al piu' THUMB_RAM, nella IRAM accanto alla copertina se
+ * c'e' posto. Quelle che escono vanno nello swap e tornano da li' senza riscaricarle. Le scarica il task
+ * di Spotify nei tempi morti fra una chiamata e l'altra; la memoria di una miniatura la libera solo la UI
+ * (spot_want_thumbs), quando la sua riga non si disegna: il raster non legge mai memoria resa.
+ */
+#define TKEY        81                  /* 'i' + 20 byte (i.scdn.co/image/<id>), 'm' + 80 (mosaico 2x2), 'u' + indirizzo */
+#define THUMB_RAM   8
+#define THUMB_BYTES (SPOT_THUMB * SPOT_THUMB * 2)
+enum { T_NONE, T_RAM, T_PARKED, T_FAILED, T_STALE, T_STALE2 };     /* STALE2: gia' non si disegna, si rende */
+typedef struct {
+    uint8_t key[SPOT_PLAYLISTS][TKEY];
+    uint16_t key_w[SPOT_PLAYLISTS];     /* larghezza dell'immagine scelta */
+    uint32_t key_hash[SPOT_PLAYLISTS];
+    uint32_t px_hash[SPOT_PLAYLISTS];   /* la chiave di quello che c'e' in px / nello swap */
+    uint32_t *px[SPOT_PLAYLISTS];
+    swap_id_t sid[SPOT_PLAYLISTS];
+    volatile uint8_t st[SPOT_PLAYLISTS];
+    volatile int want_lo, want_hi;
+    int64_t retry_us;
+    /* lettura delle playlist: l'immagine in esame */
+    int pi, pimg, pw;
+    char purl[200];
+} thumbs_t;
+static thumbs_t *T;
+static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello */
 #define P (M->p)
 #define s_json (M->json)
 #define s_next (M->next)
@@ -134,6 +163,18 @@ static void mem_release(void *data)
     if (M && !P.open && !P.running) {
         if (P.q) {
             vQueueDelete(P.q);
+        }
+        heap_caps_free(s_cover);
+        s_cover = NULL;
+        if (T) {
+            for (int i = 0; i < SPOT_PLAYLISTS; i++) {
+                heap_caps_free(T->px[i]);
+                if (T->sid[i] >= 0) {
+                    swap_drop(T->sid[i]);
+                }
+            }
+            heap_caps_free(T);
+            T = NULL;
         }
         heap_caps_free(M);
         M = NULL;
@@ -597,12 +638,13 @@ static void poll_player(void)
  * delle immagini lo serve: niente seconda sessione TLS) e va dritto nel TJpgDec della ROM, che lo
  * chiede a pezzi e lo riduce gia' in decodifica: in RAM dati restano solo i suoi 3 KB di lavoro.
  */
-static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello */
 
 typedef struct {
     esp_http_client_handle_t h;
     int out_w, out_h;                           /* immagine dopo la riduzione del decoder */
     int ox, oy, side;                           /* il quadrato centrale che diventa la copertina */
+    uint32_t *dst;                              /* dove va (la copertina o una miniatura), a parole */
+    int dside;                                  /* il suo lato */
 } jpg_io_t;
 
 static UINT jpg_in(JDEC *jd, BYTE *buf, UINT n)
@@ -622,9 +664,9 @@ static UINT jpg_in(JDEC *jd, BYTE *buf, UINT n)
     return got;
 }
 
-static inline void cover_put(int x, int y, uint16_t c)
+static inline void cover_put(const jpg_io_t *io, int x, int y, uint16_t c)
 {
-    volatile uint32_t *w = &s_cover[(y * SPOT_COVER + x) >> 1];
+    volatile uint32_t *w = &io->dst[(y * io->dside + x) >> 1];
     const uint32_t v = *w;
     *w = (x & 1) ? (v & 0x0000FFFFu) | ((uint32_t) c << 16) : (v & 0xFFFF0000u) | c;
 }
@@ -635,7 +677,7 @@ static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
     const jpg_io_t *io = jd->device;
     const uint8_t *px = bitmap;
     const int bw = r->right - r->left + 1;
-    const int s = SPOT_COVER, sq = io->side;
+    const int s = io->dside, sq = io->side;
     int ty0 = ((r->top - io->oy) * s + sq - 1) / sq, ty1 = ((r->bottom + 1 - io->oy) * s + sq - 1) / sq;
     int tx0 = ((r->left - io->ox) * s + sq - 1) / sq, tx1 = ((r->right + 1 - io->ox) * s + sq - 1) / sq;
     ty0 = ty0 < 0 ? 0 : ty0;
@@ -648,10 +690,48 @@ static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
             const int sx = io->ox + tx * sq / s - r->left;
             const uint8_t *p = px + (sy * bw + sx) * 3;
             const uint16_t c = (uint16_t) ((p[0] & 0xF8) << 8 | (p[1] & 0xFC) << 3 | p[2] >> 3);
-            cover_put(tx, ty, __builtin_bswap16(c));
+            cover_put(io, tx, ty, __builtin_bswap16(c));
         }
     }
     return 1;
+}
+
+/* un JPEG dal server delle immagini, in HTTP semplice, decodificato a pezzi nel quadrato dst (side x side) */
+static bool decode_url(const char *url, uint32_t *dst, int side)
+{
+    /* https -> http: il server delle immagini risponde anche senza TLS */
+    static char u[232];
+    snprintf(u, sizeof(u), "http%s", !strncmp(url, "https", 5) ? url + 5 : url + 4);
+    esp_http_client_config_t c = { .url = u, .timeout_ms = 8000, .buffer_size = 1024, .buffer_size_tx = 512 };
+    jpg_io_t io = { .h = esp_http_client_init(&c), .dst = dst, .dside = side };
+    void *pool = heap_caps_malloc(3100, MALLOC_CAP_8BIT);
+    JDEC jd;
+    bool ok = false;
+    if (io.h && pool && esp_http_client_open(io.h, 0) == ESP_OK && esp_http_client_fetch_headers(io.h) >= 0 &&
+        esp_http_client_get_status_code(io.h) == 200 && jd_prepare(&jd, jpg_in, pool, 3100, &io) == JDR_OK) {
+        /* la riduzione piu' forte che lascia l'immagine almeno grande quanto il quadrato */
+        int k = 0;
+        while (k < 3 && (int) (jd.width >> (k + 1)) >= side && (int) (jd.height >> (k + 1)) >= side) {
+            k++;
+        }
+        io.out_w = (int) jd.width >> k;
+        io.out_h = (int) jd.height >> k;
+        io.side = io.out_w < io.out_h ? io.out_w : io.out_h;
+        io.ox = (io.out_w - io.side) / 2;
+        io.oy = (io.out_h - io.side) / 2;
+        const JRESULT jr = jd_decomp(&jd, jpg_out, (BYTE) k);
+        ok = jr == JDR_OK;
+        ESP_LOGI(TAG, "%s %ux%u, ridotta di %d: %s", side == SPOT_COVER ? "copertina" : "miniatura", jd.width,
+                 jd.height, 1 << k, ok ? "ok" : "errore");
+    } else {
+        ESP_LOGW(TAG, "%s non scaricata", side == SPOT_COVER ? "copertina" : "miniatura");
+    }
+    if (io.h) {
+        esp_http_client_close(io.h);
+        esp_http_client_cleanup(io.h);
+    }
+    heap_caps_free(pool);
+    return ok;
 }
 
 static bool load_cover(const char *url)
@@ -674,37 +754,7 @@ static bool load_cover(const char *url)
             return false;
         }
     }
-    /* https -> http: il server delle immagini risponde anche senza TLS */
-    static char u[168];
-    snprintf(u, sizeof(u), "http%s", !strncmp(url, "https", 5) ? url + 5 : url + 4);
-    esp_http_client_config_t c = { .url = u, .timeout_ms = 8000, .buffer_size = 1024, .buffer_size_tx = 512 };
-    jpg_io_t io = { .h = esp_http_client_init(&c) };
-    void *pool = heap_caps_malloc(3100, MALLOC_CAP_8BIT);
-    JDEC jd;
-    bool ok = false;
-    if (io.h && pool && esp_http_client_open(io.h, 0) == ESP_OK && esp_http_client_fetch_headers(io.h) >= 0 &&
-        esp_http_client_get_status_code(io.h) == 200 && jd_prepare(&jd, jpg_in, pool, 3100, &io) == JDR_OK) {
-        /* la riduzione piu' forte che lascia l'immagine almeno grande quanto la copertina */
-        int k = 0;
-        while (k < 3 && (int) (jd.width >> (k + 1)) >= SPOT_COVER && (int) (jd.height >> (k + 1)) >= SPOT_COVER) {
-            k++;
-        }
-        io.out_w = (int) jd.width >> k;
-        io.out_h = (int) jd.height >> k;
-        io.side = io.out_w < io.out_h ? io.out_w : io.out_h;
-        io.ox = (io.out_w - io.side) / 2;
-        io.oy = (io.out_h - io.side) / 2;
-        const JRESULT jr = jd_decomp(&jd, jpg_out, (BYTE) k);
-        ok = jr == JDR_OK;
-        ESP_LOGI(TAG, "copertina %ux%u, ridotta di %d: %s", jd.width, jd.height, 1 << k, ok ? "ok" : "errore");
-    } else {
-        ESP_LOGW(TAG, "copertina non scaricata");
-    }
-    if (io.h) {
-        esp_http_client_close(io.h);
-        esp_http_client_cleanup(io.h);
-    }
-    heap_caps_free(pool);
+    const bool ok = decode_url(url, s_cover, SPOT_COVER);
     portENTER_CRITICAL(&P.lock);
     P.st.cover = ok ? (const uint16_t *) s_cover : NULL;
     P.st.cover_ver++;
@@ -719,6 +769,99 @@ typedef struct {
     int n;
     int total;
 } pl_ctx_t;
+
+/* ---------------------------------------------------------------- miniature: chiavi */
+
+static int hexval(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+static bool hex_in(const char *h, uint8_t *out, int n)
+{
+    for (int i = 0; i < n; i++) {
+        const int a = hexval(h[2 * i]), b = hexval(h[2 * i + 1]);
+        if (a < 0 || b < 0) {
+            return false;
+        }
+        out[i] = (uint8_t) (a << 4 | b);
+    }
+    return true;
+}
+
+/* l'indirizzo dell'immagine in forma corta: .../image/<40 esadecimali> o mosaic.scdn.co/<lato>/<160> */
+static bool key_from_url(const char *url, uint8_t key[TKEY])
+{
+    const char *m = strstr(url, "mosaic.scdn.co/");
+    if (m) {
+        const char *ids = strchr(m + 15, '/');
+        if (ids && strlen(ids + 1) >= 160 && hex_in(ids + 1, key + 1, 80)) {
+            key[0] = 'm';
+            return true;
+        }
+        return false;
+    }
+    const char *im = strstr(url, "/image/");
+    if (im && strlen(im + 7) >= 40 && hex_in(im + 7, key + 1, 20)) {
+        key[0] = 'i';
+        return true;
+    }
+    /* un indirizzo corto d'altro tipo (il simulatore, altri server): com'e' */
+    if (strlen(url) < TKEY - 1) {
+        key[0] = 'u';
+        memcpy(key + 1, url, strlen(url) + 1);
+        return true;
+    }
+    return false;
+}
+
+static void url_from_key(const uint8_t key[TKEY], char *out, size_t n)
+{
+    static const char H[] = "0123456789abcdef";
+    if (key[0] == 'u') {
+        snprintf(out, n, "%.*s", TKEY - 1, (const char *) key + 1);
+        return;
+    }
+    const int bytes = key[0] == 'm' ? 80 : 20;
+    int k = snprintf(out, n, key[0] == 'm' ? "http://mosaic.scdn.co/60/" : "http://i.scdn.co/image/");
+    for (int i = 0; i < bytes && k + 2 < (int) n; i++) {
+        out[k++] = H[key[1 + i] >> 4];
+        out[k++] = H[key[1 + i] & 15];
+    }
+    out[k] = 0;
+}
+
+static uint32_t key_hash(const uint8_t key[TKEY])
+{
+    uint32_t h = 2166136261u;
+    for (int i = 0; i < TKEY; i++) {
+        h = (h ^ key[i]) * 16777619u;
+    }
+    return h ? h : 1;
+}
+
+/* l'immagine in esame (T->purl, T->pw) per la playlist T->pi: la piu' piccola almeno grande quanto la
+   miniatura; i mosaici si chiedono comunque da 60 */
+static void thumb_candidate(void)
+{
+    if (!T || !T->purl[0] || T->pi < 0 || T->pi >= SPOT_PLAYLISTS) {
+        return;
+    }
+    const int i = T->pi;
+    const int w = T->pw > 0 ? T->pw : 640;
+    uint8_t k[TKEY] = { 0 };
+    if (!key_from_url(T->purl, k)) {
+        return;
+    }
+    const int eff = k[0] == 'm' ? 60 : w;
+    const int cur = T->key[i][0] ? T->key_w[i] : 0;
+    const bool better = !cur || (eff >= SPOT_THUMB && (cur < SPOT_THUMB || eff < cur)) || (cur < SPOT_THUMB && eff > cur);
+    if (better) {
+        memcpy(T->key[i], k, TKEY);
+        T->key_w[i] = (uint16_t) eff;
+    }
+    T->purl[0] = 0;
+}
 
 static void playlists_cb(sjson_t *j, const char *path, const char *val, int type)
 {
@@ -744,6 +887,20 @@ static void playlists_cb(sjson_t *j, const char *path, const char *val, int type
         text(p->owner, sizeof(p->owner), val);
     } else if ((!strcmp(k, "tracks.total") || !strcmp(k, "items.total")) && type == SJ_NUM) {
         p->tracks = atoi(val);
+    } else if (T && !strncmp(k, "images[].", 9)) {
+        const int img = sjson_index(j, 4);
+        if (i != T->pi || img != T->pimg) {
+            thumb_candidate();
+            T->pi = i;
+            T->pimg = img;
+            T->purl[0] = 0;
+            T->pw = 0;
+        }
+        if (!strcmp(k + 9, "url") && type == SJ_STR) {
+            snprintf(T->purl, sizeof(T->purl), "%s", val);
+        } else if (!strcmp(k + 9, "width") && type == SJ_NUM) {
+            T->pw = atoi(val);
+        }
     }
 }
 
@@ -762,6 +919,19 @@ static void fetch_playlists(void)
     char err[48] = "";
     if (L) {
         memset(L, 0, sizeof(spot_playlist_t) * SPOT_PLAYLISTS);
+        if (!T && swap_ready()) {
+            T = heap_caps_calloc(1, sizeof(thumbs_t), MALLOC_CAP_8BIT);
+            if (T) {
+                for (int i = 0; i < SPOT_PLAYLISTS; i++) {
+                    T->sid[i] = -1;
+                }
+            }
+        }
+        if (T) {
+            memset(T->key, 0, sizeof(T->key));
+            memset(T->key_w, 0, sizeof(T->key_w));
+            T->pi = T->pimg = -1;
+        }
         /* prima voce: i brani salvati (il loro contesto e' spotify:user:<id>:collection) */
         static pl_ctx_t c;
         c = (pl_ctx_t) { .list = L, .n = 0, .total = -1 };
@@ -779,15 +949,23 @@ static void fetch_playlists(void)
         static char path[64];
         snprintf(path, sizeof(path), "/me/playlists?limit=%d", SPOT_PLAYLISTS - n);
         code = api(HTTP_METHOD_GET, path, NULL, &s_json);
+        thumb_candidate();
         if (code == 200) {
             int m = n;
             for (int i = n; i < SPOT_PLAYLISTS; i++) {
                 if (L[i].uri[0]) {
                     if (m != i) {
                         L[m] = L[i];
+                        if (T) {
+                            memcpy(T->key[m], T->key[i], TKEY);
+                            T->key_w[m] = T->key_w[i];
+                        }
                     }
                     m++;
                 }
+            }
+            for (int i = m; T && i < SPOT_PLAYLISTS; i++) {
+                T->key[i][0] = 0;
             }
             n = m;
         } else if (code == 401 || code == 403) {
@@ -799,6 +977,22 @@ static void fetch_playlists(void)
         }
     }
     ESP_LOGI(TAG, "playlist: %d (HTTP %d)", n, code);
+    /* miniature di playlist cambiate: quelle in RAM le rende la UI (T_STALE), quelle nello swap si buttano */
+    for (int i = 0; T && L && (n || !err[0]) && i < SPOT_PLAYLISTS; i++) {
+        T->key_hash[i] = T->key[i][0] ? key_hash(T->key[i]) : 0;
+        if (T->px_hash[i] == T->key_hash[i]) {
+            continue;
+        }
+        if (T->sid[i] >= 0) {
+            swap_drop(T->sid[i]);
+            T->sid[i] = -1;
+        }
+        portENTER_CRITICAL(&P.lock);
+        const uint8_t was = T->st[i];
+        T->st[i] = was == T_RAM ? T_STALE : (was == T_STALE || was == T_STALE2) ? was : T_NONE;
+        T->px_hash[i] = 0;
+        portEXIT_CRITICAL(&P.lock);
+    }
     portENTER_CRITICAL(&P.lock);
     if (L && (n || !err[0])) {
         P.pl_n[k] = n;
@@ -1074,6 +1268,7 @@ bool spot_login_url(char *out, int n)
 /* ---------------------------------------------------------------- task */
 
 /* app chiusa: via connessioni, server e playlist; la loro RAM serve ad altri */
+static bool thumb_step(void);
 static void drop_all(void)
 {
     if (P.api) {
@@ -1094,13 +1289,12 @@ static void drop_all(void)
     portEXIT_CRITICAL(&P.lock);
     heap_caps_free(a);
     heap_caps_free(b);
+    /* la copertina e le miniature si rendono sul thread della UI, a finestra chiusa (mem_release): la
+       chiusura anima ancora la finestra e le sta disegnando */
     portENTER_CRITICAL(&P.lock);
     P.st.cover = NULL;
     P.st.cover_ver++;
-    uint32_t *cv = s_cover;
-    s_cover = NULL;
     portEXIT_CRITICAL(&P.lock);
-    heap_caps_free(cv);
     s_cover_url[0] = 0;
 }
 
@@ -1126,7 +1320,7 @@ static void spot_task(void *arg)
             }
             portEXIT_CRITICAL(&P.lock);
             if (quit) {
-                rl_main_async(mem_release, NULL, 0);    /* il blocco dello stato torna alla RAM */
+                NFMainThread.dispatchAfter(1000, mem_release, NULL);    /* lo stato torna alla RAM a finestra chiusa */
                 vTaskDelete(NULL);
             }
             continue;
@@ -1168,7 +1362,87 @@ static void spot_task(void *arg)
             }
             next_poll = esp_timer_get_time() + POLL_MS * 1000LL;
         }
+        /* fino al prossimo giro: le miniature delle righe sullo schermo, una alla volta */
+        while (esp_timer_get_time() < next_poll && uxQueueMessagesWaiting(P.q) == 0 && P.open && thumb_step()) {
+        }
     }
+}
+
+/* un passo del lavoro sulle miniature: true se ha fatto qualcosa */
+static bool thumb_step(void)
+{
+    const int pub = P.pl_pub;
+    if (!T || pub < 0 || !swap_ready() || esp_timer_get_time() < T->retry_us) {
+        return false;
+    }
+    const int n = P.pl_n[pub];
+    const int lo = T->want_lo, hi = T->want_hi < n - 1 ? T->want_hi : n - 1;
+    if (lo < 0 || hi < lo) {
+        return false;
+    }
+    /* quelle uscite dallo schermo: una copia nello swap (la RAM la rende la UI quando non le disegna) */
+    for (int i = 0; i < n; i++) {
+        if ((i < lo - 1 || i > hi + 1) && T->st[i] == T_RAM && T->sid[i] < 0 && T->px[i]) {
+            const swap_id_t id = swap_out(T->px[i], THUMB_BYTES);
+            if (id < 0) {
+                return false;
+            }
+            T->sid[i] = id;
+            ESP_LOGI(TAG, "miniatura %d nello swap", i);
+            return true;
+        }
+    }
+    int in_ram = 0;
+    for (int i = 0; i < n; i++) {
+        in_ram += T->st[i] == T_RAM || T->st[i] == T_STALE || T->st[i] == T_STALE2;
+    }
+    for (int i = lo; i <= hi; i++) {
+        const uint8_t st = T->st[i];
+        if ((st != T_NONE && st != T_PARKED) || !T->key[i][0] || in_ram >= THUMB_RAM) {
+            continue;
+        }
+        /* nella IRAM se c'e' posto (si legge a parole), altrimenti nella DRAM */
+        uint32_t *px = heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        if (!px) {
+            px = heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        }
+        if (!px) {
+            T->retry_us = esp_timer_get_time() + 2000000LL;
+            return false;
+        }
+        bool ok;
+        if (st == T_PARKED && T->sid[i] >= 0) {
+            ok = swap_in(T->sid[i], px, THUMB_BYTES);      /* dallo swap: niente rete */
+            ESP_LOGI(TAG, "miniatura %d dallo swap: %s", i, ok ? "ok" : "persa");
+        } else {
+            char url[200];
+            url_from_key(T->key[i], url, sizeof(url));
+            for (int k = 0; k < THUMB_BYTES / 4; k++) {
+                px[k] = 0;
+            }
+            ok = decode_url(url, px, SPOT_THUMB);
+            if (ok) {
+                T->px_hash[i] = T->key_hash[i];
+            }
+        }
+        if (!ok) {
+            heap_caps_free(px);
+            if (T->sid[i] >= 0) {
+                swap_drop(T->sid[i]);
+                T->sid[i] = -1;
+            }
+            portENTER_CRITICAL(&P.lock);
+            T->st[i] = st == T_PARKED ? T_NONE : T_FAILED;    /* dallo swap perso: si riscarica */
+            portEXIT_CRITICAL(&P.lock);
+            return true;
+        }
+        portENTER_CRITICAL(&P.lock);
+        T->px[i] = px;
+        T->st[i] = T_RAM;
+        portEXIT_CRITICAL(&P.lock);
+        return true;
+    }
+    return false;
 }
 
 /* ---------------------------------------------------------------- API */
@@ -1177,6 +1451,13 @@ static void load_account(void)
 {
     cfg_get("sp_client", P.client_id, sizeof(P.client_id));
     cfg_get("sp_refresh", P.refresh, sizeof(P.refresh));
+#ifdef NUCLEO_SPOTIFY_MOCK
+    if (!P.refresh[0]) {
+        /* col simulatore (tools/spotsim.py) un account finto: si prova senza la pagina di login */
+        snprintf(P.client_id, sizeof(P.client_id), "sim-client");
+        snprintf(P.refresh, sizeof(P.refresh), "sim-emu");
+    }
+#endif
     char product[16];
     cfg_get("sp_user", P.st.user, sizeof(P.st.user));
     cfg_get("sp_product", product, sizeof(product));
@@ -1261,16 +1542,38 @@ void spot_playlists(spot_playlists_t *out)
     portEXIT_CRITICAL(&P.lock);
 }
 
+/* dal thread della UI: la miniatura della riga i, se e' in RAM (resta valida fino al prossimo
+   spot_want_thumbs, che e' la UI stessa a chiamare) */
 const uint16_t *spot_thumb(int i)
 {
-    (void) i;
-    return NULL;                    /* senza PSRAM le playlist non hanno miniature */
+    if (!M || !T || i < 0 || i >= SPOT_PLAYLISTS) {
+        return NULL;
+    }
+    return T->st[i] == T_RAM ? (const uint16_t *) T->px[i] : NULL;
 }
 
+/* dal thread della UI, dopo aver disegnato le righe lo..hi: la RAM delle miniature fuori da li' (gia'
+   copiate nello swap, o di playlist cambiate) torna libera qui, dove nessun raster le legge piu' */
 void spot_want_thumbs(int lo, int hi)
 {
-    (void) lo;
-    (void) hi;
+    if (!M || !T) {
+        return;
+    }
+    T->want_lo = lo;
+    T->want_hi = hi;
+    for (int i = 0; i < SPOT_PLAYLISTS; i++) {
+        uint32_t *px = NULL;
+        portENTER_CRITICAL(&P.lock);
+        if (T->st[i] == T_STALE) {
+            T->st[i] = T_STALE2;        /* puo' essere nel frame appena disegnato: si rende al prossimo */
+        } else if (T->st[i] == T_STALE2 || (T->st[i] == T_RAM && T->sid[i] >= 0 && (i < lo - 1 || i > hi + 1))) {
+            px = T->px[i];
+            T->px[i] = NULL;
+            T->st[i] = T->st[i] == T_STALE2 ? T_NONE : T_PARKED;
+        }
+        portEXIT_CRITICAL(&P.lock);
+        heap_caps_free(px);
+    }
 }
 
 bool spot_login(const char *client_id, const char *refresh_token, const char *user, const char *product)

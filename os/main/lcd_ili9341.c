@@ -242,6 +242,30 @@ void lcd_push(uint16_t *buf, size_t pixels)
     spi_device_queue_trans(s_wr, t, portMAX_DELAY);
 }
 
+#if defined(NUCLEO_LCD_SDTEST)
+/* Rilettura grezza della memoria del pannello (RAMRD 2Eh) per la prova dei disturbi (lcdsdtest.c):
+   n byte, il primo fittizio, poi 3 per pixel */
+int lcd_readback(int x0, int y0, int w, int h, uint8_t *raw, size_t n)
+{
+    if (PIN_MISO < 0 || !s_rd) {
+        return -1;
+    }
+    lcd_wait_idle();
+    const uint16_t c1 = x0 + w - 1, r1 = y0 + h - 1;
+    const uint8_t caset[4] = { x0 >> 8, x0 & 0xff, c1 >> 8, c1 & 0xff };
+    const uint8_t raset[4] = { y0 >> 8, y0 & 0xff, r1 >> 8, r1 & 0xff };
+    lcd_cmd(0x2A, caset, 4);
+    lcd_cmd(0x2B, raset, 4);
+    spi_transaction_t t = { .cmd = 0x2E, .rxlength = n * 8, .rx_buffer = raw };
+    gpio_set_level(PIN_DC, 0);
+    spi_device_polling_transmit(s_rd, &t);
+    gpio_set_level(PIN_CS, 1);
+    gpio_set_level(PIN_CS, 0);
+    gpio_set_level(PIN_DC, 1);
+    return 0;
+}
+#endif
+
 /* Lettura grezza di 24 bit dopo un comando, a bus libero e D/C basso */
 static uint32_t read24(uint8_t cmd, int64_t *t_a, int64_t *t_b)
 {

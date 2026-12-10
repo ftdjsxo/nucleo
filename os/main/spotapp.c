@@ -455,9 +455,23 @@ static void HOT_IRAM thumb_raster(void *ctx, uint16_t *buf, int stride, int bx0,
     const thumb_blit_t *b = ctx;
     const int cx0 = x0 > b->x ? x0 : b->x, cx1 = x1 < b->x + SPOT_THUMB ? x1 : b->x + SPOT_THUMB;
     const int ry0 = y0 > b->y ? y0 : b->y, ry1 = y1 < b->y + SPOT_THUMB ? y1 : b->y + SPOT_THUMB;
+#if NUCLEO_FULL
     for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
         memcpy(buf + (y - by0) * stride + (cx0 - bx0), b->px + (y - b->y) * SPOT_THUMB + (cx0 - b->x), (cx1 - cx0) * 2);
     }
+#else
+    /* ESP32: la miniatura puo' stare nella IRAM, che si legge solo a parole da 32 bit (due pixel) */
+    const volatile uint32_t *w = (const volatile uint32_t *) b->px;
+    for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
+        uint16_t *d = buf + (y - by0) * stride + (cx0 - bx0);
+        const int row = (y - b->y) * SPOT_THUMB;
+        for (int x = cx0; x < cx1; x++) {
+            const int k = row + (x - b->x);
+            const uint32_t v = w[k >> 1];
+            *d++ = (uint16_t) ((k & 1) ? v >> 16 : v);
+        }
+    }
+#endif
 }
 
 static float list_max(void)

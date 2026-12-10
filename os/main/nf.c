@@ -671,8 +671,12 @@ void NFDefaultsSetInt(const char *key, int32_t v)
 {
     nvs_handle_t h;
     if (defaults_open(&h)) {
-        nvs_set_i32(h, key, v);
-        nvs_commit(h);
+        int32_t cur;
+        /* uguale: niente scrittura nella flash (ferma la cache di tutti e due i core, la UI salta) */
+        if (nvs_get_i32(h, key, &cur) != ESP_OK || cur != v) {
+            nvs_set_i32(h, key, v);
+            nvs_commit(h);
+        }
         nvs_close(h);
     }
 }
@@ -693,8 +697,12 @@ void NFDefaultsSetString(const char *key, const char *v)
 {
     nvs_handle_t h;
     if (defaults_open(&h)) {
-        nvs_set_str(h, key, v);
-        nvs_commit(h);
+        char cur[96];
+        size_t cl = sizeof(cur);
+        if (nvs_get_str(h, key, cur, &cl) != ESP_OK || strcmp(cur, v)) {
+            nvs_set_str(h, key, v);
+            nvs_commit(h);
+        }
         nvs_close(h);
     }
 }

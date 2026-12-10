@@ -99,6 +99,15 @@ bool cfg_put(const char *key, const char *val)
     if (nvs_open("nucleo", NVS_READWRITE, &h) != ESP_OK) {
         return false;
     }
+    /* uguale a quello salvato: niente scrittura. Scrivere nella flash spegne la cache di tutti e due i
+       core per millisecondi (decine, se si cancella un settore) e la UI salta i frame */
+    char cur[96];
+    size_t cl = sizeof(cur);
+    const esp_err_t ge = nvs_get_str(h, key, cur, &cl);
+    if ((val && val[0] && ge == ESP_OK && !strcmp(cur, val)) || ((!val || !val[0]) && ge == ESP_ERR_NVS_NOT_FOUND)) {
+        nvs_close(h);
+        return true;
+    }
     bool ok = (val && val[0] ? nvs_set_str(h, key, val) : nvs_erase_key(h, key)) == ESP_OK;
     if (val && !val[0]) {
         ok = true;              /* cancellare una chiave che non c'e' va bene */
