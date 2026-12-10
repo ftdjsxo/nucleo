@@ -5,6 +5,8 @@
  * utility (un timer ogni 500 ms vi accoda il controllo): mai nel task della UI e mai nel task di
  * esp_timer, dove un'attesa di qualche millisecondo ritarderebbe la sveglia del frame.
  */
+#include "storage.h"
+#include "swap.h"
 #include "kernel.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
@@ -201,6 +203,9 @@ bool k_switch(k_profile_t p, const void *state, size_t n)
 #if NUCLEO_BOARD_ILI9341
     lcd_warm_handover();
 #endif
+    /* la microSD ferma: nessun parcheggio ne' controllo della scheda a meta' durante il riavvio */
+    storage_hold(true);
+    swap_hold(true);
     esp_restart();
     return false;
 }

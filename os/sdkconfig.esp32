@@ -31,3 +31,7 @@ CONFIG_NUCLEO_NET_EMULATOR=n
 # Qui il FAT c'e' solo sulla microSD (settori da 512 byte): buffer della misura del settore della
 # scheda invece dei 4 KB della flash con wear levelling, circa 28 KB di RAM interna con 6 file aperti
 CONFIG_FATFS_USE_DYN_BUFFERS=y
+
+# FAT: solo la microSD (settori da 512), nessuna FAT sulla flash. Con i settori da 4096 di default
+# ogni volume e ogni file aperto tengono 4 KB di buffer, di cui la SD usa 512 byte
+CONFIG_WL_SECTOR_SIZE_512=y

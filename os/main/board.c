@@ -227,6 +227,16 @@ static int med3(int a, int b, int c)
 /* T_IRQ dell'XPT2046 (PENIRQ, basso col dito sul vetro): solo per svegliare dallo standby */
 #define PIN_TP_IRQ      GPIO_NUM_32
 static volatile bool s_tp_pause;
+static volatile uint32_t s_tp_gap;
+
+uint32_t board_touch_gap_us(bool reset)
+{
+    const uint32_t g = s_tp_gap;
+    if (reset) {
+        s_tp_gap = 0;
+    }
+    return g;
+}
 
 void board_touch_pause(bool on)
 {
@@ -268,6 +278,15 @@ static void touch_task(void *arg)
         spi_transaction_t t = { .length = sizeof(tx) * 8, .tx_buffer = tx, .rx_buffer = rx };
         if (spi_device_polling_transmit(s_xpt, &t) != ESP_OK) {
             continue;
+        }
+        {
+            /* il buco piu' lungo fra due letture: con la microSD sullo stesso bus il touch aspetta */
+            static int64_t t_prev;
+            const int64_t now = esp_timer_get_time();
+            if (t_prev && now - t_prev > (int64_t) s_tp_gap) {
+                s_tp_gap = (uint32_t) (now - t_prev);
+            }
+            t_prev = now;
         }
         int v[8];
         for (int i = 0; i < 8; i++) {
@@ -454,5 +473,13 @@ void board_init(void)
     ESP_ERROR_CHECK(temperature_sensor_enable(s_tsens));
 
     xTaskCreatePinnedToCore(sensors_task, "sensors", 3072, NULL, RL_PRIO_UTILITY, NULL, 0);
+}
+#endif
+
+#if !NUCLEO_BOARD_ILI9341
+uint32_t board_touch_gap_us(bool reset)
+{
+    (void) reset;
+    return 0;
 }
 #endif

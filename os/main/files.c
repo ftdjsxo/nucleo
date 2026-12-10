@@ -57,7 +57,7 @@ typedef struct {
     uint32_t seq;
 } listing_t;
 
-enum { G_NONE, G_ROW, G_SCROLL, G_BACK };
+enum { G_NONE, G_ROW, G_SCROLL, G_BACK, G_EJECT, G_MOUNT };
 enum { K_DIR, K_MUSIC, K_VIDEO, K_PHOTO, K_OTHER };
 
 static struct {
@@ -80,7 +80,13 @@ static struct {
     spring_t info_s;
     uint32_t lib_ver;
     float now;
+    sd_state_t sd;                  /* lo stato della scheda al frame prima */
+    spring_t eject_s;
 } F = { .info = -1 };
+
+/* espelli: triangolo sopra una barra */
+static const uint8_t ICON_EJECT[7] = { 0x00, 0x08, 0x1C, 0x3E, 0x7F, 0x00, 0x7F };
+#define EJECT_X (W - M - 18)        /* centro del tasto nell'intestazione, alla radice */
 
 static const uint8_t ICON_DIR[7]   = { 0x00, 0x70, 0x7F, 0x41, 0x41, 0x41, 0x7F };
 static const uint8_t ICON_NOTE[7]  = { 0x0F, 0x09, 0x09, 0x09, 0x3B, 0x7B, 0x30 };
@@ -300,11 +306,26 @@ static void files_draw(float ox, float oy)
         gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "FILES", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
     }
 
-    const char *big = NULL, *small = NULL;
-    if (storage_state() == SD_ABSENT) {
+    const sd_state_t sd = storage_state();
+    const bool root_ready = F.depth == 0 && sd == SD_READY;
+    if (root_ready) {
+        /* espelli: prima di togliere la scheda */
+        const float s = F.eject_s.x;
+        gfx_dot(ox + EJECT_X, oy + 20, 26 * s, C_TILE, 1);
+        gfx_doticon(ox + EJECT_X - 6.0f * s, oy + 20 - 6.0f * s, 2.0f * s, 1.7f * s, ICON_EJECT, C_TEXT, 1);
+    }
+    const char *big = NULL, *small = NULL, *hint = NULL;
+    if (sd == SD_ABSENT) {
         big = "NO CARD";
         small = "Insert a microSD card";
-    } else if (storage_state() == SD_PENDING || (F.loading && !F.e)) {
+    } else if (sd == SD_EJECTING) {
+        big = "EJECTING";
+        small = "";
+    } else if (sd == SD_EJECTED) {
+        big = "EJECTED";
+        small = "Safe to remove the card";
+        hint = "Tap to use it again";
+    } else if (sd == SD_PENDING || (F.loading && !F.e)) {
         big = "READING";
         small = "";
     } else if (F.error) {
@@ -317,11 +338,21 @@ static void files_draw(float ox, float oy)
     if (big) {
         gfx_dottext(ox + W / 2, oy + 130, 3.0f, 2.4f, big, C_TEXT, 1, 0.08f, ALIGN_CENTER, 1);
         gfx_text(ox + W / 2, oy + 172, &font_label, small, C_TEXT2, 1, ALIGN_CENTER, 0.6f);
+        if (hint) {
+            gfx_text(ox + W / 2, oy + 192, &font_label, hint, ui_accent(), 1, ALIGN_CENTER, 0.6f);
+        }
         return;
     }
-    char cnt[8];
-    snprintf(cnt, sizeof(cnt), "%d", F.n);
-    gfx_dottext(ox + W - M - 4, oy + 16, 2.4f, 1.9f, cnt, C_TEXT3, 1, 0, ALIGN_RIGHT, 1);
+    if (storage_eject_refused()) {
+        /* l'espulsione non e' andata: si dice perche' al posto del numero di file */
+        gfx_text(ox + (root_ready ? EJECT_X - 18 : W - M - 4), oy + 24, &font_label, "SWAP IN USE", C_TEXT2, 1,
+                 ALIGN_RIGHT, 0.6f);
+    } else {
+        char cnt[8];
+        snprintf(cnt, sizeof(cnt), "%d", F.n);
+        gfx_dottext(ox + (root_ready ? EJECT_X - 18 : W - M - 4), oy + 16, 2.4f, 1.9f, cnt, C_TEXT3, 1, 0,
+                    ALIGN_RIGHT, 1);
+    }
 
     const float shift = F.enter.x * W;          /* la lista nuova entra di lato */
     const float la = gfx_get_layer_alpha();
@@ -390,6 +421,8 @@ static void files_open(void)
     spring_init(&F.back_s, 1, 0.3f, 0.7f);
     spring_init(&F.enter, 0, 0.32f, 0.95f);
     spring_init(&F.info_s, 0, 0.3f, 0.9f);
+    spring_init(&F.eject_s, 1, 0.3f, 0.7f);
+    F.sd = storage_state();
     F.g = G_NONE;
     F.row = -1;
     F.info = -1;
@@ -419,9 +452,36 @@ static void files_close(void)
     }
 }
 
+/* la scheda se ne va (espulsa o tolta): si lascia la lista e si torna alla radice */
+static void drop_listing(void)
+{
+    heap_caps_free(F.e);
+    F.e = NULL;
+    F.n = 0;
+    F.loading = false;
+    F.error = ERR_NONE;
+    F.seq++;                        /* una lettura ancora in corso si butta */
+    F.path[0] = 0;
+    F.depth = 0;
+    F.info = -1;
+    F.keep_path = false;
+    scroller_init(&F.list, 0, 0);
+}
+
 static void files_frame(float now, float dt)
 {
     F.now = now;
+    const sd_state_t sd = storage_state();
+    if (sd != F.sd) {
+        F.sd = sd;
+        if (sd != SD_READY) {
+            drop_listing();
+        }
+    }
+    if (sd != SD_READY) {
+        spring_step(&F.eject_s, dt);
+        return;
+    }
     /* la scheda e' cambiata (sincronizzazione) o e' appena pronta: si rilegge */
     if (F.lib_ver != media_library_version() ||
         (!F.e && !F.loading && !F.error && storage_state() == SD_READY)) {
@@ -434,6 +494,7 @@ static void files_frame(float now, float dt)
     spring_step(&F.back_s, dt);
     spring_step(&F.enter, dt);
     spring_step(&F.info_s, dt);
+    spring_step(&F.eject_s, dt);
 }
 
 static int row_at(float y)
@@ -487,6 +548,20 @@ static void files_touch(int phase, float x, float y, float vx, float vy)
         F.x0 = x;
         F.y0 = y;
         F.g = G_NONE;
+        const sd_state_t sd = storage_state();
+        if (sd == SD_EJECTED) {
+            F.g = G_MOUNT;              /* un tocco la rimonta */
+            return;
+        }
+        if (F.depth == 0 && sd == SD_READY && y < 40 && fabsf(x - EJECT_X) < 20) {
+            F.g = G_EJECT;
+            spring_params(&F.eject_s, 0.2f, 1.0f);
+            spring_to(&F.eject_s, 0.85f);
+            return;
+        }
+        if (sd != SD_READY) {
+            return;
+        }
         if (F.depth > 0 && y < 12 + UI_BACK_H + 8 && x < M + F.back_w + 10) {
             F.g = G_BACK;
             spring_params(&F.back_s, 0.2f, 1.0f);
@@ -498,6 +573,20 @@ static void files_touch(int phase, float x, float y, float vx, float vy)
             F.g = G_ROW;
             spring_params(&F.row_s, 0.2f, 1.0f);
             spring_to(&F.row_s, 0.96f);
+        }
+        return;
+    }
+    if (F.g == G_EJECT || F.g == G_MOUNT) {
+        if (phase >= 2) {
+            spring_params(&F.eject_s, 0.38f, 0.58f);
+            spring_to(&F.eject_s, 1);
+            const bool tap = phase == 2 && fabsf(x - F.x0) < 12 && fabsf(y - F.y0) < 12;
+            if (tap && F.g == G_MOUNT) {
+                storage_mount();
+            } else if (tap) {
+                storage_eject();
+            }
+            F.g = G_NONE;
         }
         return;
     }

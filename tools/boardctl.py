@@ -11,6 +11,8 @@ Control an emulated Waveshare ESP32-S3 1.47" board through QMP.
   boardctl.py SOCKET tilt ROLL PITCH         board orientation in degrees (IMU, 1.47B)
   boardctl.py SOCKET screenshot FILE.png     save the window (LCD + status strip)
   boardctl.py SOCKET tears                   refreshes of the panel and how many showed a tear
+  boardctl.py SOCKET sd-eject                pull the microSD out of the slot (ESP32 + ILI9341)
+  boardctl.py SOCKET sd-insert IMG.img       put a card (raw FAT image) in the slot
   boardctl.py SOCKET quit                    close the emulator
 
 SOCKET is the QMP unix socket given to QEMU with -qmp unix:SOCKET,server,nowait.
@@ -148,6 +150,10 @@ def main():
         t = q.cmd("qom-get", path="/machine/lcd", property="tears")
         n = q.cmd("qom-get", path="/machine/lcd", property="refreshes")
         print(f"refresh {n}, con strappo {t}")
+    elif op == "sd-eject":
+        q.cmd("eject", device="sd0", force=True)
+    elif op == "sd-insert":
+        q.cmd("blockdev-change-medium", device="sd0", filename=os.path.abspath(a[0]), format="raw")
     elif op == "quit":
         try:
             q.cmd("quit")

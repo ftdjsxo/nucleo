@@ -327,7 +327,7 @@ static esp_err_t h_info(httpd_req_t *req)
     uint64_t total, free_b;
     sd_space(&total, &free_b);
     static const char *const MODES[] = { "off", "starting", "ap", "sta", "eth", "failed", "stopping" };
-    static const char *const SD[] = { "pending", "ready", "absent" };
+    static const char *const SD[] = { "pending", "ready", "absent", "ejecting", "ejected" };
     jw_t *w = malloc(sizeof(jw_t));
     if (!w) {
         return fail(req, "500 Internal Server Error", "out of memory");

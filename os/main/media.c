@@ -527,6 +527,9 @@ static const float BAND_HZ[MEDIA_BANDS] = { 60, 100, 160, 250, 400, 630, 1000, 1
 
 /* ---------------------------------------------------------------- motore */
 
+static void scan(void);
+static void clear_library(void);
+
 enum { C_PLAY, C_TOGGLE, C_PAUSE, C_NEXT, C_PREV, C_SEEK, C_STOP, C_SOURCE, C_RESCAN, C_PLAY_PATH };
 
 typedef struct {
@@ -745,7 +748,6 @@ static double position(void)
     return E.base + audio_stream_clock();
 }
 
-static void scan(void);
 
 static void handle(const cmd_t *c)
 {
@@ -817,6 +819,8 @@ static void handle(const cmd_t *c)
         E.rescan_pending = false;
         if (storage_state() == SD_READY) {
             scan();
+        } else {
+            clear_library();
         }
         break;
     case C_PLAY_PATH:
@@ -844,6 +848,19 @@ static void handle(const cmd_t *c)
 }
 
 /* ---------------------------------------------------------------- libreria */
+
+/* scheda espulsa o tolta: la libreria si svuota */
+static void clear_library(void)
+{
+    portENTER_CRITICAL(&E.lock);
+    E.n_music = 0;
+    E.n_video = 0;
+    E.n_photos = 0;
+    E.track = -1;
+    portEXIT_CRITICAL(&E.lock);
+    E.version++;
+    E.ready = true;
+}
 
 static int cmp_track(const void *a, const void *b)
 {
@@ -958,6 +975,18 @@ static void scan(void)
 
 /* ---------------------------------------------------------------- task */
 
+/* scheda a caldo (storage.h), sul task della UI: tolta o espulsa si chiude il brano e si svuota la
+   libreria; montata dopo l'avvio si rilegge (all'avvio la legge media_task) */
+static void on_sd(sd_event_t ev)
+{
+    if (ev == SD_EV_LEAVING) {
+        media_stop();
+    }
+    if (ev == SD_EV_LEAVING || E.ready) {
+        media_rescan();
+    }
+}
+
 static void media_task(void *arg)
 {
     (void) arg;
@@ -1029,10 +1058,11 @@ void media_init(void)
     E.q = xQueueCreate(8, sizeof(cmd_t));
 #if NUCLEO_NET
     /*
-     * Profilo Rete (kernel.h): niente lettore ne' microSD. Musica e File girano nel profilo
-     * Grafica, e qui i 33 KB di liste, task e scheda servono alla radio e al TLS. La libreria
-     * resta vuota e i comandi restano in coda senza effetto.
+     * Profilo Rete (kernel.h): niente lettore. Musica e File girano nel profilo Grafica, e qui i
+     * 30 KB di liste e task servono alla radio e al TLS: la libreria resta vuota e i comandi restano
+     * in coda senza effetto. La microSD si monta lo stesso (1-2 KB): lo swap c'e' anche con il Wi-Fi.
      */
+    storage_init();
     return;
 #endif
     E.music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
@@ -1046,6 +1076,7 @@ void media_init(void)
 #endif
     esp_mp3_dec_register();
     esp_aac_dec_register();
+    storage_listen(on_sd);
     storage_init();
     /* core 1 sotto la UI: decodifica nei tempi morti fra un frame e l'altro */
     xTaskCreatePinnedToCore(media_task, "media", 8192, NULL, PRIO_MEDIA, NULL, 1);

@@ -245,7 +245,7 @@ static void draw_library(float ox, float oy)
 {
     const uint16_t acc = ui_accent();
     gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "MUSIC", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
-    if (storage_state() == SD_ABSENT) {
+    if (!storage_present()) {
         draw_empty(ox, oy, "NO CARD", "Insert a microSD card");
         return;
     }

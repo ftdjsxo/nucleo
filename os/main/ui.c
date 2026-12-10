@@ -11,6 +11,8 @@
 #include "esp_timer.h"
 #include "gfx.h"
 #include "lcd.h"
+#include "swap.h"
+#include "storage.h"
 #include "clock.h"
 #include "dtpage.h"
 #include "kernel.h"
@@ -270,6 +272,8 @@ static void date_text(char *b, size_t n)
 #define TW          ((W - 2 * M - GAP) / 2)   /* due colonne: 74 a 172, 108 a 240 */
 #define GAP         8
 
+static void swap_text(char *b, size_t n);
+
 static frect_t home_tile_rect(int i)
 {
     const float y0 = 116, y1 = y0 + 86;
@@ -451,10 +455,35 @@ static void draw_home(float alpha)
             gfx_dottext(px, py + 28, 4.0f * s, 3.1f * s, b, C_TEXT, 1, 0.06f, ALIGN_LEFT, 1);
             gfx_text(px + gfx_dottext_width(b, 4.0f * s) + 3 * s, py + 38 * s, &font_label, ram ? "KB" : "", C_TEXT2, 1,
                      ALIGN_LEFT, 0);
+            const float yc = py + 66 * s + (r.h - 78 * s) / 2;
             const int lit = (int) lroundf(ram ? clampf(v * 1024.0f / (total ? total : 1) * 10, 0, 10) : clampf(v / 6, 0, 10));
-            for (int d = 0; d < 10; d++) {
-                gfx_dot(px + 2 + d * 5.4f * s, py + 66 * s + (r.h - 78 * s) / 2, 3.2f * s, d < lit ? (ram ? C_TEXT : accent()) : C_TEXT3,
-                        1);
+            const uint32_t sw_total = ram ? swap_total_bytes() : 0;
+            if (sw_total) {
+                /* con lo swap sulla microSD (swap.h) due barre: RAM libera, e sotto lo swap, acceso
+                   l'usato (almeno un punto se c'e' qualcosa) e spento il disponibile; il colore della
+                   seconda barra e' quello della scritta SWAP in alto e dell'usato a destra */
+                const uint32_t used = swap_used_bytes();
+                const int sl = used ? (int) clampf(ceilf(used * 10.0f / sw_total), 1, 10) : 0;
+                for (int d = 0; d < 10; d++) {
+                    const float dx = px + 2 + d * 5.4f * s;
+                    gfx_dot(dx, yc - 4 * s, 2.8f * s, d < lit ? C_TEXT : C_TEXT3, 1);
+                    gfx_dot(dx, yc + 4 * s, 2.8f * s, d < sl ? accent() : C_TEXT3, 1);
+                }
+                /* in alto a destra, sulla riga di RAM: SWAP e l'usato */
+                const float right = r.x + r.w - 11 * s;
+                char u[12];
+                if (used < 1000 * 1024) {
+                    snprintf(u, sizeof(u), "%uK", (unsigned) (used / 1024));
+                } else {
+                    snprintf(u, sizeof(u), "%.1fM", used / 1048576.0);
+                }
+                gfx_text(right, py + 19, &font_label, u, accent(), 1, ALIGN_RIGHT, 0.6f);
+                gfx_text(right - gfx_text_width(&font_label, u, 0.6f) - 4, py + 19, &font_label, "SWAP", C_TEXT2, 1,
+                         ALIGN_RIGHT, 1.2f);
+            } else {
+                for (int d = 0; d < 10; d++) {
+                    gfx_dot(px + 2 + d * 5.4f * s, yc, 3.2f * s, d < lit ? (ram ? C_TEXT : accent()) : C_TEXT3, 1);
+                }
             }
         } else if (i == 0) {
             const float pct = battery_pct();
@@ -528,6 +557,19 @@ static void fmt_sw(char *b, size_t n, float t)
     snprintf(b, n, "%02d:%02d.%02d", m, s, cs);
 }
 
+/* swap: "16K/2M", "1.2M/2M", "OFF" senza scheda */
+static void swap_text(char *b, size_t n)
+{
+    const uint32_t total = swap_total_bytes(), used = swap_used_bytes();
+    if (!total) {
+        snprintf(b, n, "OFF");
+    } else if (used < 1000 * 1024) {
+        snprintf(b, n, "%uK/%uM", (unsigned) (used / 1024), (unsigned) (total >> 20));
+    } else {
+        snprintf(b, n, "%.1fM/%uM", used / 1048576.0, (unsigned) (total >> 20));
+    }
+}
+
 /* Righe delle impostazioni, in coordinate della finestra */
 #define SET_ROW_Y(i)   (66 + (i) * 58)
 /* Luminosita' minima dello slider: la luce segue il quadrato (circa 4% qui), lo schermo resta leggibile
@@ -537,12 +579,13 @@ static void fmt_sw(char *b, size_t n, float t)
 #define BRIGHT_MIN  0.2f
 
 /* righe delle impostazioni: 0 accento, 1 prestazioni, 2 meno movimento, 3 luminosita', 4 Sync,
-   5 codice, 6 blocco automatico, 9 data e ora, 7 display, 8 versione. Senza rete (build leggera) niente Sync */
+   5 codice, 6 blocco automatico, 9 data e ora, 10 microSD, 7 display, 8 versione. Senza rete (build leggera)
+   niente Sync */
 #if NUCLEO_FULL || NUCLEO_BOARD_ILI9341
 /* sull'ESP32 la riga 4 e' il Wi-Fi: la sua pagina sta nel profilo Rete (kernel.h) */
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 9, 7, 8 };
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 9, 10, 7, 8 };
 #else
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 9, 7, 8 };
+static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 9, 10, 7, 8 };
 #endif
 #define SET_ROWS        ((int) sizeof(SET_IDS))
 #define SETTINGS_H      (SET_ROW_Y(SET_ROWS) + 12)
@@ -666,6 +709,37 @@ static void draw_settings_list(float ox, float oy)
             gfx_text(tx, y + 38, &font_label, v, C_TEXT2, 1, ALIGN_LEFT, 0.8f);
             for (int k = -2; k <= 2; k++) {
                 gfx_dot(ox + W - M - 22 + (2 - (k < 0 ? -k : k)) * 2.2f, y + 25 + k * 2.2f, 2.6f, C_TEXT2, 1);
+            }
+            break;
+        }
+        case 10: {
+            /* microSD: capacita' e swap, e il tasto per espellerla (o rimontarla) */
+            const sd_state_t sd = storage_state();
+            char v[40], sw[20];
+            const char *btn = sd == SD_READY ? "EJECT" : sd == SD_EJECTED ? "MOUNT" : NULL;
+            uint16_t vc = C_TEXT2;
+            if (storage_eject_refused()) {
+                snprintf(v, sizeof(v), "SWAP IN USE");
+                vc = accent();
+            } else if (sd == SD_READY) {
+                const double gb = storage_capacity() / 1e9;
+                swap_text(sw, sizeof(sw));
+                if (gb >= 10) {
+                    snprintf(v, sizeof(v), "%.0f GB  SWAP %s", gb, sw);
+                } else {
+                    snprintf(v, sizeof(v), "%.1f GB  SWAP %s", gb, sw);
+                }
+            } else {
+                snprintf(v, sizeof(v), "%s", sd == SD_PENDING ? "READING" : sd == SD_EJECTING ? "EJECTING"
+                                              : sd == SD_EJECTED ? "SAFE TO REMOVE" : "NO CARD");
+                vc = sd == SD_EJECTED ? accent() : C_TEXT2;
+            }
+            gfx_text(tx, y + 20, &font_body, "microSD", C_TEXT, 1, ALIGN_LEFT, 0);
+            gfx_text(tx, y + 38, &font_label, v, vc, 1, ALIGN_LEFT, 0.8f);
+            if (btn) {
+                const float bw = 58, bx = ox + W - M - 10 - bw;
+                gfx_rect(bx, y + 13, bw, 24, 12, C_TILE2, 1);
+                gfx_text(bx + bw / 2, y + 29, &font_label, btn, C_TEXT, 1, ALIGN_CENTER, 1.0f);
             }
             break;
         }
@@ -1368,6 +1442,12 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
                         lock_cycle_autolock();
                     } else if (i == 9) {
                         dt_page(true);
+                    } else if (i == 10 && x > W - M - 10 - 58 - 8) {
+                        if (storage_state() == SD_EJECTED) {
+                            storage_mount();
+                        } else {
+                            storage_eject();
+                        }
                     }
                 }
             }

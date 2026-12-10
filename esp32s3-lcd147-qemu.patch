@@ -4931,7 +4931,7 @@ index f9bd03f..279eb9a 100644
  
      return sd_req_rca_same(sd, req) ? sd_r1 : sd_r0;
 diff --git a/hw/sd/ssi-sd.c b/hw/sd/ssi-sd.c
-index 1594051..cde8e33 100644
+index 1594051..54cb47e 100644
 --- a/hw/sd/ssi-sd.c
 +++ b/hw/sd/ssi-sd.c
 @@ -65,6 +65,17 @@ struct ssi_sd_state {
@@ -4952,7 +4952,7 @@ index 1594051..cde8e33 100644
  };
  
  #define TYPE_SSI_SD "ssi-sd"
-@@ -100,6 +111,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(ssi_sd_state, SSI_SD)
+@@ -100,12 +111,32 @@ OBJECT_DECLARE_SIMPLE_TYPE(ssi_sd_state, SSI_SD)
  /* data accepted */
  #define DATA_RESPONSE_ACCEPTED  0x05
  
@@ -4969,7 +4969,23 @@ index 1594051..cde8e33 100644
  static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
  {
      ssi_sd_state *s = SSI_SD(dev);
-@@ -206,8 +227,12 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+     SDRequest request;
+     uint8_t longresp[16];
+ 
++    /*
++     * No card in the slot: nobody drives MISO and the pull-up reads 0xFF, as on a real
++     * module. (Answering "illegal command" would make a host wait for data that never comes.)
++     */
++    if (!sdbus_get_inserted(&s->sdbus)) {
++        s->mode = SSI_SD_CMD;
++        s->arglen = 0;
++        return 0xff;
++    }
++
+     /*
+      * Special case: allow CMD12 (STOP TRANSMISSION) while reading data.
+      *
+@@ -206,8 +237,12 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
                      status |= SSI_SDR_IDLE;
                  if (cardstatus & ERASE_RESET)
                      status |= SSI_SDR_ERASE_RESET;
@@ -4984,7 +5000,7 @@ index 1594051..cde8e33 100644
                  if (cardstatus & COM_CRC_ERROR)
                      status |= SSI_SDR_COM_CRC_ERROR;
                  if (cardstatus & ERASE_SEQ_ERROR)
-@@ -253,6 +278,10 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -253,6 +288,10 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
              DPRINTF("Response 0x%02x\n", s->response[s->response_pos]);
              return s->response[s->response_pos++];
          }
@@ -4995,7 +5011,7 @@ index 1594051..cde8e33 100644
          if (s->stopping) {
              s->stopping = 0;
              s->mode = SSI_SD_CMD;
-@@ -261,6 +290,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -261,6 +300,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
          if (sdbus_data_ready(&s->sdbus)) {
              DPRINTF("Data read\n");
              s->mode = SSI_SD_DATA_START;
@@ -5003,7 +5019,7 @@ index 1594051..cde8e33 100644
          } else {
              DPRINTF("End of command\n");
              s->mode = SSI_SD_CMD;
-@@ -269,8 +299,13 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -269,8 +309,13 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
      case SSI_SD_PREP_DATA:
          DPRINTF("Prepare data block (Nac)\n");
          s->mode = SSI_SD_DATA_START;
@@ -5017,7 +5033,7 @@ index 1594051..cde8e33 100644
          DPRINTF("Start read block\n");
          s->mode = SSI_SD_DATA_READ;
          s->response_pos = 0;
-@@ -287,6 +322,9 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -287,6 +332,9 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
      case SSI_SD_DATA_CRC16:
          val = (s->crc16 & 0xff00) >> 8;
          s->crc16 <<= 8;
@@ -5027,7 +5043,7 @@ index 1594051..cde8e33 100644
          s->response_pos++;
          if (s->response_pos == 2) {
              DPRINTF("CRC16 read end\n");
-@@ -318,6 +356,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
+@@ -318,6 +366,7 @@ static uint32_t ssi_sd_transfer(SSIPeripheral *dev, uint32_t val)
              s->arglen = 1;
              s->response[0] = DATA_RESPONSE_ACCEPTED;
              s->response_pos = 0;
@@ -5035,7 +5051,7 @@ index 1594051..cde8e33 100644
          }
          return SSI_DUMMY;
      }
-@@ -389,6 +428,20 @@ static void ssi_sd_reset(DeviceState *dev)
+@@ -389,6 +438,20 @@ static void ssi_sd_reset(DeviceState *dev)
      s->stopping = 0;
  }
  
@@ -5056,7 +5072,7 @@ index 1594051..cde8e33 100644
  static void ssi_sd_class_init(ObjectClass *klass, void *data)
  {
      DeviceClass *dc = DEVICE_CLASS(klass);
-@@ -398,6 +451,7 @@ static void ssi_sd_class_init(ObjectClass *klass, void *data)
+@@ -398,6 +461,7 @@ static void ssi_sd_class_init(ObjectClass *klass, void *data)
      k->transfer = ssi_sd_transfer;
      k->cs_polarity = SSI_CS_LOW;
      dc->vmsd = &vmstate_ssi_sd;
@@ -9312,6 +9328,9 @@ index dbf554a..f352d6f 100644
      int cur_stage;
      uint32_t protect_reg;
      QEMUTimer stage_timer;
+diff --git a/subprojects/.wraplock b/subprojects/.wraplock
+new file mode 100644
+index 0000000..e69de29
 diff --git a/target/xtensa/translate_tie_esp32s3.c b/target/xtensa/translate_tie_esp32s3.c
 index fe1e76d..6214a3f 100644
 --- a/target/xtensa/translate_tie_esp32s3.c

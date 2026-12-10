@@ -445,7 +445,7 @@ static void draw_grid(float ox, float oy)
 {
     gfx_dottext(ox + M + 4, oy + 16, 2.4f, 1.9f, "PHOTOS", C_TEXT2, 1, 0, ALIGN_LEFT, 1);
     const char *big = NULL, *small = NULL;
-    if (storage_state() == SD_ABSENT) {
+    if (!storage_present()) {
         big = "NO CARD";
         small = "Insert a microSD card";
     } else if (!media_library_ready()) {

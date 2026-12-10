@@ -28,6 +28,8 @@
 #include "vsync.h"
 #include "runloop.h"
 #include "clock.h"
+#include "storage.h"
+#include "swap.h"
 #include "kernel.h"
 #include "esp_sleep.h"
 #include "esp_rom_uart.h"
@@ -494,6 +496,8 @@ static void standby_run(void)
 #endif
     if (deep) {
         k_freeze(true);                     /* la radio non parte e non si ferma mentre si dorme */
+        storage_hold(true);                 /* e la microSD non lavora: niente controlli della scheda */
+        swap_hold(true);                    /* ne' parcheggi (stesso ordine del task della scheda) */
     }
     ESP_LOGI(TAG, "standby: schermo spento%s", deep ? ", light sleep" : ", CPU sveglia");
     if (deep) {
@@ -556,6 +560,8 @@ static void standby_run(void)
     }
 #endif
     if (deep) {
+        swap_hold(false);
+        storage_hold(false);
         k_freeze(false);
     }
     lcd_sleep(false);
@@ -708,6 +714,13 @@ void app_main(void)
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));
     heap_step("3 s");
+#if defined(NUCLEO_SWAP_TEST)
+    /* dopo il picco dell'avvio (le app preparano il lavoro pesante: per un attimo restano 6 KB liberi) */
+#if NUCLEO_NET
+    wifi_use(true);                 /* in Rete: lo swap con la radio accesa */
+#endif
+    swap_selftest_start();          /* prova dello swap sulla microSD (swap.h) */
+#endif
 #if NUCLEO_NET
     /* la copertina di Spotify vuole 32 KB contigui di IRAM (spotify_lite.c) */
     ESP_LOGI(TAG, "IRAM libera: blocco massimo %u byte",
