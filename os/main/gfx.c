@@ -404,6 +404,14 @@ void gfx_noclip(void)
     s_clip = s_base;
 }
 
+void gfx_get_clip(int *x0, int *y0, int *x1, int *y1)
+{
+    *x0 = s_clip.x0;
+    *y0 = s_clip.y0;
+    *x1 = s_clip.x1;
+    *y1 = s_clip.y1;
+}
+
 void gfx_base_clip(int x0, int y0, int x1, int y1)
 {
     const grect_t r = { (int16_t) x0, (int16_t) y0, (int16_t) x1, (int16_t) y1 };

@@ -50,6 +50,7 @@ extern uint32_t g_prof_cycles[8];
 void gfx_begin(void);
 void gfx_clip(float x0, float y0, float x1, float y1);
 void gfx_noclip(void);
+void gfx_get_clip(int *x0, int *y0, int *x1, int *y1);   /* il ritaglio di adesso (per rimetterlo) */
 void gfx_layer_alpha(float a);          /* moltiplica l'opacita' dei comandi successivi */
 float gfx_get_layer_alpha(void);
 /* Clip di base, in pixel interi: anche gfx_clip e gfx_noclip restano dentro questa zona */

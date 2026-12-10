@@ -22,6 +22,7 @@
 #include "font.h"
 #include "media.h"
 #include "storage.h"
+#include "nk.h"
 #include "runloop.h"
 #include "apps.h"
 #include "lcd.h"
@@ -57,8 +58,8 @@ typedef struct {
     uint32_t seq;
 } listing_t;
 
-enum { G_NONE, G_ROW, G_SCROLL, G_BACK, G_EJECT, G_MOUNT };
-enum { K_DIR, K_MUSIC, K_VIDEO, K_PHOTO, K_OTHER };
+enum { G_NONE, G_ROW, G_SCROLL, G_BACK, G_EJECT, G_MOUNT, G_PASTE };
+enum { K_DIR, K_MUSIC, K_VIDEO, K_PHOTO, K_OTHER, K_APP };
 
 static struct {
     char path[PATH_MAX_LEN];        /* relativo alla scheda: "" e' la radice */
@@ -81,6 +82,15 @@ static struct {
     uint32_t lib_ver;
     float now;
     sd_state_t sd;                  /* lo stato della scheda al frame prima */
+    float press_t;                  /* quando il dito si e' posato sulla riga (menu dopo mezzo secondo) */
+    bool held;
+    int menu_row;                   /* la riga del menu contestuale */
+    char clip[PATH_MAX_LEN + 110];  /* appunti: un file o una cartella da copiare o spostare */
+    bool clip_cut;
+    volatile bool working;          /* copia, spostamento o eliminazione in corso */
+    char note[40];
+    float note_t;
+    spring_t paste_s;
     spring_t eject_s;
 } F = { .info = -1 };
 
@@ -93,6 +103,7 @@ static const uint8_t ICON_NOTE[7]  = { 0x0F, 0x09, 0x09, 0x09, 0x3B, 0x7B, 0x30 
 static const uint8_t ICON_FILM[7]  = { 0x7F, 0x55, 0x7F, 0x41, 0x7F, 0x55, 0x7F };
 static const uint8_t ICON_PIC[7]   = { 0x7F, 0x41, 0x45, 0x41, 0x51, 0x6B, 0x7F };
 static const uint8_t ICON_DOC[7]   = { 0x7C, 0x46, 0x47, 0x41, 0x5D, 0x41, 0x7F };
+static const uint8_t ICON_PAR[7]   = { 0x7F, 0x41, 0x5D, 0x55, 0x5D, 0x41, 0x7F };     /* un'app: quadrato nel quadrato */
 
 static int kind_of(const entry_t *e)
 {
@@ -111,6 +122,9 @@ static int kind_of(const entry_t *e)
     }
     if (!strcasecmp(dot, ".jpg") || !strcasecmp(dot, ".jpeg")) {
         return K_PHOTO;
+    }
+    if (!strcasecmp(dot, ".par")) {
+        return K_APP;
     }
     return K_OTHER;
 }
@@ -343,7 +357,15 @@ static void files_draw(float ox, float oy)
         }
         return;
     }
-    if (storage_eject_refused()) {
+    if (F.clip[0] && sd == SD_READY && !big) {
+        /* qualcosa negli appunti: si incolla qui */
+        const float s = F.paste_s.x, pw = 64, px = ox + (root_ready ? EJECT_X - 22 - pw : W - M - pw);
+        gfx_rect(px + pw * (1 - s) / 2, oy + 8 + 24 * (1 - s) / 2, pw * s, 24 * s, 12 * s, ui_accent(), 1);
+        gfx_text(px + pw / 2, oy + 24, &font_label, F.working ? "..." : "PASTE", C_BG, 1, ALIGN_CENTER, 1.0f);
+    } else if (F.note[0] && F.now < F.note_t) {
+        gfx_text(ox + (root_ready ? EJECT_X - 18 : W - M - 4), oy + 24, &font_label, F.note, C_TEXT2, 1, ALIGN_RIGHT,
+                 0.6f);
+    } else if (storage_eject_refused()) {
         /* l'espulsione non e' andata: si dice perche' al posto del numero di file */
         gfx_text(ox + (root_ready ? EJECT_X - 18 : W - M - 4), oy + 24, &font_label, "SWAP IN USE", C_TEXT2, 1,
                  ALIGN_RIGHT, 0.6f);
@@ -369,11 +391,14 @@ static void files_draw(float ox, float oy)
         const float rw = (W - 2 * M) * sc, rh = ROW_H * sc;
         const float rx = ox + shift + W / 2 - rw / 2;
         gfx_rect(rx, y + ROW_H / 2 - rh / 2, rw, rh, 12 * sc, C_TILE, 1);
-        static const uint8_t *const ICONS[5] = { ICON_DIR, ICON_NOTE, ICON_FILM, ICON_PIC, ICON_DOC };
-        gfx_doticon(ox + shift + M + 10, y + ROW_H / 2 - 7, 2.0f, 1.7f, ICONS[k], k == K_DIR ? acc : C_TEXT2, 1);
-        char sub[32];
+        static const uint8_t *const ICONS[6] = { ICON_DIR, ICON_NOTE, ICON_FILM, ICON_PIC, ICON_DOC, ICON_PAR };
+        gfx_doticon(ox + shift + M + 10, y + ROW_H / 2 - 7, 2.0f, 1.7f, ICONS[k], k == K_DIR || k == K_APP ? acc : C_TEXT2,
+                    1);
+        char sub[40];
         if (k == K_DIR) {
             snprintf(sub, sizeof(sub), "FOLDER");
+        } else if (k == K_APP) {
+            snprintf(sub, sizeof(sub), "APP");
         } else {
             fmt_size(sub, sizeof(sub), e->size);
         }
@@ -422,6 +447,7 @@ static void files_open(void)
     spring_init(&F.enter, 0, 0.32f, 0.95f);
     spring_init(&F.info_s, 0, 0.3f, 0.9f);
     spring_init(&F.eject_s, 1, 0.3f, 0.7f);
+    spring_init(&F.paste_s, 1, 0.3f, 0.7f);
     F.sd = storage_state();
     F.g = G_NONE;
     F.row = -1;
@@ -450,6 +476,210 @@ static void files_close(void)
         media_play_path(F.play);
         F.play[0] = 0;
     }
+}
+
+static void open_entry(int i);
+static void load(void);
+
+/* ---------------------------------------------------------------- menu contestuale e azioni */
+
+static void full_path(char *out, size_t n, const char *name)
+{
+    snprintf(out, n, "%s%s/%s", SD_ROOT, F.path, name);
+}
+
+static void note(const char *s)
+{
+    snprintf(F.note, sizeof(F.note), "%s", s);
+    F.note_t = F.now + 2.5f;
+}
+
+typedef struct {
+    char a[PATH_MAX_LEN + 110], b[PATH_MAX_LEN + 110];
+    int op;                             /* 0 copia, 1 sposta, 2 elimina */
+    bool ok;
+} fop_t;
+
+static void fop_run(void *ctx)
+{
+    fop_t *o = ctx;
+    o->ok = o->op == 0 ? NFFileCopy(o->a, o->b) : o->op == 1 ? NFFileMove(o->a, o->b) : NFFileRemove(o->a);
+}
+
+static void fop_done(void *ctx)
+{
+    fop_t *o = ctx;
+    F.working = false;
+    static const char *const OK[3] = { "COPIED", "MOVED", "DELETED" };
+    note(o->ok ? OK[o->op] : "FAILED");
+    if (o->ok && o->op == 1) {
+        F.clip[0] = 0;
+    }
+    free(o);
+    media_rescan();                     /* la libreria e la lista si rileggono */
+    load();
+}
+
+static void fop_start(int op, const char *a, const char *b)
+{
+    fop_t *o = calloc(1, sizeof(*o));
+    if (!o || F.working) {
+        free(o);
+        return;
+    }
+    snprintf(o->a, sizeof(o->a), "%s", a);
+    snprintf(o->b, sizeof(o->b), "%s", b ? b : "");
+    o->op = op;
+    F.working = true;
+    if (!NFUtilityThread.dispatchThen(fop_run, fop_done, o)) {
+        F.working = false;
+        free(o);
+    }
+}
+
+static void paste_here(void)
+{
+    if (!F.clip[0] || F.working) {
+        return;
+    }
+    char dst[PATH_MAX_LEN + 110];
+    full_path(dst, sizeof(dst), NFPathName(F.clip));
+    if (!strcmp(dst, F.clip) || NFFileExists(dst)) {
+        /* stesso nome: "copia di" */
+        char name[100];
+        snprintf(name, sizeof(name), "copy of %.90s", NFPathName(F.clip));
+        full_path(dst, sizeof(dst), name);
+    }
+    fop_start(F.clip_cut ? 1 : 0, F.clip, dst);
+}
+
+static void delete_done(int result, void *ctx)
+{
+    (void) ctx;
+    if (result == 1 && F.menu_row >= 0 && F.menu_row < F.n) {
+        char p[PATH_MAX_LEN + 110];
+        full_path(p, sizeof(p), F.e[F.menu_row].name);
+        fop_start(2, p, NULL);
+    }
+}
+
+static void rename_done(const char *text, void *ctx)
+{
+    (void) ctx;
+    if (!text || !text[0] || strchr(text, '/') || F.menu_row < 0 || F.menu_row >= F.n) {
+        return;
+    }
+    char a[PATH_MAX_LEN + 110], b[PATH_MAX_LEN + 110];
+    full_path(a, sizeof(a), F.e[F.menu_row].name);
+    full_path(b, sizeof(b), text);
+    note(NFFileMove(a, b) ? "RENAMED" : "FAILED");
+    media_rescan();
+    load();
+}
+
+/* apre un file con l'app che lo dichiara nelle entitlement, o un .par */
+static bool open_with_app(const char *full, int k)
+{
+    if (k == K_APP) {
+        if (nk_launch(full, NULL)) {
+            ui_switch_app(&app_par);
+            return true;
+        }
+        note("CANNOT OPEN THIS APP");
+        return true;
+    }
+    const nk_app_info_t *a = nk_registry_for_type(NFPathExtension(full));
+    if (a && nk_launch(a->path, full)) {
+        ui_switch_app(&app_par);
+        return true;
+    }
+    return false;
+}
+
+enum { MI_OPEN, MI_COPY, MI_CUT, MI_PASTE, MI_RENAME, MI_DELETE, MI_HOME, MI_INFO, MI_N };
+
+static int s_menu_map[MI_N];
+
+static void menu_done(int index, void *ctx)
+{
+    (void) ctx;
+    const int i = F.menu_row;
+    if (index < 0 || i < 0 || i >= F.n) {
+        return;
+    }
+    const entry_t *e = &F.e[i];
+    char p[PATH_MAX_LEN + 110];
+    full_path(p, sizeof(p), e->name);
+    switch (s_menu_map[index]) {
+    case MI_OPEN:
+        open_entry(i);
+        break;
+    case MI_COPY:
+    case MI_CUT:
+        snprintf(F.clip, sizeof(F.clip), "%s", p);
+        F.clip_cut = s_menu_map[index] == MI_CUT;
+        note(F.clip_cut ? "CUT" : "COPIED TO CLIPBOARD");
+        break;
+    case MI_PASTE:
+        paste_here();
+        break;
+    case MI_RENAME:
+        NUIPromptPresent("Rename", e->name, rename_done, NULL);
+        break;
+    case MI_DELETE: {
+        char t[64];
+        snprintf(t, sizeof(t), "Delete %.40s?", e->name);
+        NUIAlertPresent(t, e->dir ? "The folder and everything in it will be deleted." : "This cannot be undone.",
+                        "DELETE", "CANCEL", true, delete_done, NULL);
+        break;
+    }
+    case MI_HOME:
+        note(nk_link_add(p) ? "ADDED TO HOME" : "HOME IS FULL");
+        break;
+    case MI_INFO: {
+        char sz[24], msg[96];
+        fmt_size(sz, sizeof(sz), e->size);
+        NFManifest m;
+        if (kind_of(e) == K_APP && nk_read_manifest(p, &m)) {
+            snprintf(msg, sizeof(msg), "App, %s. Opens: %s", sz, m.types[0] ? m.types : "nothing");
+        } else {
+            const time_t t = e->mtime;
+            struct tm tm;
+            gmtime_r(&t, &tm);
+            snprintf(msg, sizeof(msg), "%s, modified %02d.%02d.%04d", e->dir ? "Folder" : sz, tm.tm_mday, tm.tm_mon + 1,
+                     tm.tm_year + 1900);
+        }
+        NUIAlertPresent(e->name, msg, "OK", NULL, false, NULL, NULL);
+        break;
+    }
+    }
+}
+
+static void row_menu(int i)
+{
+    F.menu_row = i;
+    const entry_t *e = &F.e[i];
+    const bool app = kind_of(e) == K_APP;
+    static const char *const NAMES[MI_N] = { "Open", "Copy", "Cut", "Paste here", "Rename", "Delete", "Add to Home",
+                                             "Info" };
+    const char *items[MI_N];
+    int n = 0;
+    uint32_t destructive = 0, disabled = 0;
+    for (int k = 0; k < MI_N; k++) {
+        if (k == MI_HOME && !app) {
+            continue;
+        }
+        if (k == MI_PASTE && (!F.clip[0] || F.working)) {
+            disabled |= 1u << n;
+        }
+        if (k == MI_DELETE) {
+            destructive |= 1u << n;
+        }
+        s_menu_map[n] = k;
+        items[n++] = NAMES[k];
+    }
+    const float y = row_y(i) - F.list.pos + ROW_H / 2;
+    NUIContextMenuPresent(e->name, items, n, destructive, disabled, y, menu_done, NULL);
 }
 
 /* la scheda se ne va (espulsa o tolta): si lascia la lista e si torna alla radice */
@@ -495,6 +725,14 @@ static void files_frame(float now, float dt)
     spring_step(&F.enter, dt);
     spring_step(&F.info_s, dt);
     spring_step(&F.eject_s, dt);
+    spring_step(&F.paste_s, dt);
+    /* riga tenuta premuta: il suo menu */
+    if (F.g == G_ROW && !F.held && now - F.press_t > 0.45f && F.row >= 0 && F.row < F.n) {
+        F.held = true;
+        spring_params(&F.row_s, 0.38f, 0.58f);
+        spring_to(&F.row_s, 1);
+        row_menu(F.row);
+    }
 }
 
 static int row_at(float y)
@@ -520,6 +758,9 @@ static void open_entry(int i)
     snprintf(full, sizeof(full), "%s%s/%s", SD_ROOT, F.path, e->name);
     int kind = -1;
     const bool in_lib = media_find(full, &kind) >= 0;
+    if ((k == K_APP || !(k == K_MUSIC && in_lib)) && open_with_app(full, k)) {
+        return;
+    }
     if (k == K_MUSIC && in_lib && kind == 0) {
         /* parte quando File si chiude (il frame dopo): prima si libera la lista */
         snprintf(F.play, sizeof(F.play), "%s", full);
@@ -568,11 +809,33 @@ static void files_touch(int phase, float x, float y, float vx, float vy)
             spring_to(&F.back_s, 0.92f);
             return;
         }
+        if (F.clip[0] && y < 40 && x > W / 2 && !F.working) {
+            const float pw = 64, px = F.depth == 0 ? EJECT_X - 22 - pw : W - M - pw;
+            if (x >= px - 6 && x <= px + pw + 6) {
+                F.g = G_PASTE;
+                spring_params(&F.paste_s, 0.2f, 1.0f);
+                spring_to(&F.paste_s, 0.9f);
+                return;
+            }
+        }
         F.row = y > 40 ? row_at(y) : -1;
+        F.press_t = F.now;
+        F.held = false;
         if (F.row >= 0) {
             F.g = G_ROW;
             spring_params(&F.row_s, 0.2f, 1.0f);
             spring_to(&F.row_s, 0.96f);
+        }
+        return;
+    }
+    if (F.g == G_PASTE) {
+        if (phase >= 2) {
+            spring_params(&F.paste_s, 0.38f, 0.58f);
+            spring_to(&F.paste_s, 1);
+            if (phase == 2) {
+                paste_here();
+            }
+            F.g = G_NONE;
         }
         return;
     }
@@ -607,7 +870,7 @@ static void files_touch(int phase, float x, float y, float vx, float vy)
     } else if (F.g == G_ROW) {
         spring_params(&F.row_s, 0.38f, 0.58f);
         spring_to(&F.row_s, 1);
-        if (phase == 2 && F.row < F.n) {
+        if (phase == 2 && F.row < F.n && !F.held) {
             open_entry(F.row);
         }
     } else if (F.g == G_BACK) {

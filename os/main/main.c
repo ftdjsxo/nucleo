@@ -30,6 +30,7 @@
 #include "clock.h"
 #include "storage.h"
 #include "swap.h"
+#include "nk.h"
 #include "kernel.h"
 #include "esp_sleep.h"
 #include "esp_rom_uart.h"
@@ -710,6 +711,7 @@ void app_main(void)
     xTaskCreatePinnedToCore(ui_task, "ui", 8192, NULL, RL_PRIO_MAIN, NULL, 1);
     /* scheda, libreria e decoder in background, dopo la misura della scansione: la
      * calibrazione legge il pannello a raffica e non deve dividere il tempo con altro */
+    nk_init();                      /* Nucleo SDK: processi, app .par, notifiche della scheda */
     media_init();
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));

@@ -12,6 +12,7 @@
 #include "gfx.h"
 #include "lcd.h"
 #include "swap.h"
+#include "nk.h"
 #include "storage.h"
 #include "clock.h"
 #include "dtpage.h"
@@ -54,7 +55,7 @@ static const uint8_t ICON_GLYPH[7]    = { 0x08, 0x2A, 0x1C, 0x7F, 0x1C, 0x2A, 0x
 static const uint8_t ICON_SUN[7]      = { 0x49, 0x22, 0x1C, 0x5D, 0x1C, 0x22, 0x49 };
 
 enum { APP_SETTINGS, APP_TIMER, APP_SYSTEM, APP_GLYPH, APP_3D, APP_WATER, APP_PIANO, APP_MUSIC, APP_VIDEO, APP_PHOTOS,
-       APP_FILES, APP_SPOTIFY, APP_TERMINAL, APP_COUNT };
+       APP_FILES, APP_SPOTIFY, APP_TERMINAL, APP_PAR, APP_COUNT };
 /* tre barre: il suono che arriva da lontano (come in spotapp.c, per il tile del profilo Grafica) */
 static const uint8_t ICON_SPOTIFY_TILE[7] = { 0x00, 0x7E, 0x00, 0x3C, 0x00, 0x18, 0x00 };
 /* ">_" come in termapp.c */
@@ -66,7 +67,7 @@ static const uint8_t *APP_ICONS[APP_COUNT] = { ICON_SETTINGS, ICON_TIMER, ICON_S
 /* App nei loro file, con l'interfaccia di apps.h, e ordine dei tile nella home */
 /* (le coordinate dei tocchi di autopilot.c dipendono da quest'ordine: aggiornarle insieme) */
 #if NUCLEO_FULL
-static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
+static const app_t *const EXT[APP_COUNT] = { [APP_PAR] = &app_par, [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
                                              [APP_MUSIC] = &app_music, [APP_VIDEO] = &app_video,
                                              [APP_PHOTOS] = &app_photos, [APP_FILES] = &app_files,
                                              [APP_SPOTIFY] = &app_spotify };
@@ -78,7 +79,7 @@ static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_PHOTOS, AP
  * Grafica il suo tile fa il cambio. In fondo alla lista: le posizioni degli altri tile (e le
  * coordinate del copione del benchmark) restano quelle di prima.
  */
-static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
+static const app_t *const EXT[APP_COUNT] = { [APP_PAR] = &app_par, [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
                                              [APP_MUSIC] = &app_music, [APP_FILES] = &app_files,
 #if NUCLEO_NET
                                              [APP_SPOTIFY] = &app_spotify, [APP_TERMINAL] = &app_terminal,
@@ -88,7 +89,7 @@ static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_FILES, APP
                                     APP_TIMER, APP_SYSTEM, APP_SETTINGS, APP_SPOTIFY, APP_TERMINAL };
 #else
 /* versione leggera (senza PSRAM): niente Video, Photos e Spotify */
-static const app_t *const EXT[APP_COUNT] = { [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
+static const app_t *const EXT[APP_COUNT] = { [APP_PAR] = &app_par, [APP_3D] = &app_3d, [APP_WATER] = &app_water, [APP_PIANO] = &app_piano,
                                              [APP_MUSIC] = &app_music, [APP_FILES] = &app_files };
 static const uint8_t TILE_APP[] = { APP_3D, APP_WATER, APP_PIANO, APP_FILES, APP_MUSIC, APP_GLYPH,
                                     APP_TIMER, APP_SYSTEM, APP_SETTINGS };
@@ -126,12 +127,18 @@ static inline bool hit(frect_t r, float x, float y)
 
 enum {
     G_NONE, G_PENDING, G_HOME_SCROLL, G_CC_DRAG, G_CC_SLIDER, G_APP_DISMISS_UP, G_APP_DISMISS_BACK,
-    G_APP, G_APP_SCROLL, G_SWALLOW, G_SLIDER, G_LOCK,
+    G_APP, G_APP_SCROLL, G_SWALLOW, G_SLIDER, G_LOCK, G_OVERLAY,
 };
 
 /* Tile della home: 0 batteria, 1 core, 2..8 app, 9 uptime */
 #define TILE_UPTIME (2 + N_TILE_APPS)
-#define TILE_COUNT (TILE_UPTIME + 1)
+#define TILE_FIXED (TILE_UPTIME + 1)
+/* dopo l'uptime i collegamenti alle app .par (par.c): le posizioni dei tile di sistema non cambiano */
+#define TILE_COUNT_MAX (TILE_FIXED + NK_LINKS_MAX)
+static int tile_count(void)
+{
+    return TILE_FIXED + nk_links_count();
+}
 
 static struct {
     float now, dt;
@@ -148,7 +155,7 @@ static struct {
 
     /* home */
     scroller_t home;
-    spring_t tile_scale[TILE_COUNT];
+    spring_t tile_scale[TILE_COUNT_MAX];
 
     /* app */
     int app;                /* app aperta, -1 nessuna */
@@ -285,7 +292,7 @@ static frect_t home_tile_rect(int i)
     return (frect_t) { M + (k % 2) * (TW + GAP), y1 + (k / 2) * 74, TW, 66 };
 }
 
-#define HOME_ROWS       ((N_TILE_APPS + 2) / 2)     /* app e uptime, due per riga */
+#define HOME_ROWS       ((tile_count() - 2 + 1) / 2)    /* app, uptime e collegamenti, due per riga */
 #define HOME_CONTENT_H  (116 + 86 + (HOME_ROWS - 1) * 74 + 66 + 18)
 
 /* Tile sullo schermo, con lo scroll e la scala della pressione */
@@ -425,7 +432,7 @@ static void draw_home(float alpha)
              ALIGN_CENTER, 2.0f);
 
     /* Tile */
-    for (int i = 0; i < TILE_COUNT; i++) {
+    for (int i = 0; i < tile_count(); i++) {
         const float k = boot_k(0.3f + 0.05f * i);
         if (k <= 0) {
             continue;
@@ -513,6 +520,13 @@ static void draw_home(float alpha)
             const int app = TILE_APP[i - 2];
             gfx_doticon(px, py + 11 * s, 3.4f * s, 2.7f * s, app_icon(app), C_TEXT, 1);
             gfx_text(px, py + r.h - 11 * s, &font_body, app_name(app), C_TEXT, 1, ALIGN_LEFT, 0);
+        } else if (i >= TILE_FIXED) {
+            /* collegamento a un'app .par: icona e nome dalle sue entitlement */
+            const nk_app_info_t *l = nk_link(i - TILE_FIXED);
+            if (l) {
+                gfx_doticon(px, py + 11 * s, 3.4f * s, 2.7f * s, l->man.icon, accent(), 1);
+                ui_row_text(px, py + r.h - 11 * s, &font_body, l->man.name, C_TEXT, 1, r.w - 22 * s);
+            }
         } else {
             /* Uptime: anello di 30 punti che si accende un secondo alla volta */
             const float up = uptime();
@@ -1484,6 +1498,10 @@ static void touch_begin(float x, float y)
         return;
     }
     const bool app_open = U.app >= 0 && U.app_p.target > 0.5f;
+    if (nui_overlay_touch(0, x, y, 0, 0)) {
+        U.g = G_OVERLAY;            /* avviso, menu o richiesta di NucleoUI: i tocchi sono suoi */
+        return;
+    }
 
     if (U.cc.target > 0.5f || U.cc.x > 0.02f) {
         /* Centro di controllo aperto (o in movimento): lo si afferra */
@@ -1516,7 +1534,7 @@ static void touch_begin(float x, float y)
     if (app_open) {
         /* con la tastiera aperta i suoi tasti arrivano ai bordi: i gesti di chiusura si spengono */
         const bool kbd = (U.app == APP_SETTINGS && U.sync_on && syncui_keyboard()) ||
-                         (EXT[U.app] && EXT[U.app]->keyboard && EXT[U.app]->keyboard());
+                         (EXT[U.app] && EXT[U.app]->keyboard && EXT[U.app]->keyboard()) || NUIOverlayVisible();
         if (y > H - 28 && !kbd) {
             U.g = G_APP_DISMISS_UP;
             return;
@@ -1551,7 +1569,7 @@ static void touch_begin(float x, float y)
         return;
     }
     /* Home: tile premuto, poi si decide tra tocco e scroll */
-    for (int i = 0; i < TILE_COUNT; i++) {
+    for (int i = 0; i < tile_count(); i++) {
         if (hit(tile_on_screen(i), x, y) && y > 24) {
             U.press = i;
             press_begin(&U.tile_scale[i]);
@@ -1567,7 +1585,7 @@ static void cancel_press(void)
         U.press = -1;
         return;
     }
-    if (U.press >= 0 && U.press < TILE_COUNT) {
+    if (U.press >= 0 && U.press < TILE_COUNT_MAX) {
         press_end(&U.tile_scale[U.press]);
     } else if (U.press >= 200) {
         press_end(&U.cc_scale[U.press - 200]);
@@ -1582,6 +1600,10 @@ static void touch_move(float x, float y)
     U.last_touch = U.now;
     if (U.g == G_LOCK) {
         lock_touch(1, x, y, 0, 0);
+        return;
+    }
+    if (U.g == G_OVERLAY) {
+        nui_overlay_touch(1, x, y, 0, 0);
         return;
     }
     const float dx = x - U.x0, dy = y - U.y0;
@@ -1668,6 +1690,12 @@ static void touch_end(float x, float y, float vx, float vy)
         U.g = G_NONE;
         return;
     }
+    if (U.g == G_OVERLAY) {
+        const bool short_tap = fabsf(x - U.x0) < 12 && fabsf(y - U.y0) < 12;
+        nui_overlay_touch(short_tap ? 2 : 3, x, y, vx, vy);
+        U.g = G_NONE;
+        return;
+    }
     const bool tap = U.g == G_PENDING;
     switch (U.g) {
     case G_PENDING:
@@ -1708,6 +1736,11 @@ static void touch_end(float x, float y, float vx, float vy)
             U.press = -1;
             if (i >= 2 && i < TILE_UPTIME) {
                 open_app(i, TILE_APP[i - 2]);
+            } else if (i >= TILE_FIXED) {
+                const nk_app_info_t *l = nk_link(i - TILE_FIXED);
+                if (l && nk_launch(l->path, NULL)) {
+                    open_app(i, APP_PAR);
+                }
             } else {
                 open_app(i, APP_SYSTEM);    /* batteria, temperatura e uptime aprono System */
             }
@@ -1912,7 +1945,7 @@ void ui_init(void)
     U.press = -1;
     U.boot_t0 = 0.15f;
     scroller_init(&U.home, 0, HOME_CONTENT_H - H);
-    for (int i = 0; i < TILE_COUNT; i++) {
+    for (int i = 0; i < TILE_COUNT_MAX; i++) {       /* anche i collegamenti che arriveranno */
         spring_init(&U.tile_scale[i], 1, 0.35f, 0.6f);
     }
     for (int i = 0; i < 6; i++) {
@@ -2028,8 +2061,57 @@ static void leak_test(float now)
 }
 #endif
 
+/* collegamento tenuto premuto nella home: il suo menu */
+static int s_link_menu = -1;
+
+static void link_menu_done(int index, void *ctx)
+{
+    (void) ctx;
+    const int i = s_link_menu;
+    s_link_menu = -1;
+    const nk_app_info_t *l = nk_link(i);
+    if (index == 0 && l && nk_launch(l->path, NULL)) {
+        open_app(TILE_FIXED + i, APP_PAR);
+    } else if (index == 1) {
+        nk_link_remove(i);
+    }
+}
+
+static void link_hold(void)
+{
+    static float t0;
+    static int pressed = -1;
+    if (U.press != pressed) {
+        pressed = U.press;
+        t0 = U.now;
+    }
+    if (U.g == G_PENDING && U.app < 0 && pressed >= TILE_FIXED && pressed < tile_count() && U.now - t0 > 0.5f) {
+        const int i = pressed - TILE_FIXED;
+        const nk_app_info_t *l = nk_link(i);
+        cancel_press();
+        pressed = -1;
+        U.g = G_SWALLOW;
+        if (l) {
+            static const char *const ITEMS[] = { "Open", "Remove from Home" };
+            s_link_menu = i;
+            const frect_t r = tile_on_screen(TILE_FIXED + i);
+            NUIContextMenuPresent(l->man.name, ITEMS, 2, 1u << 1, 0, r.y + r.h / 2, link_menu_done, NULL);
+        }
+    }
+}
+
+void ui_go_home(void)
+{
+    if (U.app >= 0) {
+        close_app(0);
+    }
+}
+
 void ui_frame(float now, float dt, const touch_state_t *t)
 {
+    nui_overlay_frame(now, dt);
+    link_hold();
+    U.home.max = HOME_CONTENT_H - H > 0 ? HOME_CONTENT_H - H : 0;
 #if defined(NUCLEO_LEAK_TEST) && NUCLEO_NET
     leak_test(now);
 #endif
@@ -2156,7 +2238,7 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     if (U.app == APP_SETTINGS) {
         scroller_step(&U.settings, dt);
     }
-    for (int i = 0; i < TILE_COUNT; i++) {
+    for (int i = 0; i < tile_count(); i++) {
         spring_step(&U.tile_scale[i], dt);
     }
     for (int i = 0; i < 6; i++) {
@@ -2273,6 +2355,7 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     if (covered && !app_fullscreen(U.app)) {
         draw_status_bar(1, false);
     }
+    nui_overlay_draw(0, 0);         /* avvisi, menu e richieste di NucleoUI, sopra l'app (o la home) */
     draw_cc();
     draw_hud();
     lock_draw();

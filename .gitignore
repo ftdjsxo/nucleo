@@ -19,6 +19,8 @@
 !/os/web-lite/
 !/os/assets/
 !/os/tools/
+!/os/sdk/
+/os/sdk/build/
 !/os/CMakeLists.txt
 !/os/sdkconfig.defaults
 !/os/sdkconfig.board
