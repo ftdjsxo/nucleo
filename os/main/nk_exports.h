@@ -58,6 +58,7 @@ static const nk_export_t EXPORTS[] = {
     E(NFHTTPRequestStart), E(NFHTTPRequestCancel), E(NFHTTPRequestStatus), E(NFNetworkUse), E(NFNetworkConnected),
     E(NFNetworkSetDelegate), E(NFNetworkGetState),
     E(NFWebFormPresent), E(NFWebFormAddress), E(NFWebFormDismiss), E(NFTextToASCII),
+    E(NFScriptGuide), E(NFScriptInstall),
     E(NFTimeMicros), E(NFLog), E(NFMemoryAvailable),
     /* NucleoUI */
     E(NUIColorAccent), E(NUITextWidth), E(NUIScreenWidth), E(NUIScreenHeight), E(NUISpringStep),

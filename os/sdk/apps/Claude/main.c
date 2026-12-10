@@ -33,6 +33,11 @@ NUCLEO_APP("Claude", "\x3E\x41\x55\x41\x3E\x20\x40", "", 0, 7 * 1024);
 #define REPLY_FILE      "reply.part"    /* i blocchi della risposta in arrivo */
 #define MEM_HIST_MAX    (6 * 1024)      /* senza scheda: gli ultimi scambi */
 #define SHOW_MAX        (12 * 1024)     /* il testo sullo schermo */
+/* le app che Claude scrive (NucleoScript, NFScriptGuide): una conversazione a parte, con la guida come istruzioni */
+#define GEN_FILE        "app.json"      /* la conversazione dell'app in lavorazione (come HIST_FILE) */
+#define CODE_FILE       "app.js"        /* il testo della risposta, in chiaro: NFScriptInstall lo legge */
+#define GEN_TOKENS      16000
+#define GEN_ROUNDS      3               /* la prima risposta e fino a due correzioni */
 
 static const char SYSTEM[] =
     "You are Claude, chatting on Nucleo, a tiny handheld computer with a 240x320 screen whose font shows plain "
@@ -52,7 +57,7 @@ static const struct {
 
 enum { P_LINE, P_STRING, P_RAW, P_SKIP };           /* l'analisi di una riga dello stream */
 enum { B_NONE, B_TEXT, B_THINK, B_RAW };            /* il blocco della risposta in corso */
-enum { COMPOSE_MESSAGE, COMPOSE_KEY };              /* che cosa si scrive a pagina intera */
+enum { COMPOSE_MESSAGE, COMPOSE_KEY, COMPOSE_APP };     /* che cosa si scrive a pagina intera */
 
 typedef struct {
     NUIViewController vc;
@@ -108,6 +113,20 @@ static struct {
     char err_body[200];                 /* una risposta d'errore (non 200) */
     size_t err_len;
 
+    /* un'app in lavorazione: il giro (0: chat), il codice che arriva, la guida mandata a pezzi come stringa JSON */
+    int gen;
+    char code[256];
+    size_t code_len;
+    bool code_lost;
+    const char *guide;
+    size_t guide_len, sys_len, mid_len;
+    size_t sys_unit;
+    char sys_pend[8];
+    uint8_t sys_pn, sys_pi;
+    int gen_result;
+    char app_name[24];
+    char app_err[160];
+
     /* testo per lo schermo: dal task della richiesta al thread principale (un produttore, un consumatore) */
     char ring[768];
     volatile uint32_t ring_head, ring_tail;
@@ -119,11 +138,17 @@ static struct {
 
 /* ---------------------------------------------------------------- conversazione: scheda o RAM */
 
+/* la conversazione della chat, o quella dell'app in lavorazione */
+static const char *hist_file(void)
+{
+    return C.gen ? GEN_FILE : HIST_FILE;
+}
+
 static bool hist_append(const char *s, size_t n)
 {
     if (C.lib) {
-        return NFLibrarySize(HIST_FILE) >= 0 ? NFLibraryAppend(HIST_FILE, s, n)
-                                             : NFLibraryWrite(HIST_FILE, s, n, NFLibraryEncrypted);
+        return NFLibrarySize(hist_file()) >= 0 ? NFLibraryAppend(hist_file(), s, n)
+                                               : NFLibraryWrite(hist_file(), s, n, NFLibraryEncrypted);
     }
     if (C.mem_hist_len + n > MEM_HIST_MAX) {
         return false;
@@ -143,7 +168,7 @@ static bool hist_append(const char *s, size_t n)
 static size_t hist_size(void)
 {
     if (C.lib) {
-        const int32_t n = NFLibrarySize(HIST_FILE);
+        const int32_t n = NFLibrarySize(hist_file());
         return n > 0 ? (size_t) n : 0;
     }
     return C.mem_hist_len;
@@ -152,7 +177,7 @@ static size_t hist_size(void)
 static int hist_read(size_t off, char *buf, size_t n)
 {
     if (C.lib) {
-        return NFLibraryRead(HIST_FILE, (uint32_t) off, buf, n);
+        return NFLibraryRead(hist_file(), (uint32_t) off, buf, n);
     }
     const char *b = C.mem_hist ? NFDataBytes(C.mem_hist) : NULL;
     if (!b || off > C.mem_hist_len) {
@@ -280,8 +305,32 @@ static void show_utf_flush(bool all)
     C.utf_len = keep;
 }
 
+/* il testo della risposta di un'app, com'e' (decodificato), nella Library: lo legge NFScriptInstall */
+static void code_flush(void)
+{
+    if (!C.code_len) {
+        return;
+    }
+    if (!(NFLibrarySize(CODE_FILE) >= 0 ? NFLibraryAppend(CODE_FILE, C.code, C.code_len)
+                                        : NFLibraryWrite(CODE_FILE, C.code, C.code_len, NFLibraryPlain))) {
+        C.code_lost = true;
+    }
+    C.code_len = 0;
+}
+
+static void code_byte(char c)
+{
+    if (C.code_len == sizeof(C.code)) {
+        code_flush();
+    }
+    C.code[C.code_len++] = c;
+}
+
 static void show_byte(char c)
 {
+    if (C.gen) {
+        code_byte(c);
+    }
     if (C.utf_len >= sizeof(C.utf) - 4) {
         show_utf_flush(false);
     }
@@ -671,28 +720,80 @@ static void parse_byte(char c)
 
 /* ---------------------------------------------------------------- la richiesta */
 
+/* un carattere della guida come JSON */
+static size_t json_char(char ch, char out[8])
+{
+    if (ch == '"' || ch == '\\') {
+        out[0] = '\\';
+        out[1] = ch;
+        return 2;
+    }
+    if (ch == '\n') {
+        out[0] = '\\';
+        out[1] = 'n';
+        return 2;
+    }
+    if ((unsigned char) ch < 0x20) {
+        snprintf(out, 8, "\\u%04x", (unsigned char) ch);
+        return 6;
+    }
+    out[0] = ch;
+    return 1;
+}
+
+/* la guida (nel firmware, qualche KB) come stringa JSON, generata mentre si manda: virgolette, caratteri, virgolette */
+static size_t sys_fill(char *buf, size_t n)
+{
+    size_t k = 0;
+    while (k < n) {
+        if (C.sys_pi < C.sys_pn) {
+            buf[k++] = C.sys_pend[C.sys_pi++];
+            continue;
+        }
+        if (C.sys_unit > C.guide_len + 1) {
+            break;
+        }
+        if (C.sys_unit == 0 || C.sys_unit == C.guide_len + 1) {
+            C.sys_pend[0] = '"';
+            C.sys_pn = 1;
+        } else {
+            C.sys_pn = (uint8_t) json_char(C.guide[C.sys_unit - 1], C.sys_pend);
+        }
+        C.sys_pi = 0;
+        C.sys_unit++;
+    }
+    return k;
+}
+
 static size_t body_cb(NFHTTPRequest *r, char *buf, size_t cap, void *ctx)
 {
     (void) r;
     (void) ctx;
+    static const char MID[] = ",\"messages\":[", TAIL[] = "]}";
     size_t o = C.body_off, k = 0;
-    /* testa, conversazione, il messaggio nuovo, coda */
-    if (o < C.head_len) {
-        k = C.head_len - o < cap ? C.head_len - o : cap;
+    /* testa, istruzioni (per un'app), conversazione, il messaggio nuovo, coda */
+    const size_t e_head = C.head_len, e_sys = e_head + C.sys_len, e_mid = e_sys + C.mid_len,
+                 e_hist = e_mid + C.hist_len, e_user = e_hist + C.user_len;
+    if (o < e_head) {
+        k = e_head - o < cap ? e_head - o : cap;
         memcpy(buf, C.head + o, k);
-    } else if (o < C.head_len + C.hist_len) {
-        const int g = hist_read(o - C.head_len, buf, cap < C.hist_len - (o - C.head_len) ? cap : C.hist_len - (o - C.head_len));
+    } else if (o < e_sys) {
+        k = sys_fill(buf, e_sys - o < cap ? e_sys - o : cap);
+    } else if (o < e_mid) {
+        k = e_mid - o < cap ? e_mid - o : cap;
+        memcpy(buf, MID + (o - e_sys), k);
+    } else if (o < e_hist) {
+        const int g = hist_read(o - e_mid, buf, cap < e_hist - o ? cap : e_hist - o);
         k = g > 0 ? (size_t) g : 0;
-    } else if (o < C.head_len + C.hist_len + C.user_len) {
-        const size_t u = o - C.head_len - C.hist_len;
+    } else if (o < e_user) {
+        const size_t u = o - e_hist;
         const char *j = C.user_json ? NFDataBytes(C.user_json) : NULL;
         k = !j ? 0 : C.user_len - u < cap ? C.user_len - u : cap;
         if (j) {
             memcpy(buf, j + u, k);
         }
     } else if (o < C.body_len) {
-        static const char TAIL[] = "]}";
-        const size_t t = o - C.head_len - C.hist_len - C.user_len;
+        const size_t t = o - e_user;
         k = 2 - t < cap ? 2 - t : cap;
         memcpy(buf, TAIL + t, k);
     }
@@ -775,6 +876,9 @@ static void saved(void *ctx)
     set_idle();
 }
 
+static void gen_job(void *ctx);
+static void gen_done(void *ctx);
+
 static void end_cb(NFHTTPRequest *r, int status, const char *error, void *ctx)
 {
     (void) ctx;
@@ -805,6 +909,12 @@ static void end_cb(NFHTTPRequest *r, int status, const char *error, void *ctx)
     show_text(a);
     /* nella conversazione solo uno scambio riuscito (se no si manda di nuovo la domanda) */
     if (!error && status == 200 && !C.error[0] && strcmp(C.stop, "refusal") && C.nblocks > 0) {
+        if (C.gen) {
+            /* un'app: lo scambio nella sua conversazione, poi la prova e l'installazione (scheda, compilazione) */
+            show_text("(Checking the app on this device...)\n");
+            NFUtilityThread.dispatchThen(gen_job, gen_done, NULL);
+            return;
+        }
         NFUtilityThread.dispatchThen(save_exchange, saved, NULL);
         if (C.reply_lost) {
             show_text("(This exchange is too long to keep in memory without a microSD.)\n\n");
@@ -818,6 +928,7 @@ static void end_cb(NFHTTPRequest *r, int status, const char *error, void *ctx)
 static void set_idle(void)
 {
     C.busy = false;
+    C.gen = 0;
     NFRelease(C.user_json);
     C.user_json = NULL;
     if (C.chat) {
@@ -827,44 +938,61 @@ static void set_idle(void)
 
 static const NFHTTPHandler CHAT = { body_cb, response_cb, data_cb, end_cb };
 
-static void send_message(const char *text)
+/* una richiesta: il messaggio text dopo la conversazione (della chat, o dell'app se C.gen); shown sullo schermo */
+static bool request(const char *text, const char *shown)
 {
-    if (C.busy || !text || !text[0] || !C.key[0]) {
-        return;
-    }
     /* il messaggio come JSON, della misura giusta (fuori dalla zona dell'app) */
     size_t need = 48;
     for (const char *t = text; *t; t++) {
         need += (unsigned char) *t < 0x20 ? 6 : (*t == '"' || *t == '\\') ? 2 : 1;
     }
+    NFRelease(C.user_json);
     C.user_json = NFDataCreate(need);
     char *uj = C.user_json ? NFDataBytes(C.user_json) : NULL;
     if (!uj) {
         NFRelease(C.user_json);
         C.user_json = NULL;
         NUIAlertPresent("Too long", "There isn't memory for this message.", "OK", NULL, false, NULL, NULL);
-        return;
+        return false;
     }
     size_t o = (size_t) snprintf(uj, need, "{\"role\":\"user\",\"content\":");
     o += json_quote(text, uj + o, need - o - 2);
     uj[o++] = '}';
     uj[o] = 0;
     C.user_len = o;
-    /* la testa: modello, limiti, istruzioni */
-    char sys[300];
-    json_quote(SYSTEM, sys, sizeof(sys));
+    /* la testa: modello, limiti, istruzioni (per un'app la guida di NucleoScript, mandata a pezzi da body_cb) */
     const int m = C.model;
-    C.head_len = (size_t) snprintf(C.head, sizeof(C.head),
-                                   "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"output_config\":{\"effort\":\"low\"},%s"
-                                   "\"system\":%s,\"messages\":[",
-                                   MODELS[m].id, MAX_TOKENS, MODELS[m].fallbacks ? "\"fallbacks\":\"default\"," : "", sys);
+    C.sys_len = C.mid_len = 0;
+    if (C.gen) {
+        C.guide = NFScriptGuide();
+        C.guide_len = strlen(C.guide);
+        C.sys_len = 2;
+        for (size_t i = 0; i < C.guide_len; i++) {
+            char t[8];
+            C.sys_len += json_char(C.guide[i], t);
+        }
+        C.mid_len = 13;                 /* ,"messages":[ */
+        C.sys_unit = 0;
+        C.sys_pn = C.sys_pi = 0;
+        C.head_len = (size_t) snprintf(C.head, sizeof(C.head),
+                                       "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,"
+                                       "\"output_config\":{\"effort\":\"medium\"},%s\"system\":",
+                                       MODELS[m].id, GEN_TOKENS, MODELS[m].fallbacks ? "\"fallbacks\":\"default\"," : "");
+    } else {
+        char sys[300];
+        json_quote(SYSTEM, sys, sizeof(sys));
+        C.head_len = (size_t) snprintf(C.head, sizeof(C.head),
+                                       "{\"model\":\"%s\",\"max_tokens\":%d,\"stream\":true,\"output_config\":{\"effort\":\"low\"},%s"
+                                       "\"system\":%s,\"messages\":[",
+                                       MODELS[m].id, MAX_TOKENS, MODELS[m].fallbacks ? "\"fallbacks\":\"default\"," : "", sys);
+    }
     if (C.head_len >= sizeof(C.head) - 1) {
         show_text("(Internal error: request header too long)\n\n");
         set_idle();
-        return;
+        return false;
     }
     C.hist_len = hist_size();
-    C.body_len = C.head_len + C.hist_len + C.user_len + 2;
+    C.body_len = C.head_len + C.sys_len + C.mid_len + C.hist_len + C.user_len + 2;
     C.body_off = 0;
     /* lo stream da capo */
     C.status = 0;
@@ -880,17 +1008,17 @@ static void send_message(const char *text)
     C.err_body[0] = 0;
     s_raw_known = false;
     reply_reset();
-    /* sullo schermo */
-    char shown[600];
-    char t[560];
-    NFTextToASCII(text, strlen(text), t, sizeof(t));
-    snprintf(shown, sizeof(shown), "> %s\n\n", t);
+    if (C.gen) {
+        NFLibraryRemove(CODE_FILE);
+        C.code_len = 0;
+        C.code_lost = false;
+    }
     show_text(shown);
     C.follow = true;
     C.req = NFHTTPRequestCreate("POST", API_MESSAGES);
     if (!C.req) {
         set_idle();
-        return;
+        return false;
     }
     NFHTTPRequestSetHeader(C.req, "x-api-key", C.key);
     NFHTTPRequestSetHeader(C.req, "anthropic-version", API_VERSION);
@@ -906,7 +1034,108 @@ static void send_message(const char *text)
         C.req = NULL;
         show_text("(Couldn't start the request: not enough memory)\n\n");
         set_idle();
+        return false;
     }
+    return true;
+}
+
+static void send_message(const char *text)
+{
+    if (C.busy || !text || !text[0] || !C.key[0]) {
+        return;
+    }
+    char shown[600];
+    char t[560];
+    NFTextToASCII(text, strlen(text), t, sizeof(t));
+    snprintf(shown, sizeof(shown), "> %s\n\n", t);
+    request(text, shown);
+}
+
+/* ---------------------------------------------------------------- app scritte da Claude */
+
+/* sul thread di lavoro: lo scambio nella conversazione dell'app, poi NFScriptInstall (compila, prova, installa) */
+static void gen_job(void *ctx)
+{
+    (void) ctx;
+    save_exchange(NULL);
+    code_flush();
+    C.app_name[0] = C.app_err[0] = 0;
+    if (C.code_lost) {
+        C.gen_result = -1;
+        snprintf(C.app_err, sizeof(C.app_err), "the reply couldn't be saved on the microSD");
+        return;
+    }
+    C.gen_result = NFScriptInstall(CODE_FILE, C.app_name, sizeof(C.app_name), C.app_err, sizeof(C.app_err));
+}
+
+static void gen_cleanup(void *ctx)
+{
+    (void) ctx;
+    NFLibraryRemove(GEN_FILE);
+    NFLibraryRemove(CODE_FILE);
+}
+
+static void gen_done(void *ctx)
+{
+    (void) ctx;
+    char m[320], a[320];
+    if (!C.gen) {
+        /* fermata mentre si provava: niente correzioni; se e' installata lo si dice comunque */
+        if (C.gen_result == 0) {
+            snprintf(m, sizeof(m), "\nInstalled \"%s\".\n\n", C.app_name);
+            NFTextToASCII(m, strlen(m), a, sizeof(a));
+            show_text(a);
+        }
+        NFUtilityThread.dispatch(gen_cleanup, NULL);
+        return;
+    }
+    if (C.gen_result == 0) {
+        snprintf(m, sizeof(m), "\nInstalled \"%s\": it's on the home screen (if there's room) and in Files > apps > "
+                               "Claude.\n\n", C.app_name);
+    } else if (C.gen_result == 1 && C.gen < GEN_ROUNDS) {
+        /* un errore del codice: torna a Claude, che manda l'app corretta (la conversazione dell'app continua) */
+        C.gen++;
+        char fix[300];
+        snprintf(fix, sizeof(fix), "Nucleo couldn't run this app: %s. Fix it and send the whole app again, in the "
+                                   "same format.", C.app_err);
+        snprintf(m, sizeof(m), "\n(Nucleo found a problem: %s. Claude is fixing it.)\n\n", C.app_err);
+        NFTextToASCII(m, strlen(m), a, sizeof(a));
+        request(fix, a);
+        return;
+    } else {
+        snprintf(m, sizeof(m), "\n(The app couldn't be made: %s)\n\n", C.app_err[0] ? C.app_err : "unknown error");
+    }
+    NFTextToASCII(m, strlen(m), a, sizeof(a));
+    show_text(a);
+    NFUtilityThread.dispatch(gen_cleanup, NULL);
+    set_idle();
+}
+
+static void make_app(const char *desc)
+{
+    if (C.busy || !desc || !desc[0] || !C.key[0]) {
+        return;
+    }
+    C.lib = NFLibraryAvailable();
+    if (!C.lib) {
+        NUIAlertPresent("No microSD", "The apps Claude writes are saved on the microSD: insert one first.", "OK", NULL,
+                        false, NULL, NULL);
+        return;
+    }
+    const size_t n = strlen(desc);
+    char *msg = malloc(n + 32);
+    if (!msg) {
+        return;
+    }
+    snprintf(msg, n + 32, "Write this app: %s", desc);
+    char shown[300], t[260];
+    NFTextToASCII(desc, n, t, sizeof(t));
+    snprintf(shown, sizeof(shown), "> New app: %s\n\n", t);
+    C.gen = 1;
+    NFLibraryRemove(GEN_FILE);          /* un'app nuova: la sua conversazione da capo */
+    request(msg, shown);
+    memset(msg, 0, n);
+    free(msg);
 }
 
 static void stop_message(void)
@@ -1058,6 +1287,8 @@ static void menu_chosen(int index, void *ctx)
         }
         NUIContextMenuPresent("Model", names, NMODELS, 0, 0, 120, model_chosen, NULL);
     } else if (index == 2) {
+        compose(COMPOSE_APP);
+    } else if (index == 3) {
         NUIAlertPresent("Sign out", "The API key is removed from this device.", "Sign out", "Cancel", true, signout_done, NULL);
     }
 }
@@ -1067,8 +1298,11 @@ static void chat_right(NUIViewController *vc)
     (void) vc;
     static char model_item[32];
     snprintf(model_item, sizeof(model_item), "Model: %s", MODELS[C.model].name);
-    const char *items[3] = { "New chat", model_item, "Sign out" };
-    NUIContextMenuPresent("Claude", items, 3, 1u << 2, C.busy ? 1u : 0, 60, menu_chosen, NULL);
+    C.lib = NFLibraryAvailable();
+    /* "New app": l'app finisce sulla scheda, e Claude deve essere libero */
+    const char *items[4] = { "New chat", model_item, "New app", "Sign out" };
+    const uint32_t off = (C.busy ? 1u : 0) | (C.busy || !C.lib || !C.key[0] ? 1u << 2 : 0);
+    NUIContextMenuPresent("Claude", items, 4, 1u << 3, off, 60, menu_chosen, NULL);
 }
 
 /* ---------------------------------------------------------------- scrivere */
@@ -1093,8 +1327,8 @@ static void compose_load(NUIViewController *vc)
     NUIViewAddSubview(vc->view, &c->text->scroll.view);
     NFRelease(c->text);
     NUITextViewSetText(c->text, "", 0);
-    NUIViewControllerSetTitle(vc, c->mode == COMPOSE_KEY ? "API key" : "Message");
-    NUIViewControllerSetRightItem(vc, c->mode == COMPOSE_KEY ? "SAVE" : "SEND", true);
+    NUIViewControllerSetTitle(vc, c->mode == COMPOSE_KEY ? "API key" : c->mode == COMPOSE_APP ? "New app" : "Message");
+    NUIViewControllerSetRightItem(vc, c->mode == COMPOSE_KEY ? "SAVE" : c->mode == COMPOSE_APP ? "MAKE" : "SEND", true);
 }
 
 static void compose_appear(NUIViewController *vc)
@@ -1127,6 +1361,8 @@ static void compose_right(NUIViewController *vc)
     if (t[a]) {
         if (mode == COMPOSE_KEY) {
             key_received(t + a, NULL);
+        } else if (mode == COMPOSE_APP) {
+            make_app(t + a);
         } else {
             send_message(t + a);
         }

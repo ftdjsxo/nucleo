@@ -2365,8 +2365,9 @@ void ui_frame(float now, float dt, const touch_state_t *t)
 #endif
     }
     U.boot_was_down = boot_down;
-#if NUCLEO_BOARD_ILI9341
-    /* qualche secondo sulla schermata di blocco senza tocchi: si spegne davvero (main.c, standby) */
+#if NUCLEO_BOARD_ILI9341 && !defined(NUCLEO_WIFI_SET)
+    /* qualche secondo sulla schermata di blocco senza tocchi: si spegne davvero (main.c, standby). Non nella
+       build di servizio delle reti: la radio deve restare accesa per provare il collegamento */
     if (!U.standby && lock_covers() && now - U.last_touch > STANDBY_S) {
         U.standby = 1;
         lock_motion(false);         /* la nuvola rallenta mentre la luce si spegne */

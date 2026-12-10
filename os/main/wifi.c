@@ -422,6 +422,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             esp_wifi_clear_ap_list();
         }
         heap_caps_free(r);
+        int saved_seen = 0;
+        for (int i = 0; i < k; i++) {
+            saved_seen += ap[i].saved;
+        }
+        ESP_LOGI(TAG, "ricerca: %d reti in vista, %d salvate", k, saved_seen);     /* solo numeri: niente nomi */
         portENTER_CRITICAL(&N.lock);
         memcpy(N.info.ap, ap, sizeof(wifi_ap_t) * k);
         N.info.nap = k;
@@ -1032,37 +1037,57 @@ void wifi_forget(void)
 
 #if defined(NUCLEO_WIFI_SET)
 /*
- * Build di servizio: nome e password della rete da un file fuori dal repository
- * (-D NUCLEO_WIFI_SET_FILE=percorso, due righe), salvati come dalla pagina Wi-Fi. Nel log nessun valore.
+ * Build di servizio: nomi e password di reti da un file fuori dal repository (-D NUCLEO_WIFI_SET_FILE=percorso,
+ * due righe per rete: nome, password), salvati nel portachiavi come dalla pagina Wi-Fi. Con una rete sola
+ * diventa anche quella scelta; con piu' reti la scelta resta (le altre si usano quando quella non c'e').
+ * Nel log nessun valore.
  */
 extern const char wifi_set_start[] asm("_binary_wifi_set_txt_start");
 extern const char wifi_set_end[] asm("_binary_wifi_set_txt_end");
 
+/* una riga del file: false alla fine o se e' troppo lunga */
+static bool set_line(const char **p, const char *e, char *out, size_t n)
+{
+    const char *nl = memchr(*p, '\n', e - *p);
+    size_t l = nl ? (size_t) (nl - *p) : (size_t) (e - *p);
+    while (l && ((*p)[l - 1] == '\0' || (*p)[l - 1] == '\r')) {
+        l--;                            /* il file incorporato finisce con uno zero */
+    }
+    if (l >= n) {
+        return false;
+    }
+    memcpy(out, *p, l);
+    out[l] = 0;
+    *p = nl ? nl + 1 : e;
+    return true;
+}
+
 static void wifi_set_from_build(void)
 {
-    char ssid[33] = "", pass[65] = "";
-    const char *p = wifi_set_start, *e = wifi_set_end, *nl = memchr(p, '\n', e - p);
-    if (!nl || nl - p > 32) {
-        ESP_LOGW(TAG, "rete della build: formato non valido");
-        return;
-    }
-    memcpy(ssid, p, nl - p);
-    p = nl + 1;
-    const char *end = memchr(p, '\n', e - p);
-    size_t pl = end ? (size_t) (end - p) : (size_t) (e - p);
-    while (pl && (p[pl - 1] == '\0' || p[pl - 1] == '\r')) {
-        pl--;                           /* il file incorporato finisce con uno zero */
-    }
-    if (pl > 64) {
-        return;
-    }
-    memcpy(pass, p, pl);
+    const char *p = wifi_set_start, *e = wifi_set_end;
+    char first[33] = "";
+    int saved = 0;
     kc_load();
-    kc_add(ssid, pass);                         /* nel portachiavi, come dalla pagina Wi-Fi */
-    cfg_put("wifi_ssid", ssid);
-    memset(pass, 0, sizeof(pass));
-    ESP_LOGI(TAG, "rete della build salvata (nome di %u caratteri, password di %u)", (unsigned) strlen(ssid),
-             (unsigned) pl);
+    while (p < e && *p) {
+        char ssid[33], pass[65];
+        if (!set_line(&p, e, ssid, sizeof(ssid)) || !ssid[0] || !set_line(&p, e, pass, sizeof(pass))) {
+            ESP_LOGW(TAG, "reti della build: formato non valido dopo %d", saved);
+            break;
+        }
+        kc_add(ssid, pass);             /* nel portachiavi, come dalla pagina Wi-Fi */
+        if (!saved) {
+            snprintf(first, sizeof(first), "%s", ssid);
+        }
+        saved++;
+        memset(pass, 0, sizeof(pass));
+    }
+    char cur[33] = "";
+    cfg_get("wifi_ssid", cur, sizeof(cur));
+    if (saved == 1 || (saved && !cur[0])) {
+        cfg_put("wifi_ssid", first);
+    }
+    memset(first, 0, sizeof(first));
+    ESP_LOGI(TAG, "reti della build salvate nel portachiavi: %d", saved);
 }
 #endif
 

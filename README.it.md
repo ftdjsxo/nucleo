@@ -466,7 +466,25 @@ scrive; si prova con una richiesta gratuita e resta nella flash (`NFKeychain`). 
 conversazione sta cifrata in `/Library/Claude` e resta dopo il riavvio; il corpo di ogni richiesta si
 legge da li' a pezzi. La risposta si legge byte per byte mentre arriva (i blocchi di ragionamento e le
 loro firme tornano invariati, come vuole l'API). Modello di base Claude Opus 5.5 (effort low), Sonnet 5.5
-e Haiku 5.5 dal menu. `tools/claudesim.py` simula l'API per l'emulatore. Per le app l'SDK ha ora la rete
+e Haiku 5.5 dal menu. `tools/claudesim.py` simula l'API per l'emulatore.
+
+**App scritte da Claude** (Claude > Menu > New app, con la scheda). Descrivi un'app e Claude la scrive in
+**NucleoScript**, un piccolo sottoinsieme di JavaScript che il firmware esegue (`os/main/nscript.c`: un
+compilatore in bytecode in una passata, una macchina a pila e un garbage collector mark-and-sweep). Il
+linguaggio, le funzioni di disegno e di sistema e il formato della risposta stanno nelle istruzioni di
+sistema (`NFScriptGuide`). Prima di installarla il dispositivo prova l'app: la compila e la fa girare
+qualche frame senza schermo, con qualche tocco. Se trova un errore lo rimanda a Claude con la riga, e
+Claude lo corregge (fino a due volte). L'app diventa un vero `.par` in `/sd/apps/Claude/<Nome>.par`, con
+il suo nome, la sua icona 7×7 e il flag `NFProcessScript`, e va nella home se c'è posto. Gira nella zona
+delle app come le altre (15 KB: programma compilato, oggetti e macchina), va nello swap e torna da dov'era.
+Le API: disegno immediato a ogni frame (`draw`, `update(dt)`, `touch`), pulsanti che dicono quando sono
+toccati, salvataggio nella sua cartella di `/Library`, `fetch`, tastiera, menu e avvisi. Anche queste app
+seguono il tema chiaro. Cicli infiniti e codice troppo annidato diventano errori, non blocchi.
+`tools/nscript/run.sh` prova l'interprete sul Mac, `mem.sh` stima la memoria di uno script sulla scheda,
+`mkpar.py` impacchetta un `.js` in un `.par`. `tools/claudesim.py --app-bug` simula anche una prima
+versione con un errore.
+
+Per le app l'SDK ha ora la rete
 (`NFHTTPRequest*`, `NFNetworkUse`, gli eventi `didConnectToNetwork` / `isNegotiating` /
 `didLoseConnection`, `NFWebFormPresent`). Tema chiaro (Impostazioni > Light mode, salvato nella flash): tutto il
 sistema diventa chiaro, tastiera e app dell'SDK comprese; i grigi si invertono, i colori veri (accento,
@@ -686,6 +704,8 @@ tools/bench-board.sh  il benchmark sulla scheda vera, con la velocita' di PSRAM 
 tools/setup.sh        tutto da zero: ambiente di build, ffmpeg, QEMU di Espressif con la patch
 tools/websim.py       la webapp della sincronizzazione con un'API simulata su una cartella
 tools/spotsim.py      le API di Spotify simulate, per l'app Spotify senza un account
+tools/claudesim.py    la Messages API di Claude simulata, per l'app Claude (chat e app scritte da Claude)
+tools/nscript/        NucleoScript sul Mac: prove dell'interprete, memoria di uno script, .js -> .par, esempi
 tools/webtest/        prove della webapp in Chrome senza finestra (conversioni validate con ffprobe,
                       struttura degli MP4 confrontata con il formato di Nucleo, giro dell'interfaccia)
 tools/media/          ffmpeg (micromamba, separato dall'ambiente di build)

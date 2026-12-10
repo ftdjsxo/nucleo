@@ -31,6 +31,7 @@ void *nk_malloc(size_t n);
 void *nk_calloc(size_t n, size_t m);
 void *nk_realloc(void *p, size_t n);
 void nk_free(void *p);
+size_t nk_zone_free(size_t *min);           /* la zona del processo corrente: libera adesso e al minimo */
 bool nk_proc_alive(const nk_proc_t *p);     /* in RAM: si puo' chiamare il suo codice */
 const char *nk_proc_name(const nk_proc_t *p);
 
@@ -90,6 +91,15 @@ void nf_net_proc_suspend(nk_proc_t *p);
 void nf_net_proc_gone(nk_proc_t *p);
 void nf_net_frame(nk_proc_t *p);        /* a ogni frame dell'app davanti: gli eventi della rete */
 extern app_t app_par;
+
+/* app in NucleoScript (nscript_app.c): il .par con NFProcessScript ha lo script dopo l'intestazione */
+#define NK_SCRIPT_HEAP (15 * 1024 + 256)  /* zona 15680 B: come quella di Text, il posto non cresce */
+#define NK_SCRIPT_DIR "/sd/apps/Claude"
+void ns_app_main(uint32_t src_off, uint32_t src_len);   /* il punto d'ingresso, con il processo corrente */
+bool ns_app_defers_home(void *ctx);                       /* ctx: quello del delegate */
+/* par.c: scrive NK_SCRIPT_DIR/<name>.par (sostituisce quello con lo stesso nome) e lo mette nel registro e
+   nella home (se c'e' posto); path: dove */
+bool nk_script_write(const char *name, const uint8_t icon[7], const char *src, size_t n, char *path, size_t pn);
 
 /* collegamenti nella home (NVS): percorsi dei .par */
 #define NK_LINKS_MAX 8

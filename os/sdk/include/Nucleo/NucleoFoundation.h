@@ -229,6 +229,21 @@ void NFWebFormDismiss(void);
    testo che arriva a pezzi) resta per la volta dopo */
 size_t NFTextToASCII(const char *in, size_t len, char *out, size_t n);
 
+/* ---------------------------------------------------------------- app in NucleoScript */
+
+/*
+ * Le app che Claude scrive per il Nucleo: uno script in NucleoScript (un sottoinsieme di JavaScript) che il
+ * sistema esegue, in un .par con NFProcessScript. NFScriptGuide: le istruzioni per il modello (formato della
+ * risposta, linguaggio, funzioni), da mandare come system prompt. NFScriptInstall legge la risposta dal file
+ * name della Library dell'app (testo in chiaro: "NAME: ...", "ICON: ...", il codice fra ```), compila il
+ * codice, lo fa girare qualche frame senza schermo e lo installa in /sd/apps/Claude/<Nome>.par, nella home se
+ * c'e' posto. Torna 0 se e' installata (il nome in name), 1 se il codice ha un errore (in err: da rimandare al
+ * modello perche' lo corregga), -1 per un problema del dispositivo (niente scheda, memoria). Lenta (scheda,
+ * compilazione): da NFUtilityThread.
+ */
+const char *NFScriptGuide(void);
+int NFScriptInstall(const char *file, char *name, size_t name_n, char *err, size_t errn);
+
 /* ---------------------------------------------------------------- varie */
 
 int64_t NFTimeMicros(void);

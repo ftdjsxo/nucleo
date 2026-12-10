@@ -12,15 +12,21 @@ L'app di prova punta qui se compilata con NUCLEO_SDK_CFLAGS='-DCLAUDE_API="http:
 Controlla ogni richiesta: JSON valido, intestazioni, ruoli alterni, ultimo messaggio dell'utente, e che
 i blocchi di ragionamento delle risposte di prima tornino invariati (la firma che aveva mandato).
 Con --flaky la seconda risposta si interrompe a meta'. Solo libreria standard.
+
+Le app (menu > New app): una richiesta con le istruzioni di NFScriptGuide come system riceve un'app in
+NucleoScript (tools/nscript/examples/dice.js, o --app FILE). Con --app-bug la prima versione chiama una
+funzione che non c'e': il dispositivo la prova, trova l'errore e chiede la correzione, che arriva giusta.
 """
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-state = {"turn": 0, "flaky": False, "spaces": False, "sigs": {}, "errors": 0}
+state = {"turn": 0, "flaky": False, "spaces": False, "sigs": {}, "errors": 0, "app": None, "app_bug": False}
+GUIDE_START = "You write apps for Nucleo"
 
 
 def signature(turn):
@@ -109,6 +115,15 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(400, {"type": "error", "error": {"type": "invalid_request_error", "message": err}})
         turn = len(req["messages"]) // 2 + 1
         question = req["messages"][-1]["content"]
+        making_app = str(req.get("system", "")).startswith(GUIDE_START)
+        if making_app:
+            if req.get("max_tokens", 0) < 8000:
+                problem("max_tokens troppo basso per un'app")
+            if turn == 1 and not question.startswith("Write this app: "):
+                problem("la prima richiesta di un'app non comincia con 'Write this app: '")
+            if turn > 1 and "couldn't run" not in question:
+                problem("la richiesta di correzione non riporta l'errore")
+            sys.stderr.write("claudesim: app, giro %d, system di %d caratteri\n" % (turn, len(req["system"])))
         sys.stderr.write("claudesim: turno %d, modello %s, %d messaggi, %d byte: %r\n" %
                          (turn, req.get("model"), len(req["messages"]), len(raw), question))
         self.send_response(200)
@@ -139,9 +154,16 @@ class H(BaseHTTPRequestHandler):
         ev("ping", {"type": "ping"})
         ev("content_block_start", {"type": "content_block_start", "index": 1,
                                    "content_block": {"type": "text", "text": ""}})
-        text = ("Turno %d. Hai scritto: \"%s\".\nEcco un po' di testo con accenti: perché è così? Città, più, "
-                "virgolette “curve” e un’apostrofo… emoji 😀 fine.\n" % (turn, question))
-        parts = [text[i:i + 7] for i in range(0, len(text), 7)]
+        if making_app:
+            code = state["app"]
+            if state["app_bug"] and turn == 1:
+                code = code.replace("clear();", "clearScreen();", 1)     # una funzione che non c'e'
+            text = "NAME: Dice\nICON: 00 3E 22 2A 22 3E 00\n```js\n" + code + "```\n"
+        else:
+            text = ("Turno %d. Hai scritto: \"%s\".\nEcco un po' di testo con accenti: perché è così? Città, più, "
+                    "virgolette “curve” e un’apostrofo… emoji 😀 fine.\n" % (turn, question))
+        step = 40 if making_app else 7
+        parts = [text[i:i + step] for i in range(0, len(text), step)]
         for i, p in enumerate(parts):
             if state["flaky"] and turn == 2 and i == len(parts) // 2:
                 sys.stderr.write("claudesim: stream interrotto a meta' (--flaky)\n")
@@ -149,7 +171,7 @@ class H(BaseHTTPRequestHandler):
                 return
             ev("content_block_delta", {"type": "content_block_delta", "index": 1,
                                        "delta": {"type": "text_delta", "text": p}})
-            time.sleep(0.03)
+            time.sleep(0.01 if making_app else 0.03)
         ev("content_block_stop", {"type": "content_block_stop", "index": 1})
         ev("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence": None},
                              "usage": {"output_tokens": len(text) // 4}})
@@ -164,7 +186,12 @@ def main():
     ap.add_argument("--port", type=int, default=8098)
     ap.add_argument("--flaky", action="store_true")
     ap.add_argument("--spaces", action="store_true", help="JSON con gli spazi dopo : e ,")
+    ap.add_argument("--app", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "nscript", "examples",
+                                                   "dice.js"), help="l'app NucleoScript da mandare")
+    ap.add_argument("--app-bug", action="store_true", help="la prima versione dell'app ha un errore")
     a = ap.parse_args()
+    state["app"] = open(a.app).read()
+    state["app_bug"] = a.app_bug
     state["flaky"] = a.flaky
     state["spaces"] = a.spaces
     ThreadingHTTPServer(("0.0.0.0", a.port), H).serve_forever()

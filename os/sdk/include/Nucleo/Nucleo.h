@@ -31,6 +31,8 @@ enum {
     /* l'aspetto: senza nessuno dei due segue il tema del sistema (Impostazioni > Light mode) */
     NFProcessDarkAppearance = 1 << 3,   /* sempre scura (film, giochi, foto) */
     NFProcessLightAppearance = 1 << 4,  /* sempre chiara */
+    /* il .par ha uno script NucleoScript al posto del codice (le app scritte da Claude): lo esegue il sistema */
+    NFProcessScript = 1 << 5,
 };
 
 typedef struct {

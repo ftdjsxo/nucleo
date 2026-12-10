@@ -65,6 +65,18 @@ typedef struct {
 } par_hdr_t;
 
 _Static_assert(sizeof(NFManifest) == 84, "NFManifest");
+
+/* uno script (NFProcessScript): text_size sono i byte dello script, niente codice, dati o rilocazioni */
+static bool is_script(const par_hdr_t *h)
+{
+    return (h->man.flags & NFProcessScript) != 0;
+}
+
+/* i byte che vanno nel posto del codice (IRAM) */
+static uint32_t code_of(const par_hdr_t *h)
+{
+    return is_script(h) ? 0 : h->text_size;
+}
 _Static_assert(sizeof(par_hdr_t) == 128, "par_hdr_t");
 
 /* ---------------------------------------------------------------- processi */
@@ -205,6 +217,22 @@ void *nk_calloc(size_t n, size_t m)
         memset(p, 0, n * m);
     }
     return p;
+}
+
+/* la zona del processo corrente: libera adesso e al minimo da quando e' nata (0 senza processo) */
+size_t nk_zone_free(size_t *min)
+{
+    nk_proc_t *p = nk_current();
+    if (!p || !p->heap) {
+        if (min) {
+            *min = 0;
+        }
+        return 0;
+    }
+    if (min) {
+        *min = multi_heap_minimum_free_size(p->heap);
+    }
+    return multi_heap_free_size(p->heap);
 }
 
 void nk_free(void *ptr)
@@ -349,7 +377,7 @@ bool nk_read_info(const char *path, nk_app_info_t *out)
         out->man = h.man;
         out->man.name[sizeof(out->man.name) - 1] = 0;
         out->man.types[sizeof(out->man.types) - 1] = 0;
-        out->code = h.text_size;
+        out->code = code_of(&h);
         out->zone = zone_of(&h);
     }
     return ok;
@@ -404,6 +432,9 @@ static void put_word(uint32_t off, bool in_data, uint32_t v)
 static bool load_image(nk_proc_t *p, bool with_data)
 {
     const par_hdr_t *h = &p->hdr;
+    if (is_script(h)) {
+        return true;                    /* lo script si compila nella zona all'avvio (ns_app_main) */
+    }
     const int fd = open(p->path, O_RDONLY);
     if (fd < 0) {
         snprintf(s_error, sizeof(s_error), "CANNOT OPEN THE APP");
@@ -555,7 +586,7 @@ static bool pools_for(const nk_proc_t *p)
     }
     if (!s_zone) {
         if (!s_zone_size) {
-            uint32_t zone = p->zone_size, code = p->hdr.text_size;
+            uint32_t zone = p->zone_size, code = code_of(&p->hdr);
             for (int i = 0; i < nk_registry_count(); i++) {
                 const nk_app_info_t *a = nk_registry_get(i);
                 zone = a->zone > zone && a->zone <= ZONE_POOL ? a->zone : zone;
@@ -583,6 +614,34 @@ static bool pools_for(const nk_proc_t *p)
         s_code_was = NULL;
         ESP_LOGI(TAG, "posti delle app: codice %u B (IRAM), zona %u B", (unsigned) s_code_size, (unsigned) s_zone_size);
     }
+    return true;
+}
+
+static bool park_resident(void);
+
+/*
+ * Un'app installata dopo che i posti sono stati presi (un'app scritta da Claude) puo' volere una zona piu'
+ * grande: il processo in RAM va nello swap, i posti si rifanno della misura giusta e i processi nello swap
+ * ripartono da capo (le loro zone tornerebbero a un altro indirizzo).
+ */
+static bool pools_grow(const nk_proc_t *p)
+{
+    if (!s_zone || (p->zone_size <= s_zone_size && code_of(&p->hdr) <= s_code_size)) {
+        return true;
+    }
+    if (!park_resident()) {
+        return false;
+    }
+    ESP_LOGI(TAG, "%s vuole una zona di %u B (presa %u B): posti nuovi", p->man.name, (unsigned) p->zone_size,
+             (unsigned) s_zone_size);
+    heap_caps_free(s_zone);
+    heap_caps_free(s_code);
+    s_zone = NULL;
+    s_code = NULL;
+    s_zone_size = s_code_size = 0;
+    s_zone_was = NULL;
+    s_code_was = NULL;
+    forget_swapped();
     return true;
 }
 
@@ -638,11 +697,12 @@ static void bring_in_locked(void *data)
     s_error[0] = 0;
     /* per avviarla servono la zona e qualche KB per caricarla: se non ci sono, le cache del sistema
        (la libreria di Musica...) vanno nello swap prima */
+    bool ok = pools_grow(p);
     const size_t want = (s_zone ? 0 : (s_zone_size ? s_zone_size : p->zone_size)) + 6144;
     if (largest() < want) {
         run_pressure(want);
     }
-    bool ok = pools_for(p);                 /* se la zona torna altrove, i processi nello swap ripartono */
+    ok = ok && pools_for(p);                 /* se la zona torna altrove, i processi nello swap ripartono */
     if (!ok) {
         run_pressure(s_zone_size + 6144);
         ok = pools_for(p);
@@ -692,8 +752,12 @@ static void launched(void *data)
     nui_host_t *h = &p->host;
     if (!h->delegate) {
         /* primo avvio: il punto d'ingresso registra il delegate */
-        void (*entry)(void) = (void (*)(void)) ((uint32_t) s_code + p->hdr.entry - p->hdr.text_link);
-        entry();
+        if (is_script(&p->hdr)) {
+            ns_app_main(p->hdr.hdr_size, p->hdr.text_size);
+        } else {
+            void (*entry)(void) = (void (*)(void)) ((uint32_t) s_code + p->hdr.entry - p->hdr.text_link);
+            entry();
+        }
     }
     if (h->delegate && !h->launched) {
         h->launched = true;
@@ -891,8 +955,8 @@ bool nk_launch(const char *par, const char *file)
             close(fd);
         }
         const uint32_t zone = zone_of(&p->hdr);
-        if (!ok || p->hdr.text_size > CODE_POOL || zone > ZONE_POOL ||
-            (s_zone && (zone > s_zone_size || p->hdr.text_size > s_code_size))) {
+        /* piu' grande dei posti gia' presi (installata dopo): pools_grow li rifa' */
+        if (!ok || code_of(&p->hdr) > CODE_POOL || zone > ZONE_POOL) {
             ESP_LOGW(TAG, "%s: non e' un'app per questo sistema (codice %u, zona %u)", par,
                      (unsigned) p->hdr.text_size, (unsigned) zone);
             return false;
@@ -1062,7 +1126,7 @@ static bool par_defers_home(void)
         return false;
     }
     nk_proc_t *prev = nk_set_current(p);
-    const bool d = nui_host_defers_home(&p->host);
+    const bool d = nui_host_defers_home(&p->host) || (is_script(&p->hdr) && ns_app_defers_home(p->host.ctx));
     nk_set_current(prev);
     return d;
 }
@@ -1170,7 +1234,7 @@ const char *NUIApplicationBundlePath(void)
 
 /* ---------------------------------------------------------------- registro e collegamenti */
 
-#define REG_MAX 16
+#define REG_MAX 32
 static nk_app_info_t *s_reg;
 static int s_nreg;
 
@@ -1192,24 +1256,89 @@ static void reg_add(const char *path)
     }
 }
 
-void nk_registry_scan(void)
+static void scan_dir(const char *dir)
 {
-    s_nreg = 0;
-    nk_install_bundled();
-    DIR *d = opendir(APPS_DIR);
+    DIR *d = opendir(dir);
     struct dirent *e;
     char path[200];
     while (d && (e = readdir(d))) {
         const char *dot = strrchr(e->d_name, '.');
         if (dot && !strcasecmp(dot, ".par")) {
-            snprintf(path, sizeof(path), "%s/%.100s", APPS_DIR, e->d_name);
+            snprintf(path, sizeof(path), "%s/%.100s", dir, e->d_name);
             reg_add(path);
         }
     }
     if (d) {
         closedir(d);
     }
+}
+
+void nk_registry_scan(void)
+{
+    s_nreg = 0;
+    nk_install_bundled();
+    scan_dir(APPS_DIR);
+    scan_dir(NK_SCRIPT_DIR);            /* le app scritte da Claude */
     ESP_LOGI(TAG, "%d app in %s", s_nreg, APPS_DIR);
+}
+
+/* un processo che non e' davanti con quel .par (una versione vecchia): si chiude, riparte con quella nuova */
+static void drop_proc_job(void *data)
+{
+    nk_proc_t *p = find_proc((const char *) data);
+    if (p && !p->front) {
+        ESP_LOGI(TAG, "%s: nuova versione, il processo riparte", p->man.name);
+        quit_now(p);
+    }
+}
+
+static void link_job(void *data)
+{
+    nk_link_add((const char *) data);
+}
+
+bool nk_script_write(const char *name, const uint8_t icon[7], const char *src, size_t n, char *path, size_t pn)
+{
+    par_hdr_t h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, "PAR1", 4);
+    h.hdr_size = sizeof(h);
+    memcpy(h.man.magic, "NKM1", 4);
+    snprintf(h.man.name, sizeof(h.man.name), "%s", name);
+    memcpy(h.man.icon, icon, 7);
+    h.man.flags = NFProcessScript;
+    h.man.heap = NK_SCRIPT_HEAP;
+    h.man.sdk = NUCLEO_SDK_VERSION;
+    h.text_size = (uint32_t) n;
+    NFFileMakeDirectory(APPS_DIR);
+    NFFileMakeDirectory(NK_SCRIPT_DIR);
+    snprintf(path, pn, "%s/%s.par", NK_SCRIPT_DIR, name);
+    char tmp[140];
+    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+    FILE *f = fopen(tmp, "wb");
+    bool ok = f && fwrite(&h, 1, sizeof(h), f) == sizeof(h) && fwrite(src, 1, n, f) == n;
+    if (f) {
+        ok = fclose(f) == 0 && ok;
+    }
+    if (ok) {
+        unlink(path);
+        ok = rename(tmp, path) == 0;
+    } else {
+        unlink(tmp);
+    }
+    if (!ok) {
+        return false;
+    }
+    /* nel registro (le informazioni nuove se c'era) e nella home */
+    for (int i = 0; i < s_nreg; i++) {
+        if (!strcmp(s_reg[i].path, path)) {
+            nk_read_info(path, &s_reg[i]);
+        }
+    }
+    reg_add(path);
+    rl_main_async(drop_proc_job, path, strlen(path) + 1);
+    rl_main_async(link_job, path, strlen(path) + 1);
+    return true;
 }
 
 int nk_registry_count(void)
@@ -1329,6 +1458,7 @@ bool nk_link_add(const char *par)
     }
     for (int i = 0; i < s_nlinks; i++) {
         if (!strcmp(s_links[i].path, par)) {
+            nk_read_info(par, &s_links[i]);     /* una versione nuova: nome e icona */
             return true;
         }
     }

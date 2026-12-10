@@ -38,6 +38,7 @@
 !/tools/*.py
 !/tools/tmo
 !/tools/webtest/
+!/tools/nscript/
 !/media/
 /media/*
 !/media/sd/
