@@ -92,6 +92,45 @@ static void emit(char *out, int n, int *k, uint32_t cp)
     }
 }
 
+/* come media_fold ma per un testo lungo che arriva a pezzi: tiene gli a capo (il tab diventa uno spazio), non
+   toglie gli spazi in fondo, e si ferma prima di una lettera UTF-8 spezzata alla fine: torna i byte di in
+   consumati (out sempre terminata) */
+size_t media_fold_text(const char *in, size_t len, char *out, size_t n)
+{
+    int k = 0;
+    size_t i = 0;
+    while (i < len && k < (int) n - 4) {           /* "..." al massimo per carattere */
+        const uint8_t c = (uint8_t) in[i];
+        uint32_t cp = c;
+        size_t used = 1;
+        if (c >= 0xC0 && c < 0xF8) {
+            const size_t extra = c >= 0xF0 ? 3 : (c >= 0xE0 ? 2 : 1);
+            if (i + extra >= len) {
+                break;                              /* spezzata in fondo: la volta dopo */
+            }
+            uint32_t v = c & (0x3F >> extra);
+            size_t j = 1;
+            for (; j <= extra && ((uint8_t) in[i + j] & 0xC0) == 0x80; j++) {
+                v = v << 6 | ((uint8_t) in[i + j] & 0x3F);
+            }
+            if (j == extra + 1) {
+                cp = v;
+                used = extra + 1;
+            }
+        }
+        i += used;
+        if (cp == '\n') {
+            out[k++] = '\n';
+        } else if (cp == '\t') {
+            out[k++] = ' ';
+        } else if (cp != '\r') {
+            emit(out, (int) n, &k, cp);
+        }
+    }
+    out[k] = 0;
+    return i;
+}
+
 void media_fold(const char *in, bool latin1, char *out, int n)
 {
     int k = 0;

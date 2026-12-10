@@ -22,6 +22,7 @@
 #include "nvs.h"
 #include "freertos/semphr.h"
 #include "library.h"
+#include "media.h"
 #include "nk.h"
 #include "runloop.h"
 
@@ -1008,6 +1009,16 @@ bool NFKeychainSet(const char *key, const char *v)
     ok = nvs_commit(h) == ESP_OK && ok;
     nvs_close(h);
     return ok;
+}
+
+/* ---------------------------------------------------------------- testo */
+
+size_t NFTextToASCII(const char *in, size_t len, char *out, size_t n)
+{
+    if (!n) {
+        return 0;
+    }
+    return media_fold_text(in, len, out, n);
 }
 
 /* ---------------------------------------------------------------- varie */

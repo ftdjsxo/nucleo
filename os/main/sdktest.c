@@ -12,6 +12,7 @@
 #include <strings.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "apps.h"
 #include "lock.h"
 #include "nk.h"
@@ -82,6 +83,67 @@ __attribute__((unused)) static void make_room_job(void *data)
 extern void spotapp_test_list(bool on);
 extern void spotapp_test_scroll(float vel);
 
+/*
+ * La rete delle app sulla scheda: con Claude davanti (la sua zona in RAM), una richiesta HTTPS vera
+ * all'API con una chiave finta e un corpo da 12 KB a pezzi (come una conversazione lunga): risponde 401
+ * dopo la stretta di mano TLS e il corpo intero. Si misura la RAM piu' bassa durante la richiesta.
+ */
+#define NET_BODY (12 * 1024)
+static size_t s_body_off;
+static uint32_t s_min_free = UINT32_MAX;
+static int64_t s_net_t0;
+
+static size_t net_body(NFHTTPRequest *r, char *buf, size_t cap, void *ctx)
+{
+    static const char HEAD[] = "{\"model\":\"claude-haiku-5-5\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"";
+    static const char TAIL[] = "\"}]}";
+    const size_t hl = sizeof(HEAD) - 1, tl = sizeof(TAIL) - 1;
+    size_t k = 0;
+    while (k < cap && s_body_off < NET_BODY) {
+        const size_t o = s_body_off;
+        buf[k++] = o < hl ? HEAD[o] : o >= NET_BODY - tl ? TAIL[o - (NET_BODY - tl)] : 'a' + (char) (o % 26);
+        s_body_off++;
+    }
+    const uint32_t f = heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    s_min_free = f < s_min_free ? f : s_min_free;
+    return k;
+}
+
+static void net_data(NFHTTPRequest *r, const char *b, size_t n, void *ctx)
+{
+    const uint32_t f = heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    s_min_free = f < s_min_free ? f : s_min_free;
+}
+
+static void net_end(NFHTTPRequest *r, int status, const char *error, void *ctx)
+{
+    ESP_LOGI(TAG, "rete delle app: HTTPS a api.anthropic.com, corpo %d KB: HTTP %d%s%s in %lld ms; RAM piu' bassa %u KB",
+             NET_BODY / 1024, status, error ? ", errore " : "", error ? error : "",
+             (long long) ((esp_timer_get_time() - s_net_t0) / 1000), (unsigned) (s_min_free / 1024));
+    NFRelease(r);
+}
+
+static void net_test(void)
+{
+    static const NFHTTPHandler H = { net_body, NULL, net_data, net_end };
+    NFHTTPRequest *r = NFHTTPRequestCreate("POST", "https://api.anthropic.com/v1/messages");
+    if (!r) {
+        ESP_LOGW(TAG, "rete delle app: niente richiesta");
+        return;
+    }
+    NFHTTPRequestSetHeader(r, "x-api-key", "sk-ant-nucleo-test-invalid");
+    NFHTTPRequestSetHeader(r, "anthropic-version", "2026-10-21");
+    NFHTTPRequestSetHeader(r, "content-type", "application/json");
+    NFHTTPRequestSetBodyLength(r, NET_BODY);
+    s_body_off = 0;
+    s_min_free = UINT32_MAX;
+    s_net_t0 = esp_timer_get_time();
+    if (!NFHTTPRequestStart(r, &H, NULL)) {
+        ESP_LOGW(TAG, "rete delle app: la richiesta non parte");
+        NFRelease(r);
+    }
+}
+
 static void step(void *ctx)
 {
     (void) ctx;
@@ -132,8 +194,22 @@ static void step(void *ctx)
         ui_go_home();
         next = 3000;
         break;
-    default:
+    case 10:
         ram("Spotify chiusa");
+        launch("Claude", "");
+        next = 6000;
+        break;
+    case 11:
+        ram("Claude aperta");
+        net_test();
+        next = 25000;
+        break;
+    case 12:
+        ui_go_home();
+        next = 3000;
+        break;
+    default:
+        ram("Claude chiusa");
         ESP_LOGI(TAG, "fine");
         return;
     }

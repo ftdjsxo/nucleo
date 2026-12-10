@@ -1372,103 +1372,196 @@ static uint32_t cmd_hash(const gcmd_t *c)
     return h ^ (h >> 15);
 }
 
+/* una zona dello schermo: disegnata a strisce e mandata al pannello (la prima coppia pronta prima del bus) */
+static void present_rect(grect_t D, const gcmd_t *L, int nl, gfx_stats_t *st)
+{
+    const int w = D.x1 - D.x0;
+    const int rows = LCD_STRIP_PIX / w;
+    /*
+     * La prima coppia di strisce si disegna prima di toccare il bus; poi si
+     * aspetta il momento giusto rispetto alla scansione e si parte subito:
+     * dall'attesa al primo pixel passano pochi microsecondi.
+     */
+    bool started = false;
+    int64_t t0 = 0;
+    int y = D.y0;
+    while (y < D.y1) {
+        const int ya = (y + rows < D.y1) ? y + rows : D.y1;
+        const bool pair = s_w.task && ya < D.y1;
+        const int yb = pair ? ((ya + rows < D.y1) ? ya + rows : D.y1) : ya;
+        t0 = esp_timer_get_time();
+        uint16_t *a = lcd_get_buffer();
+        uint16_t *b = pair ? lcd_get_buffer() : NULL;
+        const int64_t t1 = esp_timer_get_time();
+        if (pair) {
+            s_w.buf = b;
+            s_w.S = (grect_t) { D.x0, (int16_t) ya, D.x1, (int16_t) yb };
+            s_w.list = L;
+            s_w.n = nl;
+            __atomic_store_n(&s_w.state, W_POSTED, __ATOMIC_RELEASE);
+            xSemaphoreGive(s_w.go);
+        }
+        render_strip(a, (grect_t) { D.x0, (int16_t) y, D.x1, (int16_t) ya }, L, nl);
+        if (!started) {
+            if (pair) {
+                /* anche la seconda striscia pronta: il bus parte e non si ferma */
+                w_finish();
+            }
+            st->lat_render_us = (uint32_t) (esp_timer_get_time() - t1);
+            /*
+             * Tutto cio' che non mostra pixel va prima del controllo sulla scansione:
+             * bus libero, lettura della linea, finestra (CASET/RASET/RAMWR, il pannello
+             * poi aspetta i dati). Dopo il controllo resta solo l'avvio della DMA:
+             * fra "adesso e' sicuro" e il primo pixel non passa quasi niente.
+             */
+            if (s_write_hook) {
+                s_write_hook(0, D.x0, D.y0, D.x1, D.y1);
+            }
+            const int64_t tw = esp_timer_get_time();
+            lcd_window(D.x0, D.y0, D.x1, D.y1);
+            st->lat_window_us = (uint32_t) (esp_timer_get_time() - tw);
+            if (s_write_hook) {
+                s_write_hook(1, D.x0, D.y0, D.x1, D.y1);
+            }
+        }
+        lcd_push(a, w * (ya - y));
+        if (!started) {
+            st->t_first_push = esp_timer_get_time();
+            st->lat_buf_us = (uint32_t) (t1 - t0);
+            started = true;
+            if (pair) {
+                lcd_push(b, w * (yb - ya));
+            }
+        } else if (pair) {
+            w_finish();
+            lcd_push(b, w * (yb - ya));
+        }
+        st->wait_us += t1 - t0;
+        st->render_us += esp_timer_get_time() - t1;
+        y = yb;
+    }
+    st->dirty_px += (uint32_t) (w * (D.y1 - D.y0));
+    st->dirty = D;                      /* l'ultima zona scritta: e' quella che la scansione misura */
+}
+
+/*
+ * Le zone cambiate, raccolte comando per comando, diventano una o due zone da mandare. Prima erano sempre
+ * un rettangolo solo, l'unione di tutto: un'animazione in alto e un numero che cambia in basso
+ * riscrivevano ogni volta anche quello che sta in mezzo (la copertina di Spotify fra la pillola del
+ * dispositivo e il tempo). Due zone separate costano una seconda attesa della scansione: si tengono
+ * separate solo se in mezzo restano almeno 32 righe e si risparmia almeno un quarto dei pixel.
+ */
+#define DIRTY_MAX 48
+#define DIRTY_GAP 32
+
+static int dirty_zones(const grect_t *R, int nr, grect_t out[2])
+{
+    grect_t C[DIRTY_MAX];
+    int nc = 0;
+    /* per riga d'inizio (inserzione: pochi elementi) */
+    grect_t S[DIRTY_MAX];
+    for (int i = 0; i < nr; i++) {
+        int j = i;
+        while (j > 0 && S[j - 1].y0 > R[i].y0) {
+            S[j] = S[j - 1];
+            j--;
+        }
+        S[j] = R[i];
+    }
+    for (int i = 0; i < nr; i++) {
+        if (nc && S[i].y0 <= C[nc - 1].y1 + DIRTY_GAP) {
+            C[nc - 1] = rect_union(C[nc - 1], S[i]);
+        } else {
+            C[nc++] = S[i];
+        }
+    }
+    /* al piu' due: si uniscono le vicine piu' strette */
+    while (nc > 2) {
+        int best = 0;
+        for (int i = 1; i + 1 < nc; i++) {
+            if (C[i + 1].y0 - C[i].y1 < C[best + 1].y0 - C[best].y1) {
+                best = i;
+            }
+        }
+        C[best] = rect_union(C[best], C[best + 1]);
+        for (int i = best + 1; i + 1 < nc; i++) {
+            C[i] = C[i + 1];
+        }
+        nc--;
+    }
+    if (nc == 2) {
+        const grect_t U = rect_union(C[0], C[1]);
+        const int32_t au = (int32_t) (U.x1 - U.x0) * (U.y1 - U.y0);
+        const int32_t a2 = (int32_t) (C[0].x1 - C[0].x0) * (C[0].y1 - C[0].y0) +
+                           (int32_t) (C[1].x1 - C[1].x0) * (C[1].y1 - C[1].y0);
+        if (a2 * 4 > au * 3) {
+            C[0] = U;
+            nc = 1;
+        }
+    }
+    out[0] = C[0];
+    out[1] = nc > 1 ? C[1] : C[0];
+    return nc;
+}
+
 void gfx_present(bool full, gfx_stats_t *st)
 {
     const gcmd_t *L = s_list;
     const int nl = s_count, np = s_nprev;
     grect_t D = { 0, 0, 0, 0 };
+    grect_t R[DIRTY_MAX];
+    int nr = 0;
+    bool many = false;
 
     const uint32_t diff_c0 = esp_cpu_get_cycle_count();
     /* nello stesso giro: confronto con il frame mostrato e impronte di questo, al posto di quelle */
     for (int i = 0; i < nl; i++) {
         const uint32_t h = cmd_hash(&L[i]);
         if (i >= np || s_prev[i].h != h) {
-            D = rect_union(D, L[i].bbox);
+            grect_t r = L[i].bbox;
             if (i < np) {
-                D = rect_union(D, s_prev[i].bbox);
+                r = rect_union(r, s_prev[i].bbox);
+            }
+            D = rect_union(D, r);
+            r = rect_isect(r, SCREEN);
+            if (!rect_empty(r)) {
+                if (nr < DIRTY_MAX) {
+                    R[nr++] = r;
+                } else {
+                    many = true;
+                }
             }
         }
         s_prev[i] = (gprev_t) { h, L[i].bbox };
     }
     for (int i = nl; i < np; i++) {
         D = rect_union(D, s_prev[i].bbox);  /* comandi spariti */
+        const grect_t r = rect_isect(s_prev[i].bbox, SCREEN);
+        if (!rect_empty(r)) {
+            if (nr < DIRTY_MAX) {
+                R[nr++] = r;
+            } else {
+                many = true;
+            }
+        }
     }
     s_nprev = nl;
     D = (full || s_first) ? SCREEN : rect_isect(D, SCREEN);
+    grect_t Z[2] = { D, D };
+    int nz = rect_empty(D) ? 0 : 1;
+    if (nz && !full && !s_first && !many && nr > 1) {
+        nz = dirty_zones(R, nr, Z);
+    }
 
     const uint32_t diff_end = esp_cpu_get_cycle_count();
     memset(st, 0, sizeof(*st));
     st->cmds = nl;
     st->diff_cycles = diff_end - diff_c0;
-    if (!rect_empty(D)) {
-        const int w = D.x1 - D.x0;
-        const int rows = LCD_STRIP_PIX / w;
-        /*
-         * La prima coppia di strisce si disegna prima di toccare il bus; poi si
-         * aspetta il momento giusto rispetto alla scansione e si parte subito:
-         * dall'attesa al primo pixel passano pochi microsecondi.
-         */
-        bool started = false;
-        int64_t t0 = 0;
-        int y = D.y0;
-        while (y < D.y1) {
-            const int ya = (y + rows < D.y1) ? y + rows : D.y1;
-            const bool pair = s_w.task && ya < D.y1;
-            const int yb = pair ? ((ya + rows < D.y1) ? ya + rows : D.y1) : ya;
-            t0 = esp_timer_get_time();
-            uint16_t *a = lcd_get_buffer();
-            uint16_t *b = pair ? lcd_get_buffer() : NULL;
-            const int64_t t1 = esp_timer_get_time();
-            if (pair) {
-                s_w.buf = b;
-                s_w.S = (grect_t) { D.x0, (int16_t) ya, D.x1, (int16_t) yb };
-                s_w.list = L;
-                s_w.n = nl;
-                __atomic_store_n(&s_w.state, W_POSTED, __ATOMIC_RELEASE);
-                xSemaphoreGive(s_w.go);
-            }
-            render_strip(a, (grect_t) { D.x0, (int16_t) y, D.x1, (int16_t) ya }, L, nl);
-            if (!started) {
-                if (pair) {
-                    /* anche la seconda striscia pronta: il bus parte e non si ferma */
-                    w_finish();
-                }
-                st->lat_render_us = (uint32_t) (esp_timer_get_time() - t1);
-                /*
-                 * Tutto cio' che non mostra pixel va prima del controllo sulla scansione:
-                 * bus libero, lettura della linea, finestra (CASET/RASET/RAMWR, il pannello
-                 * poi aspetta i dati). Dopo il controllo resta solo l'avvio della DMA:
-                 * fra "adesso e' sicuro" e il primo pixel non passa quasi niente.
-                 */
-                if (s_write_hook) {
-                    s_write_hook(0, D.x0, D.y0, D.x1, D.y1);
-                }
-                const int64_t tw = esp_timer_get_time();
-                lcd_window(D.x0, D.y0, D.x1, D.y1);
-                st->lat_window_us = (uint32_t) (esp_timer_get_time() - tw);
-                if (s_write_hook) {
-                    s_write_hook(1, D.x0, D.y0, D.x1, D.y1);
-                }
-            }
-            lcd_push(a, w * (ya - y));
-            if (!started) {
-                st->t_first_push = esp_timer_get_time();
-                st->lat_buf_us = (uint32_t) (t1 - t0);
-                started = true;
-                if (pair) {
-                    lcd_push(b, w * (yb - ya));
-                }
-            } else if (pair) {
-                w_finish();
-                lcd_push(b, w * (yb - ya));
-            }
-            st->wait_us += t1 - t0;
-            st->render_us += esp_timer_get_time() - t1;
-            y = yb;
-        }
-        st->dirty_px = w * (D.y1 - D.y0);
-        st->dirty = D;
+    for (int z = 0; z < nz; z++) {
+        present_rect(Z[z], L, nl, st);
         st->presented = true;
+    }
+    if (nz) {
         s_first = false;
     }
 }

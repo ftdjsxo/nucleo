@@ -459,6 +459,19 @@ legge altrove. I segreti (token, password, chiavi) non vanno sulla scheda: resta
 scarica a pezzi in `/Library/Spotify/Caches` (uno scaricamento interrotto riprende da dove era), si
 decodifica da li' e resta pronta sulla scheda, cifrata; in RAM c'e' solo quello che si vede.
 
+**Claude** (`os/sdk/apps/Claude`, app `.par`): una chat con Claude via Messages API, in streaming.
+L'accesso usa una chiave API del proprio account della Claude Console (platform.claude.com, fatturata li',
+a parte dai piani di claude.ai): la si incolla dal telefono su una pagina servita dal dispositivo o la si
+scrive; si prova con una richiesta gratuita e resta nella flash (`NFKeychain`). Con la scheda la
+conversazione sta cifrata in `/Library/Claude` e resta dopo il riavvio; il corpo di ogni richiesta si
+legge da li' a pezzi. La risposta si legge byte per byte mentre arriva (i blocchi di ragionamento e le
+loro firme tornano invariati, come vuole l'API). Modello di base Claude Opus 5.5 (effort low), Sonnet 5.5
+e Haiku 5.5 dal menu. `tools/claudesim.py` simula l'API per l'emulatore. Per le app l'SDK ha ora la rete
+(`NFHTTPRequest*`, `NFNetworkUse`, gli eventi `didConnectToNetwork` / `isNegotiating` /
+`didLoseConnection`, `NFWebFormPresent`). Chiusura dal bordo basso: se l'app ha comandi in fondo o la
+tastiera aperta, il primo swipe accende solo la barra e il secondo, entro 3 s, chiude (come iOS a schermo
+intero).
+
 ### Caricarlo, passo per passo
 
 1. **Strumenti (macOS):** ESP-IDF v5.5 in `~/esp/esp-idf` (o `$IDF_PATH`), poi `tools/setup.sh` per il resto.

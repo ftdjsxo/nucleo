@@ -76,8 +76,10 @@ bool lcd_warm(void);
 
 /* Retroilluminazione 0..1 (PWM 10 bit) */
 void lcd_set_backlight(float level);
-/* Standby: pannello spento e in sleep (28h, 10h), poi di nuovo acceso (11h, 29h; la memoria resta) */
+/* Standby: pannello spento e in sleep (28h, 10h), poi fuori dallo sleep (11h) ma ancora spento: lo si
+   accende con lcd_display_on dopo il primo fotogramma intero (main.c) */
 void lcd_sleep(bool on);
+void lcd_display_on(void);
 
 /* Statistiche: byte inviati e tempo di bus occupato (us) dall'avvio */
 uint64_t lcd_bytes_sent(void);

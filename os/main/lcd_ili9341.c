@@ -385,6 +385,17 @@ uint64_t lcd_bytes_sent(void)
     return s_bytes;
 }
 
+static uint32_t s_madctl0, s_colmod0;   /* MADCTL e COLMOD riletti all'avvio: il pannello "giusto" */
+static uint32_t panel_setup(void);
+
+/*
+ * Standby. Il CS del pannello e' sempre basso (unico dispositivo sul bus): durante il light sleep un
+ * disturbo su SCK o MOSI lo sfasava di un bit, e al risveglio ogni comando era spazzatura (schermo
+ * bianco, "il pannello non risponde"). Nel sonno quindi CS alto e tenuto, e RESET tenuto: il pannello
+ * non ascolta. Al risveglio il fronte di CS lo rimette in passo; se comunque non e' quello di prima
+ * (registri persi, sfasato) si rifa' da capo. Il display si riaccende solo con lcd_display_on, dopo che
+ * il primo fotogramma intero e' arrivato (main.c): mai un bianco o un'immagine vecchia a meta'.
+ */
 void lcd_sleep(bool on)
 {
     lcd_wait_idle();
@@ -392,14 +403,38 @@ void lcd_sleep(bool on)
         lcd_cmd(0x28, NULL, 0);
         lcd_cmd(0x10, NULL, 0);
         vTaskDelay(pdMS_TO_TICKS(6));
-    } else {
-        /* dopo lo sleep out il pannello rifa' le tensioni e l'autodiagnosi: fino a 120 ms in cui
-           puo' mostrare bianco. Si accende l'immagine dopo, e la luce dopo ancora (main.c) */
-        lcd_cmd(0x11, NULL, 0);
-        vTaskDelay(pdMS_TO_TICKS(120));
-        lcd_cmd(0x29, NULL, 0);
-        vTaskDelay(pdMS_TO_TICKS(20));      /* un refresh con l'immagine prima della luce */
+        gpio_set_level(PIN_CS, 1);
+        gpio_hold_en(PIN_CS);
+        if (PIN_RST >= 0) {
+            gpio_hold_en(PIN_RST);
+        }
+        return;
     }
+    gpio_hold_dis(PIN_CS);
+    if (PIN_RST >= 0) {
+        gpio_hold_dis(PIN_RST);
+    }
+    gpio_set_level(PIN_CS, 0);              /* il fronte di discesa: il conteggio dei bit riparte */
+    esp_rom_delay_us(2);
+    /* dopo lo sleep out il pannello rifa' le tensioni e l'autodiagnosi (120 ms, display spento) */
+    lcd_cmd(0x11, NULL, 0);
+    vTaskDelay(pdMS_TO_TICKS(120));
+    if (PIN_MISO >= 0 && s_colmod0) {
+        const uint32_t pm = read24(0x0A, NULL, NULL), madctl = read24(0x0B, NULL, NULL), colmod = read24(0x0C, NULL, NULL);
+        /* 0Ah: sleep out (bit 4 del primo byte); MADCTL e COLMOD come all'avvio */
+        if (!((pm >> 16) & 0x10) || (madctl >> 16) != (s_madctl0 >> 16) || (colmod >> 16) != (s_colmod0 >> 16)) {
+            ESP_LOGW(TAG, "risveglio: pannello diverso da prima (0Ah %06lx, MADCTL %06lx, COLMOD %06lx): si rifa'",
+                     (unsigned long) pm, (unsigned long) madctl, (unsigned long) colmod);
+            panel_setup();
+        }
+    }
+}
+
+void lcd_display_on(void)
+{
+    lcd_wait_idle();
+    lcd_cmd(0x29, NULL, 0);
+    vTaskDelay(pdMS_TO_TICKS(20));          /* un refresh con l'immagine prima della luce */
 }
 
 void lcd_set_backlight(float level)
@@ -574,6 +609,45 @@ static void gpio_out(int pin, int level)
     gpio_set_level(pin, level);
 }
 
+/* reset, registri, sleep out e memoria a nero; il display resta spento. Lo stato 0Ah dopo il reset */
+static uint32_t panel_setup(void)
+{
+    /* Reset: hardware se c'e' il filo, altrimenti software */
+    if (PIN_RST >= 0) {
+        gpio_set_level(PIN_RST, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        gpio_set_level(PIN_RST, 1);
+    } else {
+        lcd_cmd(0x01, NULL, 0);
+    }
+    vTaskDelay(pdMS_TO_TICKS(130));
+    /*
+     * Diagnosi: stato di alimentazione (0Ah) subito dopo il reset, prima di qualunque byte veloce
+     * (08h se il pannello risponde), e di nuovo a display acceso (9Ch). Se risponde qui e non dopo,
+     * il clock e' troppo alto per i fili: con CS fisso basso un fronte spurio sfasa il pannello
+     * fino al prossimo reset. Se non risponde nemmeno qui: alimentazione, CS, RESET, SCK o SDO.
+     */
+    const uint32_t pm_reset = PIN_MISO >= 0 ? read24(0x0A, NULL, NULL) : 0;
+    for (size_t i = 0; i < sizeof(INIT) / sizeof(INIT[0]); i++) {
+        lcd_cmd(INIT[i].cmd, INIT[i].p, INIT[i].n);
+    }
+#if CONFIG_NUCLEO_LCD_INVERT
+    lcd_cmd(0x21, NULL, 0);         /* INVON: vetro invertito (alcuni moduli, come TFT_INVERSION_ON) */
+#endif
+    lcd_cmd(0x11, NULL, 0);         /* sleep out */
+    vTaskDelay(pdMS_TO_TICKS(120));
+
+    /* GRAM a nero prima di accendere: niente rumore */
+    lcd_window(0, 0, LCD_W, LCD_H);
+    for (int y = 0; y < LCD_H; y += LCD_STRIP_ROWS) {
+        uint16_t *b = lcd_get_buffer();
+        memset(b, 0, LCD_STRIP_PIX * 2);
+        lcd_push(b, LCD_STRIP_PIX);
+    }
+    lcd_wait_idle();
+    return pm_reset;
+}
+
 void lcd_init(void)
 {
     s_warm = s_warm_magic == WARM_MAGIC && esp_reset_reason() == ESP_RST_SW;
@@ -660,39 +734,7 @@ void lcd_init(void)
         return;
     }
 
-    /* Reset: hardware se c'e' il filo, altrimenti software */
-    if (PIN_RST >= 0) {
-        gpio_set_level(PIN_RST, 0);
-        vTaskDelay(pdMS_TO_TICKS(10));
-        gpio_set_level(PIN_RST, 1);
-    } else {
-        lcd_cmd(0x01, NULL, 0);
-    }
-    vTaskDelay(pdMS_TO_TICKS(130));
-    /*
-     * Diagnosi: stato di alimentazione (0Ah) subito dopo il reset, prima di qualunque byte veloce
-     * (08h se il pannello risponde), e di nuovo a display acceso (9Ch). Se risponde qui e non dopo,
-     * il clock e' troppo alto per i fili: con CS fisso basso un fronte spurio sfasa il pannello
-     * fino al prossimo reset. Se non risponde nemmeno qui: alimentazione, CS, RESET, SCK o SDO.
-     */
-    const uint32_t pm_reset = PIN_MISO >= 0 ? read24(0x0A, NULL, NULL) : 0;
-    for (size_t i = 0; i < sizeof(INIT) / sizeof(INIT[0]); i++) {
-        lcd_cmd(INIT[i].cmd, INIT[i].p, INIT[i].n);
-    }
-#if CONFIG_NUCLEO_LCD_INVERT
-    lcd_cmd(0x21, NULL, 0);         /* INVON: vetro invertito (alcuni moduli, come TFT_INVERSION_ON) */
-#endif
-    lcd_cmd(0x11, NULL, 0);         /* sleep out */
-    vTaskDelay(pdMS_TO_TICKS(120));
-
-    /* GRAM a nero prima di accendere: niente rumore all'avvio */
-    lcd_window(0, 0, LCD_W, LCD_H);
-    for (int y = 0; y < LCD_H; y += LCD_STRIP_ROWS) {
-        uint16_t *b = lcd_get_buffer();
-        memset(b, 0, LCD_STRIP_PIX * 2);
-        lcd_push(b, LCD_STRIP_PIX);
-    }
-    lcd_wait_idle();
+    const uint32_t pm_reset = panel_setup();
     lcd_cmd(0x29, NULL, 0);         /* display on */
 
     uint32_t id = 0, pm_on = 0, madctl = 0, colmod = 0;
@@ -701,6 +743,8 @@ void lcd_init(void)
         /* i parametri arrivano con D/C alto: se il pannello li rilegge, anche il filo D/C funziona */
         madctl = read24(0x0B, NULL, NULL);
         colmod = read24(0x0C, NULL, NULL);
+        s_madctl0 = madctl;
+        s_colmod0 = colmod;
         /* immagine (0Dh: bit 5 = inversione), segnali (0Eh), autodiagnosi (0Fh: C0 se la verifica
            interna dopo lo sleep out e' andata bene) */
         ESP_LOGI(TAG, "0Dh %06lx  0Eh %06lx  0Fh %06lx", (unsigned long) read24(0x0D, NULL, NULL),

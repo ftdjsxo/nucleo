@@ -1008,6 +1008,12 @@ static void spot_touch(int phase, float x, float y, float vx, float vy)
 /* tre barre: il suono che arriva da lontano */
 static const uint8_t ICON_SPOTIFY[7] = { 0x00, 0x7E, 0x00, 0x3C, 0x00, 0x18, 0x00 };
 
+/* i comandi del lettore e le righe della lista arrivano in fondo: la chiusura dal bordo vuole due swipe (apps.h) */
+static bool spot_defers_home(void)
+{
+    return true;
+}
+
 const app_t app_spotify = {
     .name = "Spotify",
     .icon = ICON_SPOTIFY,
@@ -1018,4 +1024,5 @@ const app_t app_spotify = {
     .draw = spot_draw,
     .touch = spot_touch,
     .ready = spot_ready,
+    .defers_home = spot_defers_home,
 };

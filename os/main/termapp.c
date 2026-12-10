@@ -1438,6 +1438,12 @@ static void term_touch(int phase, float x, float y, float vx, float vy)
 /* ">_": il prompt */
 static const uint8_t ICON_TERMINAL[7] = { 0x00, 0x40, 0x20, 0x10, 0x20, 0x4F, 0x00 };
 
+/* la tastiera e le righe arrivano in fondo: la chiusura dal bordo vuole due swipe (apps.h) */
+static bool term_defers_home(void)
+{
+    return true;
+}
+
 const app_t app_terminal = {
     .name = "Terminal",
     .icon = ICON_TERMINAL,
@@ -1448,6 +1454,7 @@ const app_t app_terminal = {
     .draw = term_draw,
     .touch = term_touch,
     .keyboard = term_keyboard,    .ready = term_ready,
+    .defers_home = term_defers_home,
 };
 
 bool terminal_busy(void)

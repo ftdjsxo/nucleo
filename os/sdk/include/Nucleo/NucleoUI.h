@@ -296,6 +296,7 @@ struct NUITextView {
 extern const NUIViewClass kNUITextView;
 NUITextView *NUITextViewCreate(NUIRect frame);
 bool NUITextViewSetText(NUITextView *t, const char *text, size_t length);
+bool NUITextViewAppend(NUITextView *t, const char *text, size_t length);  /* in fondo (testo che arriva a pezzi) */
 bool NUITextViewLoadFile(NUITextView *t, const char *path, size_t max);   /* false: non si legge o e' troppo */
 bool NUITextViewSaveFile(NUITextView *t, const char *path);
 void NUITextViewSetEditing(NUITextView *t, bool editing);                 /* tastiera su e giu' */

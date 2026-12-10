@@ -116,7 +116,7 @@ sdktest)
     # shellcheck disable=SC2046
     idf.py $(cfg_board_net os/build-esp32-board-net-sdktest -D NUCLEO_SDK_TEST=1) -p "$p" -b "$baud" flash > /dev/null ||
         { echo "build o scrittura fallita" >&2; exit 1; }
-    console "$p" 140 run/esp32-sdktest.txt | grep --line-buffered -a -E " (sdk|par|nm): |RAM dopo|Guru|assert" || true
+    console "$p" 175 run/esp32-sdktest.txt | grep --line-buffered -a -E " (sdk|par|nm): |RAM dopo|Guru|assert" || true
     echo "Log completo in run/esp32-sdktest.txt"
     ;;
 log)

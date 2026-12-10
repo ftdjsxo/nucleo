@@ -523,6 +523,7 @@ static void forget_swapped(void)
         if (q->used && (q->state == NKP_SWAPPED || q->state == NKP_RESUMING)) {
             ESP_LOGW(TAG, "%s: la zona non torna allo stesso indirizzo, riparte da capo", q->man.name);
             nm_proc_gone(q);
+            nf_net_proc_gone(q);
             while (q->datas) {
                 nf_data_destroy(q->datas);
             }
@@ -987,6 +988,9 @@ static void par_close(void)
         NFMainThread.dispatchAfter(700, park_data_later, p);
         nk_set_current(prev);
     }
+    /* dopo willResignActive e didEnterBackground (l'app ha salvato e fermato le sue): le richieste di rete
+       ancora in corso si fermano qui, prima che la zona possa andare nello swap */
+    nf_net_proc_suspend(p);
 }
 
 static void par_frame(float now, float dt)
@@ -995,6 +999,7 @@ static void par_frame(float now, float dt)
     nk_proc_t *p = s_front;
     if (nk_proc_alive(p)) {
         nk_proc_t *prev = nk_set_current(p);
+        nf_net_frame(p);
         nui_host_frame(&p->host, now, dt);
         nk_set_current(prev);
         app_par.fullscreen = p->host.fullscreen;
@@ -1048,6 +1053,18 @@ static bool par_keyboard(void)
     return k;
 }
 
+static bool par_defers_home(void)
+{
+    nk_proc_t *p = s_front;
+    if (!nk_proc_alive(p)) {
+        return false;
+    }
+    nk_proc_t *prev = nk_set_current(p);
+    const bool d = nui_host_defers_home(&p->host);
+    nk_set_current(prev);
+    return d;
+}
+
 app_t app_par = {
     .name = "App",
     .icon = ICON_APP,
@@ -1057,6 +1074,7 @@ app_t app_par = {
     .draw = par_draw,
     .touch = par_touch,
     .keyboard = par_keyboard,
+    .defers_home = par_defers_home,
 };
 
 /* NUIApplication, dalla parte del processo */
@@ -1097,6 +1115,7 @@ static void quit_now(void *ctx)
 {
     nk_proc_t *p = ctx;
     nm_proc_gone(p);                    /* motori dei film e file: la zona non passa dai dealloc */
+    nf_net_proc_gone(p);
     if (p == s_resident) {
         s_resident = NULL;
     }

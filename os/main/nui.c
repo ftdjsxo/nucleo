@@ -976,14 +976,14 @@ static const char *tv_bytes(NUITextView *t)
     return t->text ? NFDataBytes(t->text) : NULL;
 }
 
-/* righe a capo: inizio di ogni riga, sulle parole */
-static void tv_layout(NUITextView *t)
+/* righe a capo: inizio di ogni riga, sulle parole; dalla riga from (le precedenti non cambiano) */
+static void tv_layout_from(NUITextView *t, int from)
 {
     t->dirtyLayout = false;
     const char *s = tv_bytes(t);
     const float maxw = t->scroll.view.frame.w - 2 * TV_PAD;
-    int n = 0;
-    size_t i = 0;
+    int n = from > 0 && from < t->lineCount ? from : 0;
+    size_t i = n ? t->lineStart[n] : 0;
     for (;;) {
         if (n == t->lineCap) {
             const int cap = t->lineCap ? t->lineCap * 2 : 64;
@@ -1021,6 +1021,11 @@ static void tv_layout(NUITextView *t)
     }
     t->lineCount = n;
     t->scroll.contentHeight = TV_PAD * 2 + n * TV_LH;
+}
+
+static void tv_layout(NUITextView *t)
+{
+    tv_layout_from(t, 0);
 }
 
 static int tv_line_of(const NUITextView *t, size_t pos)
@@ -1196,6 +1201,28 @@ bool NUITextViewSetText(NUITextView *t, const char *text, size_t length)
     t->length = length;
     t->cursor = 0;
     t->dirtyLayout = true;
+    return true;
+}
+
+/* in fondo, senza rifare tutte le righe: solo dall'ultima (un testo che arriva a pezzi) */
+bool NUITextViewAppend(NUITextView *t, const char *text, size_t length)
+{
+    if (!length) {
+        return true;
+    }
+    if (!t->text) {
+        return NUITextViewSetText(t, text, length);
+    }
+    if (t->length + length > 65000 || !NFDataSetLength(t->text, t->length + length)) {
+        return false;                   /* le righe si contano a 16 bit */
+    }
+    memcpy((char *) NFDataBytes(t->text) + t->length, text, length);
+    t->length += length;
+    if (!t->dirtyLayout && t->lineCount > 0) {
+        tv_layout_from(t, t->lineCount - 1);
+    } else {
+        t->dirtyLayout = true;
+    }
     return true;
 }
 
@@ -1713,6 +1740,39 @@ bool nui_host_keyboard(nui_host_t *h)
 {
     (void) h;
     return (s_responder && s_responder->editing) || NUIOverlayVisible();
+}
+
+/* un pulsante visibile che arriva nella fascia in fondo (dove parte la chiusura) */
+static bool bottom_button(NUIView *v, float y0)
+{
+    if (!v || v->hidden) {
+        return false;
+    }
+    if (NFIsKindOf(v, &kNUIButton.base)) {
+        const NUIRect r = NUIViewScreenRect(v);
+        if (r.y + r.h > y0 && r.y < NUIScreenHeight()) {
+            return true;
+        }
+    }
+    for (int i = 0; i < v->subviewCount; i++) {
+        if (bottom_button(v->subviews[i], y0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool nui_host_defers_home(nui_host_t *h)
+{
+    if (nui_host_keyboard(h)) {
+        return true;
+    }
+    NUIView *v = root_view(h);
+    if (is_nav(h)) {
+        const NUINavigationController *n = (const NUINavigationController *) h->root;
+        v = n->depth > 0 ? NUIViewControllerView(n->stack[n->depth - 1]) : v;
+    }
+    return bottom_button(v, NUIScreenHeight() - 28);
 }
 
 /* ---------------------------------------------------------------- strato sopra le app */

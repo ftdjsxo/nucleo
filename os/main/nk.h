@@ -85,6 +85,10 @@ void nk_make_room_caps(size_t need, uint32_t caps);
 void nm_proc_suspend(nk_proc_t *p);
 bool nk_proc_front(const nk_proc_t *p);
 void nm_proc_gone(nk_proc_t *p);
+/* nf_net.c: richieste e pagine web delle app; in background si annullano, a processo finito si rendono */
+void nf_net_proc_suspend(nk_proc_t *p);
+void nf_net_proc_gone(nk_proc_t *p);
+void nf_net_frame(nk_proc_t *p);        /* a ogni frame dell'app davanti: gli eventi della rete */
 extern app_t app_par;
 
 /* collegamenti nella home (NVS): percorsi dei .par */
@@ -117,3 +121,4 @@ void nui_host_frame(nui_host_t *h, float now, float dt);
 void nui_host_draw(nui_host_t *h, float ox, float oy);
 void nui_host_touch(nui_host_t *h, int phase, float x, float y, float vx, float vy);
 bool nui_host_keyboard(nui_host_t *h);
+bool nui_host_defers_home(nui_host_t *h);     /* tastiera o pulsanti in fondo: la chiusura vuole due swipe */

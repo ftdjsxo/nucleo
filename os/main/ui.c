@@ -176,6 +176,10 @@ static struct {
     spring_t sync_p, dt_p;
     int app_tile;
     spring_t app_p;         /* 0 = nel suo tile, 1 = a schermo intero */
+    /* chiusura in due tempi (apps.h, defers_home): il primo swipe dal bordo basso accende la barra */
+    float home_armed_until;
+    spring_t home_glow;     /* 0..1: la barra accesa */
+    bool edge_touch;        /* il tocco in corso e' partito dalla fascia in fondo, ed e' andato all'app */
     spring_t win_dx, win_dy;    /* la scheda presa in mano segue il dito; al rilascio torna a 0 */
     frect_t app_from;
 
@@ -971,11 +975,14 @@ static void draw_app(void)
             break;
         }
         /* Indicatore home, sul bordo della scheda */
-        const float ia = (!app_fullscreen(U.app) || p < 0.999f) ? 0.85f : 0.5f;
+        /* acceso dal primo swipe (chiusura in due tempi): piu' lungo e pieno */
+        const float g = clampf(U.home_glow.x, 0, 1);
+        const float ia = ((!app_fullscreen(U.app) || p < 0.999f) ? 0.85f : 0.5f) * (1 - g) + g;
+        const float il = 44 + 20 * g;
         if (app_landscape(U.app) && p > 0.5f) {
-            gfx_rect(r.x + 5, r.y + r.h / 2 - 22, 4, 44, 2, C_TEXT, ia);
+            gfx_rect(r.x + 5 - g, r.y + r.h / 2 - il / 2, 4 + 2 * g, il, 2 + g, C_TEXT, ia);
         } else {
-            gfx_rect(r.x + r.w / 2 - 22, r.y + r.h - 9, 44, 4, 2, C_TEXT, ia);
+            gfx_rect(r.x + r.w / 2 - il / 2, r.y + r.h - 9 - g, il, 4 + 2 * g, 2 + g, C_TEXT, ia);
         }
         gfx_layer_alpha(1);
         gfx_noclip();
@@ -1598,12 +1605,19 @@ static void touch_begin(float x, float y)
         return;
     }
     if (app_open) {
-        /* con la tastiera aperta i suoi tasti arrivano ai bordi: i gesti di chiusura si spengono */
+        /* con la tastiera aperta i suoi tasti arrivano ai bordi: indietro dal bordo si spegne, e la chiusura
+           dal basso vuole due swipe, come quando l'app ha comandi in fondo (defers_home) */
         const bool kbd = (U.app == APP_SETTINGS && U.sync_on && syncui_keyboard()) ||
                          (EXT[U.app] && EXT[U.app]->keyboard && EXT[U.app]->keyboard()) || NUIOverlayVisible();
-        if (y > H - 28 && !kbd) {
-            U.g = G_APP_DISMISS_UP;
-            return;
+        const bool defer = kbd || (EXT[U.app] && EXT[U.app]->defers_home && EXT[U.app]->defers_home());
+        U.edge_touch = false;
+        if (y > H - 28) {
+            if (!defer || U.now < U.home_armed_until) {
+                U.home_armed_until = 0;         /* il secondo swipe (o un'app senza comandi in fondo): chiude */
+                U.g = G_APP_DISMISS_UP;
+                return;
+            }
+            U.edge_touch = true;                /* il tocco va all'app; uno swipe in su accende la barra */
         }
         if (x < 14 && !kbd) {
             U.g = G_APP_DISMISS_BACK;
@@ -1675,6 +1689,16 @@ static void touch_move(float x, float y)
     const float dx = x - U.x0, dy = y - U.y0;
     const bool app_open = U.app >= 0 && U.app_p.target > 0.5f;
 
+    if ((U.g == G_PENDING || U.g == G_APP) && U.edge_touch && app_open && dy < -14 && -dy > fabsf(dx) * 1.2f) {
+        /* primo swipe dal bordo con comandi in fondo: l'app perde il tocco (niente pressione), la barra si
+           accende; il prossimo swipe entro 3 s chiude */
+        U.edge_touch = false;
+        cancel_press();
+        app_touch(3, x, y, 0, 0);
+        U.home_armed_until = U.now + 3.0f;
+        U.g = G_SWALLOW;
+        return;
+    }
     if (U.g == G_PENDING && (fabsf(dx) > 6 || fabsf(dy) > 8)) {
         const bool on_slider = U.press == 300;
         cancel_press();
@@ -1905,7 +1929,11 @@ void ui_standby_wake(void)
     U.standby = 0;
     U.woke = true;
     U.boot_was_down = board_boot_pressed();     /* il BOOT che ha svegliato non rispegne */
-    /* luce subito al suo livello, come un telefono: il pannello ha ancora la schermata di blocco */
+}
+
+/* la luce al suo livello, come un telefono: quando il pannello ha gia' la schermata (main.c) */
+void ui_standby_light(void)
+{
     spring_set(&U.backlight, U.brightness);
     lcd_set_backlight(U.brightness * U.brightness);
 }
@@ -2027,6 +2055,7 @@ void ui_init(void)
     spring_set(&U.toggle_t[1], 1);
     spring_set(&U.toggle_t[5], 1);          /* animazioni attive */
     spring_init(&U.app_p, 0, 0.36f, 0.88f);
+    spring_init(&U.home_glow, 0, 0.3f, 0.85f);
     spring_init(&U.cc, 0, 0.34f, 0.9f);
     spring_init(&U.accent_t, 1, 0.5f, 1.0f);
     U.accent_from = U.accent_to = ACCENTS[0];
@@ -2343,6 +2372,9 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         spring_step(&U.win_dx, dt);
         spring_step(&U.win_dy, dt);
         spring_step(&U.app_p, dt);
+        /* la barra accesa dal primo swipe si spegne da sola dopo 3 s */
+        spring_to(&U.home_glow, U.now < U.home_armed_until ? 1 : 0);
+        spring_step(&U.home_glow, dt);
         if (U.app >= 0 && U.app_p.target == 0 && !spring_moving(&U.app_p)) {
             if (EXT[U.app]) {
                 EXT[U.app]->close();

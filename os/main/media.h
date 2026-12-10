@@ -10,6 +10,7 @@
  */
 #pragma once
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #define MEDIA_BANDS 12
@@ -89,3 +90,5 @@ void media_bands(float out[MEDIA_BANDS]);
 
 /* UTF-8 o Latin-1 -> ASCII stampabile (é -> e), sempre terminata */
 void media_fold(const char *in, bool latin1, char *out, int n);
+/* per i testi lunghi a pezzi (NFTextToASCII): a capo compresi, torna i byte di in consumati */
+size_t media_fold_text(const char *in, size_t len, char *out, size_t n);

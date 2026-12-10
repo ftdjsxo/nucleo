@@ -31,7 +31,7 @@
 static const char *TAG = "library";
 
 #define LIB_ROOT    "/Library"
-#define CHUNK       2048
+#define CHUNK       1024                /* a pezzi da 1 KB: poca RAM, e il touch prende il bus fra un pezzo e l'altro */
 static const char MAGIC[4] = { 'N', 'L', 'b', 1 };
 
 typedef struct {
@@ -275,11 +275,12 @@ int lib_read(const char *app, const char *name, uint32_t off, void *dst, size_t 
     if (!lib_ready()) {
         return -1;
     }
-    uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    /* il buffer serve solo per la IRAM (a parole): in DRAM si legge e si decifra sul posto */
+    uint8_t *buf = esp_ptr_in_iram(dst) ? heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) : NULL;
     FIL *f = calloc(1, sizeof(FIL));
     int got = -1;
     io_lock();
-    if (buf && f && lib_ready() && make_path(app, name) && f_open(f, s_path, FA_READ) == FR_OK) {
+    if ((buf || !esp_ptr_in_iram(dst)) && f && lib_ready() && make_path(app, name) && f_open(f, s_path, FA_READ) == FR_OK) {
         lhead_t h;
         const int enc = head_check(f, &h);
         if (enc >= 0 && f_lseek(f, off + (enc ? sizeof(h) : 0)) == FR_OK) {

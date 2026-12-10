@@ -494,9 +494,17 @@ static void poll_job(void *data)
     } else if (req == REQ_MOUNT && s_state == SD_EJECTED) {
         bad = !try_mount(false);
     } else if (s_state == SD_READY) {
-        /* comando di stato (CMD13): una scheda tolta non risponde */
-        misses = sdmmc_get_status(s_card) == ESP_OK ? 0 : misses + 1;
-        if (misses >= 2) {
+        /* comando di stato (CMD13): una scheda tolta non risponde. Senza RAM (il comando non parte) non dice
+           niente sulla scheda: un momento di memoria esaurita non deve buttare lo swap */
+        const esp_err_t st = sdmmc_get_status(s_card);
+        if (st == ESP_OK) {
+            misses = 0;
+        } else if (st != ESP_ERR_NO_MEM && heap_caps_get_largest_free_block(MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL) >= 1024) {
+            if (!misses++) {
+                ESP_LOGW(TAG, "la scheda non risponde (%s): si riprova", esp_err_to_name(st));
+            }
+        }
+        if (misses >= 3) {
             ESP_LOGW(TAG, "scheda tolta senza espellerla");
             s_state = SD_ABSENT;
             swap_lost();
@@ -519,13 +527,17 @@ static void poll_job(void *data)
             ESP_LOGI(TAG, "scheda tolta");
         }
     } else if (s_state == SD_ABSENT && (CAN_PROBE || tick % 3 == 0)) {
+        /* una scheda che risponde ma non si e' montata si riprova ogni 10 s: un errore di passaggio (all'avvio,
+           un contatto) non deve chiedere di toglierla e rimetterla */
+        static int bad_tick;
         if (!card_answers()) {
             bad = false;
-        } else if (!bad || !CAN_PROBE) {
-            if (CAN_PROBE) {
+        } else if (!bad || !CAN_PROBE || tick - bad_tick >= 10) {
+            if (CAN_PROBE && !bad) {
                 ESP_LOGI(TAG, "scheda inserita");
             }
             bad = !try_mount(false);
+            bad_tick = tick;
         }
     }
     xSemaphoreGive(s_io);

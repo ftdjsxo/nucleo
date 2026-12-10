@@ -286,6 +286,12 @@ static void piano_touch(int phase, float x, float y, float vx, float vy)
 
 static const uint8_t ICON_PIANO[7] = { 0x0C, 0x0A, 0x09, 0x08, 0x38, 0x78, 0x30 };
 
+/* i tasti arrivano in fondo: la chiusura dal bordo vuole due swipe (apps.h) */
+static bool piano_defers_home(void)
+{
+    return true;
+}
+
 const app_t app_piano = {
     .name = "Piano",
     .icon = ICON_PIANO,
@@ -295,4 +301,5 @@ const app_t app_piano = {
     .frame = piano_frame,
     .draw = piano_draw,
     .touch = piano_touch,
+    .defers_home = piano_defers_home,
 };

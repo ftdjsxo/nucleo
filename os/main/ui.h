@@ -22,3 +22,4 @@ void ui_set_perf(const perf_t *p);
 /* Standby: la luce si e' spenta, il ciclo principale puo' dormire; poi si risveglia */
 bool ui_standby_ready(void);
 void ui_standby_wake(void);
+void ui_standby_light(void);    /* la luce, dopo il primo fotogramma del risveglio */

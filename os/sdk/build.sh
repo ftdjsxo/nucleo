@@ -13,6 +13,9 @@ command -v $cc >/dev/null || { echo "serve la toolchain: . tools/idfenv.sh" >&2;
 flags=(-Os -g0 -mlongcalls -mtext-section-literals -ffunction-sections -fdata-sections -fno-common
        -fno-exceptions -fno-asynchronous-unwind-tables -fno-unwind-tables -fno-stack-protector
        -Wall -Wextra -Wno-unused-parameter -Werror=implicit-function-declaration -I "$here/include" -DNUCLEO_PAR=1)
+# flag in piu' per le prove (per esempio un simulatore al posto di un servizio vero): NUCLEO_SDK_CFLAGS
+# shellcheck disable=SC2206
+flags+=(${NUCLEO_SDK_CFLAGS:-})
 objs=()
 for c in "$app"/*.c; do
     o="$out/$name/$(basename "${c%.c}").o"

@@ -641,6 +641,12 @@ static void music_touch(int phase, float x, float y, float vx, float vy)
 
 static const uint8_t ICON_MUSIC[7] = { 0x1F, 0x11, 0x11, 0x11, 0x11, 0x77, 0x77 };
 
+/* i comandi del lettore e la libreria arrivano in fondo: la chiusura dal bordo vuole due swipe (apps.h) */
+static bool music_defers_home(void)
+{
+    return true;
+}
+
 const app_t app_music = {
     .name = "Music",
     .icon = ICON_MUSIC,
@@ -650,4 +656,5 @@ const app_t app_music = {
     .frame = music_frame,
     .draw = music_draw,
     .touch = music_touch,
+    .defers_home = music_defers_home,
 };

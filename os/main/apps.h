@@ -42,6 +42,10 @@ typedef struct {
     /* se c'e' e dice false: lo stato dell'app non e' ancora in RAM (open non ha trovato posto). La shell
        non chiama frame, draw e touch, mostra l'attesa, libera RAM (nk_reclaim) e richiama open */
     bool (*ready)(void);
+    /* se c'e' e dice true: comandi (pulsanti, tasti) arrivano fino in fondo. La chiusura dal bordo basso
+       vuole allora due swipe, come iOS a schermo intero: il primo accende la barra (e il tocco resta
+       all'app), il secondo entro 3 s chiude. Con la tastiera aperta (keyboard) e' sempre cosi' */
+    bool (*defers_home)(void);
 } app_t;
 
 extern const app_t app_3d, app_water, app_piano, app_music, app_video, app_photos, app_files, app_spotify, app_terminal;

@@ -53,6 +53,8 @@ static int64_t s_t_hook;
 static void finish_pending(void);
 #if NUCLEO_BOARD_ILI9341
 static void standby_run(void);
+static bool s_wake_show;                    /* dopo lo standby: display e luce al primo fotogramma intero */
+static int64_t s_wake_t;
 #endif
 
 /*
@@ -439,6 +441,19 @@ static void ui_task(void *arg)
         const int64_t tp = esp_timer_get_time();
         gfx_present(full_next, &st);
         full_next = false;
+#if NUCLEO_BOARD_ILI9341
+        if (s_wake_show && (st.presented || esp_timer_get_time() - s_wake_t > 300000)) {
+            /* il fotogramma intero e' nel pannello: ora display acceso, poi la luce, poi la misura della
+               scansione (la frequenza del pannello dipende dalla luce) */
+            lcd_wait_idle();
+            finish_pending();
+            lcd_display_on();
+            ui_standby_light();
+            vTaskDelay(pdMS_TO_TICKS(40));
+            vsync_resync();
+            s_wake_show = false;
+        }
+#endif
         const int64_t tq = esp_timer_get_time();
         diff_cycles += st.diff_cycles;
         frames++;
@@ -627,10 +642,11 @@ static void standby_run(void)
         storage_hold(false);
         k_freeze(false);
     }
-    lcd_sleep(false);
-    ui_standby_wake();                      /* luce accesa prima di misurare: la frequenza del pannello ne dipende */
-    vTaskDelay(pdMS_TO_TICKS(40));          /* la scansione riparte: la si misura quando e' regolare */
-    vsync_resync();
+    lcd_sleep(false);                       /* fuori dallo sleep, display ancora spento */
+    ui_standby_wake();
+    /* il display e la luce si accendono dopo il primo fotogramma intero (wake_show, nel giro principale) */
+    s_wake_show = true;
+    s_wake_t = esp_timer_get_time();
     const double secs = (esp_timer_get_time() - t_in) / 1e6;
     ESP_LOGI(TAG, "standby: sveglia (%s) dopo %.1f s, %.0f%% in light sleep, %d risvegli", why, secs,
              secs > 0 ? slept / 1e4 / secs : 0, wakes);

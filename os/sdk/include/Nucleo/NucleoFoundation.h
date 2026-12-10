@@ -162,6 +162,73 @@ void NFDefaultsSetProtection(NFLibraryProtection p);
 bool NFKeychainGet(const char *key, char *out, size_t n);
 bool NFKeychainSet(const char *key, const char *v);
 
+/* ---------------------------------------------------------------- rete */
+
+/*
+ * Richieste HTTP e HTTPS (i certificati delle autorita' note sono nel sistema). Ogni richiesta ha un task
+ * suo: la risposta arriva a pezzi a data(), su quel task e con l'app come processo corrente, cosi' una
+ * risposta lunga (uno stream) si analizza mentre arriva senza fermare la UI; quello che serve alla UI va al
+ * thread principale con NFMainThread.dispatch. end() arriva sul thread principale, alla fine. Il Wi-Fi si
+ * accende da solo per la richiesta. Quando l'app va in background le sue richieste si annullano (end non
+ * arriva): al ritorno l'app sa da se' che cosa era rimasto a meta'.
+ */
+typedef struct NFHTTPRequest NFHTTPRequest;
+typedef struct {
+    /* il corpo a pezzi (con NFHTTPRequestSetBodyLength): riempie buf, al piu' cap byte, e dice quanti */
+    size_t (*body)(NFHTTPRequest *r, char *buf, size_t cap, void *ctx);
+    void (*response)(NFHTTPRequest *r, int status, void *ctx);              /* arrivate le intestazioni */
+    void (*data)(NFHTTPRequest *r, const char *bytes, size_t n, void *ctx);  /* un pezzo della risposta */
+    /* sul thread principale: error NULL se la risposta e' arrivata tutta ("NO WI-FI", "CONNECTION LOST"...) */
+    void (*end)(NFHTTPRequest *r, int status, const char *error, void *ctx);
+} NFHTTPHandler;
+
+NFHTTPRequest *NFHTTPRequestCreate(const char *method, const char *url);   /* NFRelease quando non serve */
+void NFHTTPRequestSetHeader(NFHTTPRequest *r, const char *name, const char *value);
+bool NFHTTPRequestSetBody(NFHTTPRequest *r, const void *body, size_t n);    /* copiato */
+void NFHTTPRequestSetBodyLength(NFHTTPRequest *r, size_t n);                /* il corpo lo da' handler.body */
+bool NFHTTPRequestStart(NFHTTPRequest *r, const NFHTTPHandler *h, void *ctx);
+void NFHTTPRequestCancel(NFHTTPRequest *r);     /* dopo: nessuna chiamata all'app, nemmeno end */
+int NFHTTPRequestStatus(const NFHTTPRequest *r);
+
+/* il Wi-Fi acceso finche' l'app lo vuole (una chat aperta: il primo messaggio parte subito); in background
+   il sistema lo rende da solo */
+void NFNetworkUse(bool on);
+bool NFNetworkConnected(void);
+
+/*
+ * Gli eventi della rete: l'app registra un delegate e a ogni cambio di stato riceve la chiamata giusta,
+ * sul thread principale e solo mentre e' davanti. Appena registrato arriva lo stato di adesso; tornando
+ * dal background, quello di quel momento. isNegotiating: la radio si accende o si sta collegando (anche
+ * dopo una caduta, quando ci riprova da sola); didLoseConnection: niente rete, con il motivo ("NO WI-FI",
+ * "WRONG PASSWORD", "NOT FOUND"...). NULL toglie il delegate.
+ */
+typedef enum { NFNetworkStateDisconnected, NFNetworkStateNegotiating, NFNetworkStateConnected } NFNetworkState;
+typedef struct {
+    void (*didConnectToNetwork)(const char *network, void *ctx);
+    void (*didLoseConnection)(const char *reason, void *ctx);
+    void (*isNegotiating)(const char *network, void *ctx);
+} NFNetworkDelegate;
+void NFNetworkSetDelegate(const NFNetworkDelegate *delegate, void *ctx);
+NFNetworkState NFNetworkGetState(void);
+
+/*
+ * Una pagina web sul dispositivo per mandargli un valore dal telefono o dal computer sulla stessa rete (una
+ * chiave lunga, un indirizzo): titolo, spiegazione, un link e un campo nascosto. done arriva sul thread
+ * principale con il valore, una volta sola, poi la pagina si chiude. NFWebFormAddress dice l'indirizzo da
+ * aprire quando il Wi-Fi e' collegato. Attenzione: la pagina e' in HTTP semplice, sulla rete di casa.
+ */
+typedef void (*NFWebFormDone)(const char *value, void *ctx);
+bool NFWebFormPresent(const char *title, const char *prompt, const char *link, NFWebFormDone done, void *ctx);
+bool NFWebFormAddress(char *out, size_t n);
+void NFWebFormDismiss(void);
+
+/* ---------------------------------------------------------------- testo */
+
+/* UTF-8 -> quello che i font di sistema disegnano (ASCII: a' -> a, apostrofi e virgolette curve, ... ),
+   a capo compresi; out sempre terminata. Torna i byte di in consumati: una lettera spezzata in fondo (un
+   testo che arriva a pezzi) resta per la volta dopo */
+size_t NFTextToASCII(const char *in, size_t len, char *out, size_t n);
+
 /* ---------------------------------------------------------------- varie */
 
 int64_t NFTimeMicros(void);
