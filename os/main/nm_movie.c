@@ -591,6 +591,7 @@ typedef struct {
     int fd;
     uint32_t in_left;
     uint8_t *const *out;            /* i pezzi del fotogramma in lavoro */
+    void *work;                     /* lavoro del TJpgDec: lo prende chi avvia il task, lo rende il task */
     volatile bool on;
 } nm_dec_t;
 
@@ -611,6 +612,9 @@ struct nm_engine {
     uint32_t seen_gen;              /* sotto mx */
     uint32_t next_frame;            /* sotto mx */
     float dec_s;                    /* tempo medio di una decodifica (per decodificatore) */
+    bool room_asked;                /* chiesto al sistema di fare posto (nk_reclaim) */
+    volatile bool room_done;
+    int64_t kick_at;                /* l'ultimo tentativo di avviare i decodificatori */
     nm_dec_t dec[NDEC];
     SemaphoreHandle_t wake, mx;
     portMUX_TYPE spin;
@@ -700,7 +704,7 @@ static void dec_task(void *arg)
 {
     nm_dec_t *d = arg;
     nm_engine_t *e = d->e;
-    void *work = heap_caps_malloc(WORK_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    void *work = d->work;
     if (d->idx > 0 && e->movie) {
         d->fd = open(e->movie->path, O_RDONLY);    /* il suo file: le letture non si pestano i piedi */
     } else {
@@ -714,7 +718,6 @@ static void dec_task(void *arg)
             bool leave = false;
             portENTER_CRITICAL(&s_eng_lock);
             if (!can || !(e->playing || (d->idx == 0 && e->want_one)) || e->quit) {
-                d->on = false;
                 leave = true;
             }
             portEXIT_CRITICAL(&s_eng_lock);
@@ -796,8 +799,12 @@ static void dec_task(void *arg)
         close(d->fd);
     }
     d->fd = -1;
+    d->work = NULL;
     heap_caps_free(work);
     ESP_LOGI(TAG, "decodificatore %d: pila mai usata %u byte", d->idx, (unsigned) uxTaskGetStackHighWaterMark(NULL));
+    portENTER_CRITICAL(&s_eng_lock);
+    d->on = false;                      /* solo adesso: chi aspetta la fine trova il lavoro gia' reso */
+    portEXIT_CRITICAL(&s_eng_lock);
     vTaskDelete(NULL);
 }
 
@@ -812,10 +819,15 @@ static void dec_kick(nm_engine_t *e, int k)
     }
     portEXIT_CRITICAL(&s_eng_lock);
     if (start) {
+        /* il lavoro prima del task: senza, il task non parte e si riprova al prossimo frame (player_tick) */
+        d->work = heap_caps_malloc(WORK_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
         /* il primo sul core 0 sotto il disegno; il secondo sul core 1 sotto UI, lettore e lavoratori */
-        const BaseType_t r = k == 0 ? xTaskCreatePinnedToCore(dec_task, "nm-dec0", 3072, d, PRIO_DEC, NULL, 0)
-                                    : xTaskCreatePinnedToCore(dec_task, "nm-dec1", 3072, d, 7, NULL, 1);
+        const BaseType_t r = !d->work ? pdFAIL
+                             : k == 0 ? xTaskCreatePinnedToCore(dec_task, "nm-dec0", 3072, d, PRIO_DEC, NULL, 0)
+                                      : xTaskCreatePinnedToCore(dec_task, "nm-dec1", 3072, d, 7, NULL, 1);
         if (r != pdPASS) {
+            heap_caps_free(d->work);
+            d->work = NULL;
             d->on = false;
         }
     }
@@ -1079,6 +1091,18 @@ static void player_draw(NUIView *self, NUIRect r)
     NUIDrawPixels(e->r, raster, e, e->gen * 2654435761u ^ (uint32_t) (e->r.x * 7 + e->r.y * 131 + e->landscape));
 }
 
+/* sul thread principale, dopo nk_reclaim: il motore puo' non esserci piu' (vista chiusa nel frattempo) */
+static void room_done(void *ctx)
+{
+    portENTER_CRITICAL(&s_eng_lock);
+    for (nm_engine_t *e = s_engines; e; e = e->next) {
+        if (e == ctx) {
+            e->room_done = true;
+        }
+    }
+    portEXIT_CRITICAL(&s_eng_lock);
+}
+
 static void player_tick(NUIView *self, float dt)
 {
     NMPlayerView *p = (NMPlayerView *) self;
@@ -1086,8 +1110,26 @@ static void player_tick(NUIView *self, float dt)
     if (!e || !p->movie) {
         return;
     }
+    /* l'app non e' davanti (la finestra si sta chiudendo, nm_proc_suspend ha gia' reso tutto): niente
+       fotogrammi ne' decodifica finche' non torna, o resterebbero in RAM per tutto il background */
+    if (e->proc && !nk_proc_front(e->proc)) {
+        return;
+    }
     if (!e->buf[0][0]) {
-        /* tornata dal background (o appena impostata): i fotogrammi e quello del momento */
+        /* tornata dal background (o appena impostata): i fotogrammi e quello del momento. Con poca RAM
+           prima si chiede al sistema di fare posto (le altre app nello swap, la radio ferma si spegne),
+           poi si prendono: altrimenti il film andrebbe a un quarto della risoluzione, o non partirebbe */
+        const size_t want = (size_t) 2 * (p->movie->w / 2) * (p->movie->h / 2) + 20 * 1024;
+        if (!e->room_asked && heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) < want + 16 * 1024) {
+            e->room_asked = true;
+            e->room_done = false;
+            nk_reclaim(64 * 1024, room_done, e);
+            return;
+        }
+        if (e->room_asked && !e->room_done) {
+            return;
+        }
+        e->room_asked = false;
         if (!engine_frames(e)) {
             return;
         }
@@ -1109,6 +1151,10 @@ static void player_tick(NUIView *self, float dt)
                  e->oh, e->ndec);
         e->stat_at = now;
         e->n_dec = e->n_shown = 0;
+    }
+    if ((e->playing || e->want_one) && !e->dec[0].on && now - e->kick_at > 300000) {
+        e->kick_at = now;
+        task_kick(e);                   /* non era partito (RAM): si riprova */
     }
     if (e->playing) {
         ui_keep_awake();                /* mentre il film va lo schermo non si blocca */

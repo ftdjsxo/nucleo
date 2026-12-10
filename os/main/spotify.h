@@ -67,6 +67,7 @@ typedef struct {
     spot_device_t dev[SPOT_DEVICES];
     /* copertina: SPOT_COVER x SPOT_COVER RGB565 nell'ordine del pannello, NULL se non c'e' */
     const uint16_t *cover;
+    const uint16_t *cover_lo;      /* ESP32: le righe della meta' bassa (la copertina sta in due pezzi da 16 KB) */
     uint32_t cover_ver;
 } spot_state_t;
 

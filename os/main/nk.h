@@ -83,6 +83,7 @@ void nk_make_room(size_t need);
 void nk_make_room_caps(size_t need, uint32_t caps);
 /* NucleoMedia (nm_movie.c): i motori dei film di un processo, quando va in background e quando finisce */
 void nm_proc_suspend(nk_proc_t *p);
+bool nk_proc_front(const nk_proc_t *p);
 void nm_proc_gone(nk_proc_t *p);
 extern app_t app_par;
 

@@ -153,6 +153,12 @@ nk_proc_t *nk_set_current(nk_proc_t *p)
     return prev;
 }
 
+/* davanti: l'app che l'utente sta usando (durante l'animazione di chiusura non lo e' piu') */
+bool nk_proc_front(const nk_proc_t *p)
+{
+    return p && p->used && p->front;
+}
+
 bool nk_proc_alive(const nk_proc_t *p)
 {
     return p && p->used && p->state == NKP_RESIDENT && s_resident == p;

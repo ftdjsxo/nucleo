@@ -125,7 +125,8 @@ typedef struct {
     char purl[200];
 } thumbs_t;
 static thumbs_t *T;
-static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello */
+static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello: */
+static uint32_t *s_cover_lo;                    /* meta' alta e meta' bassa, 16 KB ciascuna, dove c'e' posto */
 #define P (M->p)
 #define s_json (M->json)
 #define s_next (M->next)
@@ -165,7 +166,9 @@ static void mem_release(void *data)
             vQueueDelete(P.q);
         }
         heap_caps_free(s_cover);
+        heap_caps_free(s_cover_lo);
         s_cover = NULL;
+        s_cover_lo = NULL;
         if (T) {
             for (int i = 0; i < SPOT_PLAYLISTS; i++) {
                 heap_caps_free(T->px[i]);
@@ -336,7 +339,7 @@ static bool refresh_token(void)
         P.retry_at_us = esp_timer_get_time() + 10 * 1000000LL;
         set_status(SPOT_OFFLINE, code ? "SPOTIFY UNAVAILABLE" : "NO INTERNET");
     }
-    ESP_LOGI(TAG, "rinnovo del token: HTTP %d %s", code, ok ? "ok" : "");
+    ESP_LOGI(TAG, "rinnovo del token: HTTP %d %s (IRAM blocco %u)", code, ok ? "ok" : "", (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT));
     memset(&t, 0, sizeof(t));
     return ok;
 }
@@ -598,6 +601,7 @@ static void poll_player(void)
     memcpy(n->dev, P.st.dev, sizeof(n->dev));
     n->ndev = P.st.ndev;
     n->cover = P.st.cover;
+    n->cover_lo = P.st.cover_lo;
     n->cover_ver = P.st.cover_ver;
     P.st = *n;
     portEXIT_CRITICAL(&P.lock);
@@ -644,7 +648,8 @@ typedef struct {
     int out_w, out_h;                           /* immagine dopo la riduzione del decoder */
     int ox, oy, side;                           /* il quadrato centrale che diventa la copertina */
     uint32_t *dst;                              /* dove va (la copertina o una miniatura), a parole */
-    int dside;                                  /* il suo lato */
+    uint32_t *dst_lo;                           /* le righe da split in giu' (la copertina in due pezzi) */
+    int dside, split;                           /* il lato; la prima riga di dst_lo */
 } jpg_io_t;
 
 static UINT jpg_in(JDEC *jd, BYTE *buf, UINT n)
@@ -666,7 +671,8 @@ static UINT jpg_in(JDEC *jd, BYTE *buf, UINT n)
 
 static inline void cover_put(const jpg_io_t *io, int x, int y, uint16_t c)
 {
-    volatile uint32_t *w = &io->dst[(y * io->dside + x) >> 1];
+    volatile uint32_t *w = y < io->split ? &io->dst[(y * io->dside + x) >> 1]
+                                         : &io->dst_lo[((y - io->split) * io->dside + x) >> 1];
     const uint32_t v = *w;
     *w = (x & 1) ? (v & 0x0000FFFFu) | ((uint32_t) c << 16) : (v & 0xFFFF0000u) | c;
 }
@@ -697,13 +703,14 @@ static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
 }
 
 /* un JPEG dal server delle immagini, in HTTP semplice, decodificato a pezzi nel quadrato dst (side x side) */
-static bool decode_url(const char *url, uint32_t *dst, int side)
+static bool decode_url(const char *url, uint32_t *dst, uint32_t *dst_lo, int side)
 {
     /* https -> http: il server delle immagini risponde anche senza TLS */
     static char u[232];
     snprintf(u, sizeof(u), "http%s", !strncmp(url, "https", 5) ? url + 5 : url + 4);
     esp_http_client_config_t c = { .url = u, .timeout_ms = 8000, .buffer_size = 1024, .buffer_size_tx = 512 };
-    jpg_io_t io = { .h = esp_http_client_init(&c), .dst = dst, .dside = side };
+    jpg_io_t io = { .h = esp_http_client_init(&c), .dst = dst, .dst_lo = dst_lo, .dside = side,
+                    .split = dst_lo ? side / 2 : side };
     void *pool = heap_caps_malloc(3100, MALLOC_CAP_8BIT);
     JDEC jd;
     bool ok = false;
@@ -734,29 +741,37 @@ static bool decode_url(const char *url, uint32_t *dst, int side)
     return ok;
 }
 
+static uint32_t *half_alloc(size_t n)
+{
+    /* la IRAM vera (28 KB) se c'e' posto, letta e scritta a parole; altrimenti la RAM normale */
+    uint32_t *p = heap_caps_malloc(n, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+    return p ? p : heap_caps_malloc(n, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
 static bool load_cover(const char *url)
 {
-    if (!s_cover) {
-        /* 32 KB nella IRAM (letta e scritta a parole da 32 bit), che nel profilo Rete e' quasi tutta
-           libera: il codice messo in IRAM deve lasciargliene (idf.py size: IRAM libera >= 33 KB).
-           Se non c'e', la DRAM va bene uguale, quando la stretta di mano TLS non la occupa */
-        const size_t cn = SPOT_COVER * SPOT_COVER * 2;
-        /* il codice delle app .par sta nella IRAM: se la divide, le app vanno nello swap e la rendono */
-        nk_make_room_caps(cn, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
-        s_cover = heap_caps_malloc(cn, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+    if (!s_cover || !s_cover_lo) {
+        /* 32 KB in due pezzi da 16: interi non stanno nella IRAM (una regione da 28 KB) e nella RAM
+           normale, con la radio e TLS al lavoro, un blocco cosi' non c'e' quasi mai */
+        const size_t hn = SPOT_COVER * SPOT_COVER;          /* meta' copertina, 2 byte a pixel */
+        nk_make_room(hn);
         if (!s_cover) {
-            s_cover = heap_caps_malloc(cn, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+            s_cover = half_alloc(hn);
         }
-        if (!s_cover) {
-            ESP_LOGW(TAG, "copertina: niente memoria (IRAM libera %u, DRAM blocco %u)",
+        if (!s_cover_lo) {
+            s_cover_lo = half_alloc(hn);
+        }
+        if (!s_cover || !s_cover_lo) {
+            ESP_LOGW(TAG, "copertina: niente memoria (IRAM blocco %u, RAM blocco %u)",
                      (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT),
                      (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
             return false;
         }
     }
-    const bool ok = decode_url(url, s_cover, SPOT_COVER);
+    const bool ok = decode_url(url, s_cover, s_cover_lo, SPOT_COVER);
     portENTER_CRITICAL(&P.lock);
     P.st.cover = ok ? (const uint16_t *) s_cover : NULL;
+    P.st.cover_lo = ok ? (const uint16_t *) s_cover_lo : NULL;
     P.st.cover_ver++;
     portEXIT_CRITICAL(&P.lock);
     return ok;
@@ -1293,6 +1308,7 @@ static void drop_all(void)
        chiusura anima ancora la finestra e le sta disegnando */
     portENTER_CRITICAL(&P.lock);
     P.st.cover = NULL;
+    P.st.cover_lo = NULL;
     P.st.cover_ver++;
     portEXIT_CRITICAL(&P.lock);
     s_cover_url[0] = 0;
@@ -1420,7 +1436,7 @@ static bool thumb_step(void)
             for (int k = 0; k < THUMB_BYTES / 4; k++) {
                 px[k] = 0;
             }
-            ok = decode_url(url, px, SPOT_THUMB);
+            ok = decode_url(url, px, NULL, SPOT_THUMB);
             if (ok) {
                 T->px_hash[i] = T->key_hash[i];
             }

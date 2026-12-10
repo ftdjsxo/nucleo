@@ -66,7 +66,8 @@ bool k_acquire(kservice_t *s)
         ok = s->start();
         s->running = ok;
         if (ok) {
-            ESP_LOGI(TAG, "%s acceso: RAM libera %u -> %u KB", s->name, before, free_kb());
+            ESP_LOGI(TAG, "%s acceso: RAM libera %u -> %u KB (IRAM blocco %u)", s->name, before, free_kb(),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT));
         } else {
             ESP_LOGW(TAG, "%s non parte: servono circa %u KB, liberi %u", s->name, (unsigned) (s->ram / 1024),
                      before);
