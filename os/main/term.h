@@ -11,6 +11,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "swap.h"
 
 #define TERM_COLS   40
 #define TERM_ROWS   26
@@ -52,10 +53,16 @@ typedef struct {
     uint16_t rowver[TERM_ROWS];     /* cresce quando la riga cambia: il disegno rifa' solo quelle */
     term_reply_fn reply;
     void *reply_ctx;
+    bool parked, on_alt;            /* ibernato: gli schermi sono nello swap, cells e' NULL */
+    swap_parked_t pmain, palt;
 } term_t;
 
 bool term_init(term_t *t, term_reply_fn reply, void *ctx);
 void term_free(term_t *t);
+/* App in background: gli schermi nello swap (cells NULL finche' non si risveglia). term_wake false:
+   persi, il terminale torna vuoto */
+bool term_hibernate(term_t *t);
+bool term_wake(term_t *t);
 void term_reset(term_t *t);
 void term_feed(term_t *t, const uint8_t *d, int n);
 

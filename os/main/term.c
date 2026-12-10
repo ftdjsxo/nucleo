@@ -11,6 +11,7 @@
 #include "esp_attr.h"
 #include "esp_heap_caps.h"
 #include "term.h"
+#include "swap.h"
 
 #define COLS TERM_COLS
 #define ROWS TERM_ROWS
@@ -821,9 +822,58 @@ bool term_init(term_t *t, term_reply_fn reply_fn, void *ctx)
 
 void term_free(term_t *t)
 {
+    if (t->parked) {
+        swap_drop(t->pmain.id);
+        swap_drop(t->palt.id);
+    }
     heap_caps_free(t->main);
     heap_caps_free(t->alt);
     memset(t, 0, sizeof(*t));
+}
+
+bool term_hibernate(term_t *t)
+{
+    if (t->parked) {
+        return true;
+    }
+    const size_t sz = ROWS * COLS * sizeof(term_cell_t);
+    t->on_alt = t->alt && t->cells == t->alt;
+    const bool a = swap_park((void **) &t->main, sz, MALLOC_CAP_8BIT, &t->pmain);
+    const bool b = !t->alt || swap_park((void **) &t->alt, sz, MALLOC_CAP_8BIT, &t->palt);
+    if (!t->alt && t->palt.id >= 0) {
+        t->palt.id = -1;
+    }
+    t->parked = true;
+    t->cells = t->on_alt ? t->alt : t->main;      /* NULL se e' nello swap */
+    return a && b;
+}
+
+bool term_wake(term_t *t)
+{
+    if (!t->parked) {
+        return true;
+    }
+    bool ok = swap_unpark((void **) &t->main, &t->pmain);
+    if (t->palt.id >= 0) {
+        ok = swap_unpark((void **) &t->alt, &t->palt) && ok;
+    }
+    t->parked = false;
+    if (!t->main) {
+        /* persi: uno schermo vuoto, la sessione decide se andare avanti */
+        t->main = heap_caps_calloc(ROWS * COLS, sizeof(term_cell_t), MALLOC_CAP_8BIT);
+        heap_caps_free(t->alt);
+        t->alt = NULL;
+        t->on_alt = false;
+        if (t->main) {
+            t->cells = t->main;
+            clear_rows(t, 0, ROWS - 1);
+        }
+    }
+    t->cells = t->on_alt && t->alt ? t->alt : t->main;
+    for (int r = 0; r < ROWS; r++) {
+        t->rowver[r]++;                             /* si ridisegna tutto */
+    }
+    return ok && t->cells;
 }
 
 int term_keyseq(const term_t *t, int key, char out[8])

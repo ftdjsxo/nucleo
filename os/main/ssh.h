@@ -43,5 +43,9 @@ int ssh_resize(ssh_t *s, int cols, int rows);
 void ssh_disconnect(ssh_t *s);
 /* Da un altro task: interrompe la connessione (il task bloccato in rete esce con un errore) */
 void ssh_abort(ssh_t *s);
+/* App in background: i buffer della sessione (8 KB) nello swap; la connessione resta aperta.
+   ssh_wake false: buffer persi (scheda tolta), la sessione si chiude con ssh_free */
+bool ssh_hibernate(ssh_t *s);
+bool ssh_wake(ssh_t *s);
 
 const char *ssh_error(const ssh_t *s);

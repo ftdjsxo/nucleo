@@ -1,8 +1,15 @@
 #!/bin/sh
-# tmo SECONDS cmd... : esegue cmd e lo termina dopo SECONDS (macOS non ha `timeout`)
+# tmo SECONDS cmd... : esegue cmd e lo termina dopo SECONDS (macOS non ha `timeout`). Termina anche
+# i figli: il lanciatore dell'emulatore avvia QEMU come figlio, e senza questo QEMU restava acceso
 s=$1; shift
+killtree() {
+    for c in $(pgrep -P "$1"); do
+        killtree "$c" "$2"
+    done
+    kill "-$2" "$1" 2>/dev/null
+}
 "$@" & pid=$!
-( sleep "$s"; kill -TERM $pid 2>/dev/null; sleep 2; kill -KILL $pid 2>/dev/null ) >/dev/null 2>&1 &
+( sleep "$s"; killtree $pid TERM; sleep 2; killtree $pid KILL ) >/dev/null 2>&1 &
 killer=$!
 wait $pid; rc=$?
 kill $killer 2>/dev/null

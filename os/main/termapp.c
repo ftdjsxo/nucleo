@@ -29,6 +29,8 @@
 #include "wifi.h"
 #include "ssh.h"
 #include "term.h"
+#include "swap.h"
+#include "esp_timer.h"
 
 static const char *TAG = "terminal";
 
@@ -52,6 +54,13 @@ typedef struct {
 
 enum { V_LIST, V_FORM, V_SESSION };
 enum { N_NONE, N_WIFI, N_CONNECTING, N_HOSTKEY, N_LOGIN, N_PASSWORD, N_SHELL, N_CLOSED };
+/*
+ * Ibernazione (kernel.h). Con l'app in background la sessione aperta non resta in RAM: il task la
+ * parcheggia nello swap (buffer e schermi, ~12 KB) e finisce (la sua pila da 8 KB torna libera);
+ * restano la connessione TCP, le chiavi e il Wi-Fi. Riaprendo l'app un task nuovo la risveglia.
+ * Senza scheda i buffer restano in RAM, ma la pila si libera lo stesso.
+ */
+enum { H_NONE, H_REQ, H_PARKING, H_DONE, H_WAKING };
 
 /* ---------------------------------------------------------------- sessione (task di rete) */
 
@@ -75,6 +84,10 @@ static struct {
     uint8_t out[256];                   /* tasti da mandare */
     int out_n;
     volatile bool quit;
+    volatile int hib;                   /* H_*: ibernazione */
+    int64_t hib_at;                     /* non prima della fine dell'animazione di chiusura */
+    bool hib_cancel;                    /* riaperta mentre si parcheggiava */
+    uint32_t wake_gen;                  /* cambia a ogni risveglio: le righe si ridisegnano */
 } S = { .lock = portMUX_INITIALIZER_UNLOCKED };
 
 static void out_push(const void *d, int n)
@@ -141,10 +154,46 @@ static void install_key(const uint8_t key[32])
     ESP_LOGI(TAG, "chiave installata: stato %d", r);
 }
 
+/* parcheggia buffer e schermi; false: qualcosa e' rimasto in RAM (niente swap) */
+static bool hibernate(ssh_t *s)
+{
+    const uint32_t before = swap_used_bytes();
+    bool ok = ssh_hibernate(s);
+    xSemaphoreTake(S.mtx, portMAX_DELAY);
+    ok = term_hibernate(&S.term) && ok;
+    xSemaphoreGive(S.mtx);
+    ESP_LOGI(TAG, "sessione ibernata: %u KB nello swap, RAM libera %u KB", (unsigned) ((swap_used_bytes() - before) / 1024),
+             (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024));
+    return ok;
+}
+
+static bool wake(ssh_t *s)
+{
+    bool ok = ssh_wake(s);
+    xSemaphoreTake(S.mtx, portMAX_DELAY);
+    ok = term_wake(&S.term) && ok;
+    S.wake_gen++;
+    xSemaphoreGive(S.mtx);
+    ESP_LOGI(TAG, "sessione risvegliata%s", ok ? "" : ": dati persi (scheda tolta?)");
+    return ok;
+}
+
 static void net_task(void *arg)
 {
-    (void) arg;
     char why[64] = "";
+    ssh_t *s = NULL;
+    uint8_t key[32] = { 0 };
+    bool have_key = false, ok = false, used_pw = false;
+    if (arg) {
+        /* risveglio: la sessione c'e', i suoi buffer sono nello swap */
+        s = S.ssh;
+        if (!wake(s)) {
+            snprintf(why, sizeof(why), "SESSION LOST (SWAP)");
+            goto done;
+        }
+        S.hib = H_NONE;
+        goto shell;
+    }
     wifi_use(true);
     S.st = N_WIFI;
     wifi_state_t ws = WIFI_OFF;
@@ -156,9 +205,6 @@ static void net_task(void *arg)
         }
         vTaskDelay(pdMS_TO_TICKS(50));
     }
-    ssh_t *s = NULL;
-    uint8_t key[32] = { 0 };
-    bool have_key = false, ok = false, used_pw = false;
     if (ws != WIFI_CONNECTED) {
         snprintf(why, sizeof(why), "NO WI-FI: SETTINGS > WI-FI");
         goto done;
@@ -223,7 +269,36 @@ static void net_task(void *arg)
     S.st = N_SHELL;
     ESP_LOGI(TAG, "shell aperta: RAM libera %u, blocco piu' grande %u", (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
              (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+shell:
     while (!S.quit) {
+        bool park = false;
+        portENTER_CRITICAL(&S.lock);
+        if (S.hib == H_REQ && esp_timer_get_time() >= S.hib_at) {
+            S.hib = H_PARKING;
+            park = true;
+        }
+        portEXIT_CRITICAL(&S.lock);
+        if (park) {
+            hibernate(s);
+            bool resume = false;
+            portENTER_CRITICAL(&S.lock);
+            if (S.hib_cancel || S.quit) {
+                S.hib_cancel = false;
+                resume = true;          /* riaperta (o chiusa) mentre si parcheggiava */
+            } else {
+                S.hib = H_DONE;
+            }
+            portEXIT_CRITICAL(&S.lock);
+            if (!resume) {
+                vTaskDelete(NULL);      /* la pila torna libera; Wi-Fi e connessione restano */
+            }
+            S.hib = H_NONE;
+            if (!wake(s)) {
+                snprintf(why, sizeof(why), "SESSION LOST (SWAP)");
+                break;
+            }
+            continue;
+        }
         if (ssh_poll(s, 15, on_data, NULL) < 0) {
             break;
         }
@@ -249,6 +324,7 @@ done:
         ssh_disconnect(s);
         ssh_free(s);
     }
+    S.hib = H_NONE;
     wifi_use(false);
     portENTER_CRITICAL(&S.lock);
     memcpy(S.err, why, sizeof(S.err));
@@ -372,10 +448,33 @@ static void sess_start(int idx)
     A.view = V_SESSION;
 }
 
+/* app di nuovo davanti: la sessione ibernata torna in RAM con un task nuovo */
+static void session_wake(void)
+{
+    bool start = false;
+    portENTER_CRITICAL(&S.lock);
+    if (S.hib == H_REQ) {
+        S.hib = H_NONE;                 /* non aveva ancora cominciato */
+    } else if (S.hib == H_PARKING) {
+        S.hib_cancel = true;            /* finisce di parcheggiare e si risveglia da solo */
+    } else if (S.hib == H_DONE) {
+        S.hib = H_WAKING;
+        start = true;
+    }
+    portEXIT_CRITICAL(&S.lock);
+    if (start && xTaskCreatePinnedToCore(net_task, "ssh", 8192, (void *) 1, RL_PRIO_UTILITY, NULL, 0) != pdPASS) {
+        S.hib = H_DONE;                 /* niente RAM per la pila: si riprova alla prossima apertura */
+        snprintf(A.msg, sizeof(A.msg), "NOT ENOUGH MEMORY");
+    }
+}
+
 /* chiude la sessione dalla parte dell'interfaccia: il task, se gira ancora, finisce da solo */
 static void sess_leave(void)
 {
     S.quit = true;
+    if (S.hib == H_DONE) {
+        session_wake();                 /* ibernata: un task la risveglia per chiuderla bene */
+    }
     if (S.mtx) {
         xSemaphoreTake(S.mtx, portMAX_DELAY);
         if (S.ssh) {
@@ -683,6 +782,10 @@ static void row_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0, i
         return;
     }
     xSemaphoreTake(S.mtx, portMAX_DELAY);
+    if (!S.term.cells) {
+        xSemaphoreGive(S.mtx);          /* nello swap: si risveglia fra un attimo */
+        return;
+    }
     term_raster_row(&S.term, r->row, r->ox, r->oy, r->cur_x, s_cur_bg, 0x0000, buf, stride, bx0, by0, x0, y0, x1,
                     y1);
     xSemaphoreGive(S.mtx);
@@ -746,12 +849,17 @@ static void draw_terminal(float ox, float oy)
         c->ox = (int) lroundf(ox + (W - TERM_COLS * TERM_CW) / 2);
         c->oy = (int) lroundf(y);
         c->cur_x = cur && r == cy ? cx : -1;
-        const uint32_t ver = (uint32_t) S.term.rowver[r] << 8 ^ (uint32_t) (c->cur_x + 1) ^ (uint32_t) s_cur_bg << 13 ^
-                             (uint32_t) (S.term.cells == S.term.alt) << 31;
+        const uint32_t ver = ((uint32_t) S.term.rowver[r] << 8 ^ (uint32_t) (c->cur_x + 1) ^ (uint32_t) s_cur_bg << 13 ^
+                              (uint32_t) (S.term.cells == S.term.alt) << 31) + S.wake_gen * 2654435761u +
+                             (S.term.cells ? 0 : 0x5bd1e995u);
         gfx_custom(c->ox, c->oy, TERM_COLS * TERM_CW, TERM_CH, row_raster, c, ver);
     }
     gfx_noclip();
+    const bool parked = !S.term.cells;
     xSemaphoreGive(S.mtx);
+    if (parked) {
+        gfx_text(ox + W / 2, oy + 140, &font_label, "RESUMING", C_TEXT2, 1, ALIGN_CENTER, 1.2f);
+    }
     if (!live) {
         /* la sessione e' finita: il terminale resta visibile, con un avviso */
         gfx_rect(ox + M, oy + xy - 66, W - 2 * M, 56, 16, C_TILE2, 1);
@@ -898,6 +1006,7 @@ static void term_open(void)
         scroller_init(&A.sc, 0, 0);
     }
     wifi_use(true);                     /* la rete si accende mentre si sceglie il server */
+    session_wake();
     A.row = -1;
     A.pressing = 0;
     A.xpress = -1;
@@ -909,6 +1018,12 @@ static void term_open(void)
 
 static void term_close(void)
 {
+    portENTER_CRITICAL(&S.lock);
+    if (S.alive && S.st == N_SHELL && S.hib == H_NONE) {
+        S.hib = H_REQ;                  /* il task parcheggia la sessione quando la finestra e' chiusa */
+        S.hib_at = esp_timer_get_time() + 700000;
+    }
+    portEXIT_CRITICAL(&S.lock);
     wifi_use(false);
     if (A.view == V_SESSION && !S.alive) {
         sess_leave();

@@ -23,6 +23,7 @@
 #include "esp_cpu.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_memory_utils.h"
 #include "esp_random.h"
 #include "esp_rom_crc.h"
 #include "esp_timer.h"
@@ -216,6 +217,21 @@ static int find_run(int n)
     return -1;
 }
 
+/* copia che va bene anche da e verso la IRAM (solo parole da 32 bit): i blocchi della IRAM hanno
+   indirizzo e dimensione multipli di 4 */
+static void copy_any(void *dst, const void *src, size_t n)
+{
+    if ((esp_ptr_in_iram(dst) || esp_ptr_in_iram(src)) && !((uintptr_t) dst & 3) && !((uintptr_t) src & 3)) {
+        uint32_t *d = dst;
+        const uint32_t *s = src;
+        for (size_t i = 0; i < n / 4; i++) {
+            d[i] = s[i];
+        }
+        return;
+    }
+    memcpy(dst, src, n);
+}
+
 /* AES-CTR: contatore = (numero del parcheggio, posizione nel blocco a 16 byte). Cifra e decifra */
 static void swap_crypt(uint8_t *buf, size_t n, uint32_t seq, uint32_t off)
 {
@@ -260,7 +276,7 @@ swap_id_t swap_out(const void *data, size_t n)
         bool ok = f && f_lseek(f, (FSIZE_t) p * PAGE) == FR_OK;
         for (size_t off = 0; ok && off < n; off += CHUNK) {
             const UINT k = n - off < CHUNK ? n - off : CHUNK;
-            memcpy(buf, (const uint8_t *) data + off, k);
+            copy_any(buf, (const uint8_t *) data + off, k);
             crc = esp_rom_crc32_le(crc, buf, k);
             swap_crypt(buf, k, seq, off);
             UINT bw = 0;
@@ -290,6 +306,11 @@ swap_id_t swap_out(const void *data, size_t n)
 
 bool swap_in(swap_id_t id, void *dst, size_t n)
 {
+    /* si legge e si decifra qui, poi si copia: la destinazione puo' essere IRAM */
+    uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    if (!buf) {
+        return false;
+    }
     lock();
     /* blocco di questa scheda, e per intero: il CRC copre tutto il blocco */
     bool ok = W.on && id >= 0 && id < ENTRIES && W.e[id].live && W.e[id].gen == W.gen && n == W.e[id].size;
@@ -302,10 +323,15 @@ bool swap_in(swap_id_t id, void *dst, size_t n)
         for (size_t off = 0; ok && off < n; off += CHUNK) {
             const UINT k = n - off < CHUNK ? n - off : CHUNK;
             UINT br = 0;
-            ok = f_read(f, d + off, k, &br) == FR_OK && br == k;
+            /* nella IRAM si passa dal buffer (a parole), altrove si legge direttamente */
+            uint8_t *t = esp_ptr_in_iram(d) ? buf : d + off;
+            ok = f_read(f, t, k, &br) == FR_OK && br == k;
             if (ok) {
-                swap_crypt(d + off, k, W.e[id].seq, off);
-                crc = esp_rom_crc32_le(crc, d + off, k);
+                swap_crypt(t, k, W.e[id].seq, off);
+                crc = esp_rom_crc32_le(crc, t, k);
+                if (t == buf) {
+                    copy_any(d + off, buf, k);
+                }
             }
         }
         if (f) {
@@ -316,12 +342,50 @@ bool swap_in(swap_id_t id, void *dst, size_t n)
             ok = false;
         }
         if (!ok) {
-            memset(dst, 0, n);          /* niente dati a meta' */
+            memset(buf, 0, CHUNK);      /* niente dati a meta' */
+            for (size_t off = 0; off < n; off += CHUNK) {
+                copy_any(d + off, buf, n - off < CHUNK ? n - off : CHUNK);
+            }
         }
         W.in_bytes += (uint32_t) n;
         W.in_us += (uint32_t) (esp_timer_get_time() - t0);
     }
     unlock();
+    heap_caps_free(buf);
+    return ok;
+}
+
+bool swap_park(void **p, size_t n, uint32_t caps, swap_parked_t *pk)
+{
+    pk->id = -1;
+    pk->n = n;
+    pk->caps = caps;
+    if (!*p || !n) {
+        return false;
+    }
+    pk->id = swap_out(*p, n);
+    if (pk->id < 0) {
+        return false;                   /* niente swap: resta in RAM */
+    }
+    heap_caps_free(*p);
+    *p = NULL;
+    return true;
+}
+
+bool swap_unpark(void **p, swap_parked_t *pk)
+{
+    if (pk->id < 0) {
+        return *p != NULL;              /* non era parcheggiato */
+    }
+    void *m = heap_caps_malloc(pk->n, pk->caps);
+    const bool ok = m && swap_in(pk->id, m, pk->n);
+    swap_drop(pk->id);
+    pk->id = -1;
+    if (!ok) {
+        heap_caps_free(m);
+        m = NULL;
+    }
+    *p = m;
     return ok;
 }
 
@@ -369,8 +433,8 @@ static void selftest(void *arg)
     ESP_LOGI(TAG, "prova: touch a riposo, buco massimo %u ms", (unsigned) board_touch_gap_us(true) / 1000);
 #if NUCLEO_NET
     /* in Rete con la radio accesa restano ~28 KB: blocchi da 4 KB */
-    enum { BIG = 4096 };
-    static const size_t SIZES[3] = { 1024, 2048, 4096 };
+    enum { BIG = 8192 };
+    static const size_t SIZES[3] = { 2760, 6144, 8192 };
 #else
     enum { BIG = 16384 };
     static const size_t SIZES[3] = { 4096, 8192, 16384 };
@@ -395,8 +459,20 @@ static void selftest(void *arg)
             t_out += esp_timer_get_time() - t0;
             memset(b, 0, n);
             t0 = esp_timer_get_time();
-            bad += !swap_in(id, b, n) || memcmp(a, b, n) != 0;
+            const bool good = swap_in(id, b, n) && memcmp(a, b, n) == 0;
             t_in += esp_timer_get_time() - t0;
+            if (!good) {
+                int first = -1, last = -1;
+                for (size_t i = 0; i < n; i++) {
+                    if (a[i] != b[i]) {
+                        last = (int) i;
+                        first = first < 0 ? (int) i : first;
+                    }
+                }
+                ESP_LOGW(TAG, "prova: blocco da %u diverso da %d a %d (pagina %d)", (unsigned) n, first, last,
+                         id >= 0 ? W.e[id].page : -1);
+            }
+            bad += !good;
             swap_drop(id);
         }
         ESP_LOGI(TAG, "prova %5u B: fuori %5.1f ms (%3.0f KB/s), dentro %5.1f ms (%3.0f KB/s), %d errori, "

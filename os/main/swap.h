@@ -25,6 +25,21 @@ swap_id_t swap_out(const void *data, size_t n);
 bool swap_in(swap_id_t id, void *dst, size_t n);   /* n = la dimensione parcheggiata */
 void swap_drop(swap_id_t id);
 
+/*
+ * Ibernazione di un processo (kernel.h): un buffer allocato con heap_caps_malloc(n, caps) va nello
+ * swap e la sua RAM si libera (*p = NULL); al risveglio torna in un blocco nuovo, *p e' l'indirizzo
+ * nuovo (chi teneva altri puntatori dentro il blocco li ricalcola). false da swap_park: niente swap
+ * (il blocco resta in RAM, *p non cambia); false da swap_unpark: dati persi (*p = NULL).
+ * Anche IRAM: indirizzo e dimensione multipli di 4.
+ */
+typedef struct {
+    swap_id_t id;
+    size_t n;
+    uint32_t caps;
+} swap_parked_t;
+bool swap_park(void **p, size_t n, uint32_t caps, swap_parked_t *pk);
+bool swap_unpark(void **p, swap_parked_t *pk);
+
 /* dal task della scheda (storage.c) */
 void swap_attach(void);                 /* scheda montata: file pronto (lo crea la prima volta) */
 bool swap_detach(void);                 /* prima di espellerla: niente parcheggi nuovi; false se ce ne sono */

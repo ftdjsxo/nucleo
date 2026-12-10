@@ -27,6 +27,7 @@
 #include "mbedtls/gcm.h"
 #include "mbedtls/base64.h"
 #include "ssh.h"
+#include "swap.h"
 
 static const char *TAG = "ssh";
 
@@ -68,6 +69,8 @@ struct ssh {
     uint32_t rwin, rmax;            /* quanto possiamo mandare, e a pacchetti di quanto */
     uint32_t lwin;                  /* quanto puo' ancora mandarci il server */
     bool open;
+    bool parked;                    /* ibernata: i buffer sono nello swap */
+    swap_parked_t prb, ptb;
 };
 
 /* ---------------------------------------------------------------- utilita' */
@@ -670,6 +673,10 @@ void ssh_free(ssh_t *s)
     }
     mbedtls_gcm_free(&s->gout);
     mbedtls_gcm_free(&s->gin);
+    if (s->parked) {
+        swap_drop(s->prb.id);
+        swap_drop(s->ptb.id);
+    }
     heap_caps_free(s->rb);
     heap_caps_free(s->tb);
     heap_caps_free(s->ic);
@@ -1215,7 +1222,7 @@ int ssh_resize(ssh_t *s, int cols, int rows)
 
 void ssh_disconnect(ssh_t *s)
 {
-    if (s->fd >= 0 && s->enc_out) {
+    if (s->fd >= 0 && s->enc_out && s->tb && s->rb) {
         wr_t w = { s->tb + 5, s->tb + TBUF - 64 };
         w_u8(&w, M_DISCONNECT);
         w_u32(&w, 11);                          /* by application */
@@ -1228,6 +1235,29 @@ void ssh_disconnect(ssh_t *s)
         s->fd = -1;
     }
     s->open = false;
+}
+
+bool ssh_hibernate(ssh_t *s)
+{
+    if (s->parked) {
+        return true;
+    }
+    /* la connessione e le chiavi restano: il server aspetta, i suoi dati restano nel TCP */
+    const bool a = swap_park((void **) &s->rb, RBUF, MALLOC_CAP_8BIT, &s->prb);
+    const bool b = swap_park((void **) &s->tb, TBUF, MALLOC_CAP_8BIT, &s->ptb);
+    s->parked = true;
+    return a && b;
+}
+
+bool ssh_wake(ssh_t *s)
+{
+    if (!s->parked) {
+        return true;
+    }
+    const bool a = swap_unpark((void **) &s->rb, &s->prb);
+    const bool b = swap_unpark((void **) &s->tb, &s->ptb);
+    s->parked = false;
+    return a && b;
 }
 
 void ssh_abort(ssh_t *s)
