@@ -1291,6 +1291,12 @@ static void open_app(int tile, int app)
 
 static void open_app_here(int tile, int app)
 {
+    if (!EXT[app] && app != APP_SETTINGS && app != APP_TIMER && app != APP_SYSTEM && app != APP_GLYPH) {
+        return;                     /* app di un profilo che non c'e' (l'altro firmware manca): non si apre */
+    }
+    if (app != APP_PAR) {
+        nk_reclaim(48 * 1024, NULL, NULL);  /* app di sistema: le .par in background vanno nello swap se serve RAM */
+    }
     U.app = app;
     U.app_tile = tile;
     U.app_from = tile_on_screen(tile);

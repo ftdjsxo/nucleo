@@ -240,6 +240,8 @@ typedef struct {
     NUICellAccessory accessory;
     const char *detail;                     /* testo a destra */
 } NUITableCell;
+/* cellForRow si chiama quando una riga entra nello schermo: la tabella tiene una copia delle righe
+   visibili. Se i dati cambiano: NUITableViewReloadData */
 typedef struct {
     int (*numberOfRows)(NUITableView *t, void *ctx);
     void (*cellForRow)(NUITableView *t, int row, NUITableCell *cell, void *ctx);
@@ -261,6 +263,8 @@ struct NUITableView {
     int pressed;
     float pressScale, pressV, pressT;
     bool held;
+    void *cache;                            /* le righe visibili, copiate */
+    uint32_t cacheTick;
 };
 extern const NUIViewClass kNUITableView;
 NUITableView *NUITableViewCreate(NUIRect frame, const NUITableViewDataSource *ds, const NUITableViewDelegate *dl,

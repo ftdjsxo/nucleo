@@ -125,6 +125,9 @@ void NFDefaultsSetString(const char *key, const char *v);
 /* ---------------------------------------------------------------- varie */
 
 int64_t NFTimeMicros(void);
+/* il blocco di RAM del sistema piu' grande che si puo' chiedere adesso (per NFData, immagini): chi
+   sceglie una qualita' (foto, fotogrammi) la sceglie da qui */
+size_t NFMemoryAvailable(void);
 void NFLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
 #ifdef __cplusplus

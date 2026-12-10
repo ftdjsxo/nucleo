@@ -365,25 +365,28 @@ static void image_raster(void *ctx, uint16_t *buf, int stride, int bx0, int by0,
     if (!bytes) {
         return;
     }
-    const float sx = im->w / rs->r.w, sy = im->h / rs->r.h;
+    /* colonne in virgola fissa 16.16: niente divisioni ne' float nel giro dei pixel */
+    const int32_t sx = (int32_t) (im->w * 65536.0f / rs->r.w), sy = (int32_t) (im->h * 65536.0f / rs->r.h);
+    const int32_t fx0 = (int32_t) ((x0 - rs->r.x) * (float) sx);
+    const int n = x1 - x0;
     const uint16_t *pal = (const uint16_t *) bytes;
     for (int y = y0; y < y1; y++) {
-        int iy = (int) ((y - rs->r.y) * sy);
+        int iy = (int) (((int64_t) (y - (int) rs->r.y) * sy) >> 16);
         iy = iy < 0 ? 0 : iy >= im->h ? im->h - 1 : iy;
         uint16_t *out = buf + (y - by0) * stride + (x0 - bx0);
+        int32_t fx = fx0;
+        const int last = im->w - 1;
         if (im->p8) {
             const uint8_t *row = bytes + 512 + iy * im->w;
-            for (int x = x0; x < x1; x++) {
-                int ix = (int) ((x - rs->r.x) * sx);
-                ix = ix < 0 ? 0 : ix >= im->w ? im->w - 1 : ix;
-                *out++ = pal[row[ix]];
+            for (int k = 0; k < n; k++, fx += sx) {
+                const int ix = fx >> 16;
+                *out++ = pal[row[ix < 0 ? 0 : ix > last ? last : ix]];
             }
         } else {
             const uint16_t *row = (const uint16_t *) bytes + iy * im->w;
-            for (int x = x0; x < x1; x++) {
-                int ix = (int) ((x - rs->r.x) * sx);
-                ix = ix < 0 ? 0 : ix >= im->w ? im->w - 1 : ix;
-                *out++ = row[ix];
+            for (int k = 0; k < n; k++, fx += sx) {
+                const int ix = fx >> 16;
+                *out++ = row[ix < 0 ? 0 : ix > last ? last : ix];
             }
         }
     }

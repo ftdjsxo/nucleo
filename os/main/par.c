@@ -469,27 +469,89 @@ static bool load_image(nk_proc_t *p, bool with_data)
  */
 static uint32_t s_code_size;
 
+/* un blocco in fondo al blocco libero piu' grande (cosi' non lo spezza): prima il resto del blocco,
+   poi il nostro (che cade alla fine), poi il resto si rende. L'allocatore cerca nella classe di misura
+   sopra: il pezzo che resta deve avere margine. Se non va, un'allocazione normale */
+static void *alloc_at_end(size_t n, uint32_t caps)
+{
+    const size_t big = heap_caps_get_largest_free_block(caps);
+    const size_t margin = n / 4 + 512;
+    void *front = big > n + margin + 64 ? heap_caps_malloc(big - n - margin, caps) : NULL;
+    void *m = heap_caps_malloc(n, caps);
+    heap_caps_free(front);
+    return m ? m : heap_caps_malloc(n, caps);
+}
+
+/*
+ * I posti del codice e della zona. Quando l'app davanti (di sistema) vuole RAM, i processi .par vanno
+ * tutti nello swap e i due posti tornano al sistema (pools_release); alla prima app che torna si
+ * riprendono, e di solito allo stesso indirizzo di prima (stanno in fondo al blocco libero): i
+ * processi nello swap riprendono da dove erano. Se l'indirizzo e' un altro, i loro puntatori non
+ * valgono piu': ripartono da capo (come quando iOS chiude un'app in background).
+ */
+static uint8_t *s_zone_was;
+static uint32_t *s_code_was;
+void nf_data_destroy(NFData *d);
+
+static void forget_swapped(void)
+{
+    for (int i = 0; s_procs && i < PROCS; i++) {
+        nk_proc_t *q = &s_procs[i];
+        if (q->used && (q->state == NKP_SWAPPED || q->state == NKP_RESUMING)) {
+            ESP_LOGW(TAG, "%s: la zona non torna allo stesso indirizzo, riparte da capo", q->man.name);
+            while (q->datas) {
+                nf_data_destroy(q->datas);
+            }
+            swap_drop(q->zone_swap);
+            q->zone_swap = -1;
+            q->heap = NULL;
+            memset(&q->host, 0, sizeof(q->host));
+            q->host.fullscreen = true;
+            q->state = NKP_LOADING;
+            q->data_parked = false;
+        }
+    }
+}
+
+static size_t largest_block(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
 static bool pools_for(const nk_proc_t *p)
 {
     if (!s_heap_mx) {
         s_heap_mx = xSemaphoreCreateMutex();
     }
     if (!s_zone) {
-        uint32_t zone = p->zone_size, code = p->hdr.text_size;
-        for (int i = 0; i < nk_registry_count(); i++) {
-            const nk_app_info_t *a = nk_registry_get(i);
-            zone = a->zone > zone && a->zone <= ZONE_POOL ? a->zone : zone;
-            code = a->code > code && a->code <= CODE_POOL ? a->code : code;
+        if (!s_zone_size) {
+            uint32_t zone = p->zone_size, code = p->hdr.text_size;
+            for (int i = 0; i < nk_registry_count(); i++) {
+                const nk_app_info_t *a = nk_registry_get(i);
+                zone = a->zone > zone && a->zone <= ZONE_POOL ? a->zone : zone;
+                code = a->code > code && a->code <= CODE_POOL ? a->code : code;
+            }
+            s_zone_size = (zone + 15) & ~15u;
+            s_code_size = (code + 15) & ~15u;
         }
-        s_zone_size = (zone + 15) & ~15u;
-        s_code_size = (code + 15) & ~15u;
-        s_code = heap_caps_malloc(s_code_size, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
-        s_zone = heap_caps_malloc(s_zone_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        s_code = alloc_at_end(s_code_size, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        s_zone = alloc_at_end(s_zone_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        if (!s_code || !s_zone) {
+            /* la RAM e' dell'app che suona (o di chi e' davanti): i processi restano nello swap, si riprova */
+            heap_caps_free(s_code);
+            heap_caps_free(s_zone);
+            s_code = NULL;
+            s_zone = NULL;
+            snprintf(s_error, sizeof(s_error), "NOT ENOUGH MEMORY NOW");
+            ESP_LOGW(TAG, "posti delle app: niente RAM (blocco %u B)", (unsigned) largest_block());
+            return false;
+        }
+        if (s_zone_was && (s_zone != s_zone_was || s_code != s_code_was)) {
+            forget_swapped();
+        }
+        s_zone_was = NULL;
+        s_code_was = NULL;
         ESP_LOGI(TAG, "posti delle app: codice %u B (IRAM), zona %u B", (unsigned) s_code_size, (unsigned) s_zone_size);
-    }
-    if (!s_code || !s_zone) {
-        snprintf(s_error, sizeof(s_error), "NOT ENOUGH MEMORY");
-        return false;
     }
     return true;
 }
@@ -533,13 +595,16 @@ static void bring_in(void *data)
 {
     nk_proc_t *p = ((job_t *) data)->p;
     s_error[0] = 0;
+    bool ok = pools_for(p);                 /* se la zona torna altrove, i processi nello swap ripartono */
     const bool resume = p->state == NKP_RESUMING;
-    bool ok = pools_for(p) && (s_resident == p || park_resident());
+    ok = ok && (s_resident == p || park_resident());
     if (ok && s_resident != p) {
         if (resume) {
             ok = load_image(p, false) && swap_in(p->zone_swap, s_zone, p->zone_size);
-            swap_drop(p->zone_swap);
-            p->zone_swap = -1;
+            if (ok) {
+                swap_drop(p->zone_swap);
+                p->zone_swap = -1;
+            }
             if (!ok && !s_error[0]) {
                 snprintf(s_error, sizeof(s_error), "APP LOST (SWAP)");
             }
@@ -635,6 +700,69 @@ static nk_proc_t *new_proc(void)
     return NULL;
 }
 
+/*
+ * Un'app di sistema vuole RAM. In un lavoratore (la UI non aspetta la scheda): i dati grandi delle app
+ * .par in background vanno nello swap; se non basta, anche la zona di quella in RAM, e i posti del
+ * codice e della zona tornano al sistema (pools_for li riprende allo stesso indirizzo). Nessuna app si
+ * chiude: tornandoci, riparte dallo swap com'era.
+ */
+typedef struct {
+    size_t need;
+    NFBlock done;
+    void *ctx;
+} reclaim_t;
+
+static size_t largest(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
+static void reclaim_done(void *data)
+{
+    const reclaim_t *r = data;
+    r->done(r->ctx);
+}
+
+static void reclaim_work(void *data)
+{
+    const reclaim_t *r = data;
+    bool front_par = false;
+    for (int i = 0; s_procs && i < PROCS; i++) {
+        nk_proc_t *p = &s_procs[i];
+        front_par |= p->used && p->front;
+        if (largest() < r->need && p->used && !p->front && p->state == NKP_RESIDENT && !p->data_parked &&
+            !(p->man.flags & NFProcessNoSwap)) {
+            nk_data_park_all(p);
+            p->data_parked = true;
+            ESP_LOGI(TAG, "%s: dati grandi nello swap per l'app davanti", p->man.name);
+        }
+    }
+    if (largest() < r->need && !front_par && s_zone && (!s_resident || !(s_resident->man.flags & NFProcessNoSwap))) {
+        park_resident();
+        s_zone_was = s_zone;
+        s_code_was = s_code;
+        heap_caps_free(s_zone);
+        heap_caps_free(s_code);
+        s_zone = NULL;
+        s_code = NULL;
+        ESP_LOGI(TAG, "processi nello swap, posti resi: RAM libera %u KB (blocco %u KB)",
+                 (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned) (largest() / 1024));
+    }
+    if (r->done) {
+        rl_main_async(reclaim_done, r, sizeof(*r));
+    }
+}
+
+void nk_reclaim(size_t need, NFBlock done, void *ctx)
+{
+    const reclaim_t r = { need, done, ctx };
+    if (!s_procs || largest() >= need || !rl_async(QOS_INTERACTIVE, reclaim_work, &r, sizeof(r))) {
+        if (done) {
+            done(ctx);
+        }
+    }
+}
+
 bool nk_launch(const char *par, const char *file)
 {
     if (!s_procs) {
@@ -695,6 +823,10 @@ static void par_open(void)
     }
     p->front = true;
     const job_t j = { p };
+    if (p->state == NKP_FAILED) {
+        /* l'ultima volta non c'era RAM: si riprova (dallo swap, se lo stato e' ancora li') */
+        p->state = p->zone_swap >= 0 ? NKP_SWAPPED : p->heap ? NKP_RESIDENT : NKP_LOADING;
+    }
     if (p->state == NKP_LOADING) {
         rl_async(QOS_INTERACTIVE, bring_in, &j, sizeof(j));
     } else if (p->state == NKP_SWAPPED || (p->state == NKP_RESIDENT && s_resident != p)) {
@@ -883,6 +1015,10 @@ static void quit_now(void *ctx)
         s_zone = NULL;
         s_code = NULL;
         s_zone_size = s_code_size = 0;
+    }
+    if (!any) {
+        s_zone_was = NULL;
+        s_code_was = NULL;
     }
 }
 

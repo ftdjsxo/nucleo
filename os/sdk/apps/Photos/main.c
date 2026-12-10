@@ -20,6 +20,7 @@ NUCLEO_APP("Photos", "\x7F\x41\x45\x41\x51\x6B\x7F", "jpg,jpeg", 0, 6 * 1024);
 static const uint8_t ICON_PIC[7] = { 0x7F, 0x41, 0x45, 0x41, 0x51, 0x6B, 0x7F };
 
 static char s_path[PHOTOS][80];
+static uint32_t s_size[PHOTOS];
 static int s_n;
 
 static bool add(const char *name, const NFFileInfo *info, void *ctx)
@@ -27,14 +28,10 @@ static bool add(const char *name, const NFFileInfo *info, void *ctx)
     const char *dir = ctx;
     const char *e = NFPathExtension(name);
     if (!info->directory && name[0] != '.' && (!strcasecmp(e, "jpg") || !strcasecmp(e, "jpeg")) && s_n < PHOTOS) {
+        s_size[s_n] = info->size;       /* letta qui: la tabella chiede le righe a ogni frame */
         snprintf(s_path[s_n++], sizeof(s_path[0]), "%s/%s", dir, name);
     }
     return s_n < PHOTOS;
-}
-
-static int by_name(const void *a, const void *b)
-{
-    return strcasecmp(NFPathName(a), NFPathName(b));
 }
 
 static void scan(void)
@@ -42,7 +39,18 @@ static void scan(void)
     s_n = 0;
     NFFileListDirectory("/sd/photos", add, "/sd/photos");
     NFFileListDirectory("/sd", add, "/sd");
-    qsort(s_path, s_n, sizeof(s_path[0]), by_name);     /* in ordine come in File */
+    /* in ordine come in File (con le dimensioni accanto) */
+    for (int i = 1; i < s_n; i++) {
+        for (int j = i; j > 0 && strcasecmp(NFPathName(s_path[j - 1]), NFPathName(s_path[j])) > 0; j--) {
+            char t[80];
+            memcpy(t, s_path[j], 80);
+            memcpy(s_path[j], s_path[j - 1], 80);
+            memcpy(s_path[j - 1], t, 80);
+            const uint32_t z = s_size[j];
+            s_size[j] = s_size[j - 1];
+            s_size[j - 1] = z;
+        }
+    }
 }
 
 static int index_of(const char *path)
@@ -88,7 +96,10 @@ static void decode(void *ctx)
 {
     job_t *j = ctx;
     const float w = NUIScreenWidth(), h = NUIScreenHeight() - NUI_BAR_HEIGHT;
-    j->image = NUIImageCreateFromJPEG(s_path[j->index], (int) w, (int) h, BUDGET);
+    /* la qualita' dalla RAM che c'e' (con la musica che suona ce n'e' meno): lascia 6 KB al sistema */
+    const size_t avail = NFMemoryAvailable();
+    const size_t budget = avail > BUDGET + 6144 ? BUDGET : avail > 10240 ? avail - 6144 : 4096;
+    j->image = NUIImageCreateFromJPEG(s_path[j->index], (int) w, (int) h, budget);
 }
 
 static void decoded(void *ctx)
@@ -261,11 +272,8 @@ static void cell(NUITableView *t, int row, NUITableCell *c, void *ctx)
 {
     Library *l = ctx;
     c->title = NFPathName(s_path[row]);
-    NFFileInfo info;
-    if (NFFileGetInfo(s_path[row], &info)) {
-        snprintf(l->sub, sizeof(l->sub), "%u KB", (unsigned) (info.size + 1023) / 1024);
-        c->subtitle = l->sub;
-    }
+    snprintf(l->sub, sizeof(l->sub), "%u KB", (unsigned) (s_size[row] + 1023) / 1024);
+    c->subtitle = l->sub;
     c->icon = ICON_PIC;
     c->iconColor = NUIColorAccent();
     c->accessory = NUICellAccessoryChevron;
@@ -291,15 +299,26 @@ static void library_load(NUIViewController *vc)
     NUIViewControllerSetTitle(vc, "Photos");
 }
 
-static void library_appear(NUIViewController *vc)
+/* la libreria si legge su NFUtilityThread: la UI non aspetta la scheda */
+static void scan_job(void *ctx)
 {
+    (void) ctx;
     scan();
-    NUITableViewReloadData(((Library *) vc)->table);
+}
+
+static void scan_done(void *ctx)
+{
+    NUITableViewReloadData(((Library *) ctx)->table);
+}
+
+static void library_load_done(NUIViewController *vc)
+{
+    NFUtilityThread.dispatchThen(scan_job, scan_done, vc);
 }
 
 static const NUIViewControllerClass LibraryClass = {
     { "Library", &kNUIViewController.base, sizeof(Library), NULL, NULL },
-    library_load, NULL, library_appear, NULL, NULL, NULL, NULL,
+    library_load, library_load_done, NULL, NULL, NULL, NULL, NULL,
 };
 
 /* ---------------------------------------------------------------- applicazione */
@@ -322,7 +341,6 @@ static void open_path(const char *path, bool animated)
 
 static void launched(const char *path, void *ctx)
 {
-    scan();
     Library *l = NUIViewControllerAlloc(&LibraryClass);
     s_nav = NUINavigationControllerCreate(&l->vc);
     NFRelease(l);

@@ -70,6 +70,9 @@ void nk_install_bundled(void);
 
 /* lancia (o riporta davanti) il .par, con un file da aprire (anche NULL): poi ui_switch_app(&app_par) */
 bool nk_launch(const char *par, const char *file);
+/* l'app davanti (di sistema) vuole un blocco da need: le app .par in background vanno nello swap e i
+   loro posti tornano al sistema (in un lavoratore); done sul thread principale */
+void nk_reclaim(size_t need, NFBlock done, void *ctx);
 extern app_t app_par;
 
 /* collegamenti nella home (NVS): percorsi dei .par */

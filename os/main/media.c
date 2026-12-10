@@ -20,6 +20,7 @@
 #include "esp_aac_dec.h"
 #include "audio.h"
 #include "storage.h"
+#include "nk.h"
 #include "runloop.h"
 #include "media.h"
 #include "kernel.h"
@@ -725,6 +726,36 @@ static bool claim_audio(void)
     return false;
 }
 
+/*
+ * Niente RAM per il decoder: prima di dirlo, il sistema chiude le app .par in background (nk_reclaim,
+ * sul thread principale) e si riprova una volta. Come iOS: l'app davanti ha la memoria.
+ */
+static bool s_retried;
+
+static int s_retry_track;
+
+static void retry_now(void *ctx)
+{
+    (void) ctx;
+    media_play_track(s_retry_track);
+}
+
+static void reclaim_and_retry(void *data)
+{
+    s_retry_track = *(const int *) data;
+    nk_reclaim(60 * 1024, retry_now, NULL);     /* le app .par in background vanno nello swap, poi si riprova */
+}
+
+static bool retry_after_reclaim(int i)
+{
+    if (s_retried) {
+        return false;
+    }
+    s_retried = true;
+    E.nomem = false;
+    return rl_main_async(reclaim_and_retry, &i, sizeof(i));
+}
+
 static void start_track(int i)
 {
     close_src();
@@ -734,9 +765,16 @@ static void start_track(int i)
     E.track = i;
     E.src = mp3_open(E.music[i].path);
     E.nomem = !E.src && s_open_nomem;
-    if (!E.src || !claim_audio()) {
+    if (E.nomem && retry_after_reclaim(i)) {
         return;
     }
+    if (!E.src || !claim_audio()) {
+        if (E.nomem && retry_after_reclaim(i)) {
+            return;
+        }
+        return;
+    }
+    s_retried = false;
     E.src_music = true;
     E.duration = E.src->duration;
     restart_stream(0);

@@ -12,7 +12,7 @@
 #include <strings.h>
 
 NUCLEO_APP("Text", "\x7E\x42\x5A\x42\x5A\x42\x7E", "txt,md,log,csv,json,ini,cfg,conf,yaml", 0,
-           12 * 1024);
+           10 * 1024);
 
 #define MAX_TEXT (24 * 1024)
 #define DOCS_DIR "/sd/documents"
@@ -175,6 +175,7 @@ typedef struct {
     uint32_t size[DOCS];
     char sub[24];
     int n, menu;
+    bool scanning;
 } Docs;
 
 typedef struct {
@@ -193,14 +194,30 @@ static bool add_doc(const char *name, const NFFileInfo *info, void *ctx)
     return s->d->n < DOCS;
 }
 
-static void docs_scan(Docs *d)
+/* la lettura delle cartelle su NFUtilityThread, poi la tabella sul thread principale */
+static void scan_job(void *ctx)
 {
+    Docs *d = ctx;
     d->n = 0;
     scan_t s = { d, "/sd" };
     NFFileListDirectory("/sd", add_doc, &s);
     s.dir = DOCS_DIR;
     NFFileListDirectory(DOCS_DIR, add_doc, &s);
+}
+
+static void scan_done(void *ctx)
+{
+    Docs *d = ctx;
+    d->scanning = false;
     NUITableViewReloadData(d->table);
+}
+
+static void docs_scan(Docs *d)
+{
+    if (!d->scanning) {
+        d->scanning = true;
+        NFUtilityThread.dispatchThen(scan_job, scan_done, d);
+    }
 }
 
 static int rows(NUITableView *t, void *ctx)

@@ -701,6 +701,11 @@ void NFDefaultsSetString(const char *key, const char *v)
 
 /* ---------------------------------------------------------------- varie */
 
+size_t NFMemoryAvailable(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
 int64_t NFTimeMicros(void)
 {
     return esp_timer_get_time();

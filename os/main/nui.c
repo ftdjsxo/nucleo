@@ -756,8 +756,66 @@ static void table_init(void *self)
     t->scroll.view.clipsToBounds = true;
 }
 
+/* copia delle righe visibili: cellForRow solo per le righe che entrano */
+#define CELLS 10
+typedef struct {
+    int row;
+    uint32_t used;
+    NUITableCell cell;
+    char title[48], sub[40], detail[16];
+} cached_t;
+
+static const NUITableCell *table_cell(NUITableView *t, int row)
+{
+    cached_t *c = t->cache;
+    if (!c) {
+        c = t->cache = nk_calloc(CELLS, sizeof(cached_t));
+        if (!c) {
+            return NULL;
+        }
+        for (int i = 0; i < CELLS; i++) {
+            c[i].row = -1;
+        }
+    }
+    int victim = 0;
+    for (int i = 0; i < CELLS; i++) {
+        if (c[i].row == row) {
+            c[i].used = ++t->cacheTick;
+            return &c[i].cell;
+        }
+        if (c[i].used < c[victim].used) {
+            victim = i;
+        }
+    }
+    cached_t *e = &c[victim];
+    NUITableCell cell = { 0 };
+    if (t->dataSource && t->dataSource->cellForRow) {
+        t->dataSource->cellForRow(t, row, &cell, t->ctx);
+    }
+    e->row = row;
+    e->used = ++t->cacheTick;
+    e->cell = cell;
+    snprintf(e->title, sizeof(e->title), "%s", cell.title ? cell.title : "");
+    snprintf(e->sub, sizeof(e->sub), "%s", cell.subtitle ? cell.subtitle : "");
+    snprintf(e->detail, sizeof(e->detail), "%s", cell.detail ? cell.detail : "");
+    e->cell.title = cell.title ? e->title : NULL;
+    e->cell.subtitle = cell.subtitle ? e->sub : NULL;
+    e->cell.detail = cell.detail ? e->detail : NULL;
+    return &e->cell;
+}
+
+static void table_dealloc(void *self)
+{
+    nk_free(((NUITableView *) self)->cache);
+    view_dealloc(self);
+}
+
 void NUITableViewReloadData(NUITableView *t)
 {
+    cached_t *c = t->cache;
+    for (int i = 0; c && i < CELLS; i++) {
+        c[i].row = -1;
+    }
     t->rows = t->dataSource && t->dataSource->numberOfRows ? t->dataSource->numberOfRows(t, t->ctx) : 0;
     t->scroll.contentHeight = 8 + t->rows * (row_h(t) + row_gap(t)) + 12;
     t->pressed = -1;
@@ -793,10 +851,11 @@ static void table_draw(NUIView *self, NUIRect r)
         if (y > r.y + r.h) {
             break;
         }
-        NUITableCell c = { 0 };
-        if (t->dataSource && t->dataSource->cellForRow) {
-            t->dataSource->cellForRow(t, i, &c, t->ctx);
+        const NUITableCell *cp = table_cell(t, i);
+        if (!cp) {
+            break;
         }
+        const NUITableCell c = *cp;
         const float sc = i == t->pressed ? t->pressScale : 1;
         const float rw = (r.w - 2 * M) * sc, rhs = rh * sc;
         const float rx = r.x + r.w / 2 - rw / 2;
@@ -879,7 +938,7 @@ static void table_tick(NUIView *self, float dt)
 }
 
 const NUIViewClass kNUITableView = {
-    { "NUITableView", &kNUIScrollView.base, sizeof(NUITableView), table_init, view_dealloc }, table_draw, table_touch,
+    { "NUITableView", &kNUIScrollView.base, sizeof(NUITableView), table_init, table_dealloc }, table_draw, table_touch,
     table_tick, NULL,
 };
 
