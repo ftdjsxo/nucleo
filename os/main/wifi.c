@@ -761,7 +761,10 @@ static void wifi_set_from_build(void)
     memcpy(ssid, p, nl - p);
     p = nl + 1;
     const char *end = memchr(p, '\n', e - p);
-    const size_t pl = end ? (size_t) (end - p) : (size_t) (e - p);
+    size_t pl = end ? (size_t) (end - p) : (size_t) (e - p);
+    while (pl && (p[pl - 1] == '\0' || p[pl - 1] == '\r')) {
+        pl--;                           /* il file incorporato finisce con uno zero */
+    }
     if (pl > 64) {
         return;
     }

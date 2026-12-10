@@ -724,7 +724,7 @@ void app_main(void)
     k_init();                       /* servizi a richiesta (kernel.h) */
 #if NUCLEO_NET
     wifi_init();                    /* profilo Rete: il Wi-Fi si accende quando serve */
-#if defined(NUCLEO_BENCH_WIFI) || defined(NUCLEO_STANDBY_TEST)
+#if defined(NUCLEO_BENCH_WIFI) || defined(NUCLEO_STANDBY_TEST) || defined(NUCLEO_WIFI_SET)
     wifi_use(true);                 /* benchmark del profilo Rete: con la radio collegata */
 #endif
 #endif
