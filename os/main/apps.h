@@ -71,3 +71,4 @@ void ui_clock_hm(int *hh, int *mm);
 void ui_date_text(char *b, size_t n);
 /* Chiude l'app aperta e apre questa al suo posto (dal frame successivo) */
 void ui_switch_app(const app_t *app);
+void ui_keep_awake(void);          /* come un tocco per il blocco automatico (un film che va) */

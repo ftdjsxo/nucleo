@@ -70,8 +70,14 @@ static const nk_export_t EXPORTS[] = {
     E(kNUIViewController), E(NUIViewControllerAlloc), E(NUIViewControllerView), E(NUIViewControllerSetTitle),
     E(NUIViewControllerSetRightItem),
     E(kNUINavigationController), E(NUINavigationControllerCreate), E(NUINavigationPush), E(NUINavigationPop),
+    E(NUINavigationSetBarHidden),
     E(NUIApplicationMain), E(NUIApplicationSetRootViewController), E(NUIApplicationSetFullscreen),
     E(NUIApplicationQuit), E(NUIApplicationBundlePath),
+    /* NucleoMedia */
+    E(NMMovieOpen), E(NMMovieDuration), E(NMMovieFrameRate), E(NMMovieWidth), E(NMMovieHeight),
+    E(NMMovieFrameCount), E(NMMovieHasAudio),
+    E(kNMPlayerView), E(NMPlayerViewCreate), E(NMPlayerViewSetMovie), E(NMPlayerViewPlay), E(NMPlayerViewPause),
+    E(NMPlayerViewIsPlaying), E(NMPlayerViewSeek), E(NMPlayerViewPosition),
 };
 
 #undef E

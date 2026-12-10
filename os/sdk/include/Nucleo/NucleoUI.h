@@ -361,6 +361,8 @@ extern const NUIViewControllerClass kNUINavigationController;
 NUINavigationController *NUINavigationControllerCreate(NUIViewController *root);
 void NUINavigationPush(NUINavigationController *nav, NUIViewController *vc, bool animated);
 void NUINavigationPop(NUINavigationController *nav, bool animated);
+/* niente barra: le viste dei controller cominciano da y = 0 (un film a tutto schermo) */
+void NUINavigationSetBarHidden(NUINavigationController *nav, bool hidden);
 #define NUI_BAR_HEIGHT 44.0f                /* le viste dei controller cominciano qui sotto */
 
 /* ---------------------------------------------------------------- applicazione */

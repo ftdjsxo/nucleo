@@ -5,7 +5,7 @@
 #   sull'S3, per provarla nell'emulatore (con -D NUCLEO_GLASS_240=1 -D NUCLEO_NO_PIE=1).
 set(srcs "main.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
          "autopilot.c" "vsync.c" "runloop.c" "kernel.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c"
-         "clock.c" "picker.c" "dtpage.c" "swap.c" "nf.c" "nui.c" "nui_image.c" "par.c" "kbd.c")
+         "clock.c" "picker.c" "dtpage.c" "swap.c" "nf.c" "nui.c" "nui_image.c" "nm_movie.c" "par.c" "kbd.c" "sdktest.c")
 if(IDF_TARGET STREQUAL "esp32")
     list(APPEND srcs "lcd_ili9341.c" "wifiui.c")
     if(NUCLEO_NET)
@@ -107,6 +107,10 @@ target_compile_options(${COMPONENT_LIB} PRIVATE -O2 -ffast-math -Wno-unused-func
 # Build di prova con i gesti dal copione: idf.py -B build-bench -D NUCLEO_AUTOPILOT=1 build
 if(NUCLEO_AUTOPILOT)
     target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_AUTOPILOT=1)
+endif()
+# Prova dell'SDK sulla scheda vera: apre da sola le app .par e lo scrive nel log (tools/esp32.sh sdktest)
+if(NUCLEO_SDK_TEST)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE NUCLEO_SDK_TEST=1)
 endif()
 # Giro dimostrativo per il video del prodotto (con NUCLEO_AUTOPILOT): tools/demo-video.sh
 if(NUCLEO_DEMO)

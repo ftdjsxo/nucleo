@@ -78,6 +78,12 @@ void nk_reclaim(size_t need, NFBlock done, void *ctx);
 void nk_pressure_register(void (*fn)(size_t need));
 /* lo stesso, subito, da un lavoratore o da un task di sistema (mai dalla UI: scrive sulla scheda) */
 void nk_make_room(size_t need);
+/* lo stesso per una memoria precisa (MALLOC_CAP_EXEC | MALLOC_CAP_32BIT: la IRAM, dove sta il codice
+   delle app .par): per chi la vuole, come le copertine di Spotify */
+void nk_make_room_caps(size_t need, uint32_t caps);
+/* NucleoMedia (nm_movie.c): i motori dei film di un processo, quando va in background e quando finisce */
+void nm_proc_suspend(nk_proc_t *p);
+void nm_proc_gone(nk_proc_t *p);
 extern app_t app_par;
 
 /* collegamenti nella home (NVS): percorsi dei .par */

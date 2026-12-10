@@ -17,6 +17,7 @@
 #pragma once
 #include "NucleoFoundation.h"
 #include "NucleoUI.h"
+#include "NucleoMedia.h"
 
 #ifdef __cplusplus
 extern "C" {

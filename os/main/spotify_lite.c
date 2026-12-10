@@ -29,6 +29,7 @@
 #include "media.h"
 #include "wifi.h"
 #include "sjson.h"
+#include "nk.h"
 #include "spotify.h"
 #include "esp32/rom/tjpgd.h"
 
@@ -659,9 +660,12 @@ static bool load_cover(const char *url)
         /* 32 KB nella IRAM (letta e scritta a parole da 32 bit), che nel profilo Rete e' quasi tutta
            libera: il codice messo in IRAM deve lasciargliene (idf.py size: IRAM libera >= 33 KB).
            Se non c'e', la DRAM va bene uguale, quando la stretta di mano TLS non la occupa */
-        s_cover = heap_caps_malloc(SPOT_COVER * SPOT_COVER * 2, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        const size_t cn = SPOT_COVER * SPOT_COVER * 2;
+        /* il codice delle app .par sta nella IRAM: se la divide, le app vanno nello swap e la rendono */
+        nk_make_room_caps(cn, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        s_cover = heap_caps_malloc(cn, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
         if (!s_cover) {
-            s_cover = heap_caps_malloc(SPOT_COVER * SPOT_COVER * 2, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+            s_cover = heap_caps_malloc(cn, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
         }
         if (!s_cover) {
             ESP_LOGW(TAG, "copertina: niente memoria (IRAM libera %u, DRAM blocco %u)",
@@ -1104,6 +1108,9 @@ static void spot_task(void *arg)
 {
     (void) arg;
     int64_t next_poll = 0;
+    /* le chiamate all'API sono TLS (~36 KB nella stretta di mano): le app in background e le cache
+       vanno nello swap prima, non quando la connessione e' gia' a meta' */
+    nk_make_room(36 * 1024);
     for (;;) {
         cmd_t c;
         int64_t wait_us = next_poll - esp_timer_get_time();

@@ -4,9 +4,10 @@
 # niente Video, Photos, Sync). Guida passo passo nel README, sezione ESP32 + ILI9341.
 #
 #   tools/esp32.sh pins                    come collegare il modulo
-#   tools/esp32.sh build                   compila per la scheda (os/build-esp32-board; l'emulatore usa os/build-esp32)
+#   tools/esp32.sh build                   compila per la scheda (os/build-esp32-board-net; l'emulatore usa os/build-esp32-net)
 #   tools/esp32.sh flash [PORTA]           compila e carica
 #   tools/esp32.sh log [PORTA] [SECONDI]   riavvia la scheda e mostra la console (20 s)
+#   tools/esp32.sh sdktest [PORTA]         prova dell'SDK: le app .par si aprono da sole, log filtrato
 #   tools/esp32.sh bench [PORTA]           benchmark a copione sulla scheda vera: tabella per scena
 #                                          (run/esp32-bench.txt); funziona anche senza display
 #   tools/esp32.sh restore FILE [PORTA]    riscrive un'immagine intera della flash (copia fatta
@@ -105,6 +106,18 @@ flash)
     # bootloader, tabella, otadata (si riparte dalla prima partizione) e il firmware, come idf.py flash
     ( cd os/build-esp32-board-net && python -m esptool --chip esp32 -p "$p" -b "$baud" --before default_reset \
         --after hard_reset write_flash @flash_args )
+    ;;
+sdktest)
+    # prova dell'SDK sulla scheda: un firmware che apre da solo Text, Photos e Video (os/main/sdktest.c);
+    # poi si rimette quello normale con tools/esp32.sh flash
+    p=$(port_arg "${1:-}")
+    . tools/idfenv.sh >/dev/null
+    mkdir -p run
+    # shellcheck disable=SC2046
+    idf.py $(cfg_board_net os/build-esp32-board-net-sdktest -D NUCLEO_SDK_TEST=1) -p "$p" -b "$baud" flash > /dev/null ||
+        { echo "build o scrittura fallita" >&2; exit 1; }
+    console "$p" 140 run/esp32-sdktest.txt | grep --line-buffered -a -E " (sdk|par|nm): |RAM dopo|Guru|assert" || true
+    echo "Log completo in run/esp32-sdktest.txt"
     ;;
 log)
     p=$(port_arg "${1:-}")

@@ -9,6 +9,7 @@
 #include "freertos/queue.h"
 #include "esp_timer.h"
 #include "runloop.h"
+#include "esp_log.h"
 
 typedef struct {
     rl_fn fn;
@@ -33,7 +34,14 @@ static void worker(void *arg)
     item_t it;
     for (;;) {
         if (xQueueReceive(q, &it, portMAX_DELAY) == pdTRUE) {
+            const int64_t t0 = esp_timer_get_time();
             it.fn(it.data);
+            const int64_t us = esp_timer_get_time() - t0;
+            if (us > 1000000) {
+                /* chi tiene un lavoratore cosi' a lungo fa aspettare tutta la coda */
+                ESP_LOGW("rl", "%s: lavoro lento %p, %lld ms (in coda: %u)", pcTaskGetName(NULL), (void *) it.fn,
+                         (long long) (us / 1000), (unsigned) uxQueueMessagesWaiting(q));
+            }
         }
     }
 }

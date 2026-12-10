@@ -97,7 +97,11 @@ static SemaphoreHandle_t s_heap_mx;
 static SemaphoreHandle_t s_proc_mx;
 static void proc_lock(void)
 {
-    xSemaphoreTakeRecursive(s_proc_mx, portMAX_DELAY);
+    if (xSemaphoreTakeRecursive(s_proc_mx, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        ESP_LOGW(TAG, "%s aspetta i processi da 2 s (li tiene %s)", pcTaskGetName(NULL),
+                 xSemaphoreGetMutexHolder(s_proc_mx) ? pcTaskGetName(xSemaphoreGetMutexHolder(s_proc_mx)) : "?");
+        xSemaphoreTakeRecursive(s_proc_mx, portMAX_DELAY);
+    }
 }
 static void proc_unlock(void)
 {
@@ -512,6 +516,7 @@ static void forget_swapped(void)
         nk_proc_t *q = &s_procs[i];
         if (q->used && (q->state == NKP_SWAPPED || q->state == NKP_RESUMING)) {
             ESP_LOGW(TAG, "%s: la zona non torna allo stesso indirizzo, riparte da capo", q->man.name);
+            nm_proc_gone(q);
             while (q->datas) {
                 nf_data_destroy(q->datas);
             }
@@ -775,24 +780,33 @@ static void reclaim_done(void *data)
     r->done(r->ctx);
 }
 
-static void reclaim_core(size_t need)
+/* il blocco piu' grande della memoria chiesta: la DRAM di solito, la IRAM per chi la vuole (copertine) */
+static size_t largest_of(uint32_t caps)
+{
+    return caps ? heap_caps_get_largest_free_block(caps) : largest();
+}
+
+static void reclaim_core_caps(size_t need, uint32_t caps)
 {
     proc_lock();
-    const reclaim_t rr = { need, NULL, NULL };
-    const reclaim_t *r = &rr;
+    const bool iram = caps && !(caps & MALLOC_CAP_8BIT);
     bool front_par = false;
     for (int i = 0; s_procs && i < PROCS; i++) {
         nk_proc_t *p = &s_procs[i];
         front_par |= p->used && p->front;
-        if (largest() < r->need && p->used && !p->front && p->state == NKP_RESIDENT && !p->data_parked &&
-            !(p->man.flags & NFProcessNoSwap)) {
+        if (!iram && largest_of(caps) < need && p->used && !p->front && p->state == NKP_RESIDENT &&
+            !p->data_parked && !(p->man.flags & NFProcessNoSwap)) {
             nk_data_park_all(p);
             p->data_parked = true;
             ESP_LOGI(TAG, "%s: dati grandi nello swap per l'app davanti", p->man.name);
         }
     }
-    run_pressure(r->need);              /* le cache del sistema (la libreria di Musica...) */
-    if (largest() < r->need && !front_par && s_zone && (!s_resident || !(s_resident->man.flags & NFProcessNoSwap))) {
+    if (!iram) {
+        run_pressure(need);             /* le cache del sistema (la libreria di Musica...) */
+    }
+    /* i posti delle app: la zona in DRAM e il codice in IRAM; resi, i processi aspettano nello swap */
+    if (largest_of(caps) < need && !front_par && s_zone &&
+        (!s_resident || !(s_resident->man.flags & NFProcessNoSwap))) {
         park_resident();
         s_zone_was = s_zone;
         s_code_was = s_code;
@@ -800,10 +814,16 @@ static void reclaim_core(size_t need)
         heap_caps_free(s_code);
         s_zone = NULL;
         s_code = NULL;
-        ESP_LOGI(TAG, "processi nello swap, posti resi: RAM libera %u KB (blocco %u KB)",
-                 (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned) (largest() / 1024));
+        ESP_LOGI(TAG, "processi nello swap, posti resi: RAM libera %u KB (blocco %u KB, IRAM %u KB)",
+                 (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned) (largest() / 1024),
+                 (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT) / 1024));
     }
     proc_unlock();
+}
+
+static void reclaim_core(size_t need)
+{
+    reclaim_core_caps(need, 0);
 }
 
 void nk_make_room(size_t need)
@@ -813,9 +833,18 @@ void nk_make_room(size_t need)
     }
 }
 
+void nk_make_room_caps(size_t need, uint32_t caps)
+{
+    if (largest_of(caps) < need && s_proc_mx) {
+        reclaim_core_caps(need, caps);
+    }
+}
+
 static void reclaim_work(void *data)
 {
     const reclaim_t *r = data;
+    ESP_LOGI(TAG, "posto per %u KB: RAM libera %u KB, blocco %u KB", (unsigned) (r->need / 1024),
+             (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned) (largest() / 1024));
     reclaim_core(r->need);
     if (r->done) {
         rl_main_async(reclaim_done, r, sizeof(*r));
@@ -937,6 +966,7 @@ static void par_close(void)
         return;
     }
     p->front = false;
+    nm_proc_suspend(p);                 /* i film si fermano e rendono i fotogrammi, prima dello swap */
     if (nk_proc_alive(p) && p->host.delegate) {
         nk_proc_t *prev = nk_set_current(p);
         if (p->host.delegate->willResignActive) {
@@ -1060,6 +1090,7 @@ void nf_data_destroy(NFData *d);
 static void quit_now(void *ctx)
 {
     nk_proc_t *p = ctx;
+    nm_proc_gone(p);                    /* motori dei film e file: la zona non passa dai dealloc */
     if (p == s_resident) {
         s_resident = NULL;
     }

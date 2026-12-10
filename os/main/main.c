@@ -771,6 +771,10 @@ void app_main(void)
     heap_step("media");
     vTaskDelay(pdMS_TO_TICKS(3000));
     heap_step("3 s");
+#if defined(NUCLEO_SDK_TEST)
+    extern void sdk_test_start(void);
+    sdk_test_start();               /* prova dell'SDK: le app .par si aprono da sole (sdktest.c) */
+#endif
 #if defined(NUCLEO_SWAP_TEST)
     /* dopo il picco dell'avvio (le app preparano il lavoro pesante: per un attimo restano 6 KB liberi) */
 #if NUCLEO_NET

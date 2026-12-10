@@ -86,10 +86,10 @@ The emulator is optimistic about memory: PSRAM, flash and cache misses cost noth
 
 Nucleo also runs on a classic **ESP32** (WROOM-32, 4 MB flash, no PSRAM) with a common **2.4"/2.8"/3.2" ILI9341 240 × 320 SPI module** (XPT2046 resistive touch, microSD slot). It has the same shell, springs and dot matrix, laid out for 240 × 320. Tested on an HW-394 DevKit (30 pins) with a LAFVIN 3.2" module (the lcdwiki MSP3218 board).
 
-Without PSRAM the internal RAM can't hold the graphics and the radio together. So the firmware comes as two **profiles**, two images in the two OTA slots of the flash. Nucleo switches between them by itself with a warm restart: under a second, the screen stays lit and the open app comes back.
-- **Grafica** (no radio): lock screen, 3D, Water, Piano, Music, Files, Glyph, Timer, System and Settings.
-- **Rete** (Wi-Fi): Settings › Wi-Fi, the Spotify remote and the SSH Terminal, plus Glyph, Timer, System and Settings.
-- **Left out:** Video, Photos and Sync, which need PSRAM. A Bluetooth keyboard doesn't fit either: Classic Bluetooth alone overflows the static RAM by 22 KB.
+Without PSRAM the internal RAM is tight, so Nucleo runs it like a phone OS: one firmware, and whatever isn't working right now doesn't hold memory. The microSD doubles as encrypted **swap** (2 MB): apps in the background, caches and idle services go there and come back where they were, while the radio, the audio stream and the frames on screen stay in RAM. The UI stays at 60 fps (0 dropped frames in the exact-timing benchmark, music included).
+- **Built in:** lock screen, 3D, Water, Piano, Music, Files, Glyph, Timer, System, Settings, Wi-Fi, the Spotify remote and the SSH Terminal.
+- **Apps from the microSD** (`.par` files built with the Nucleo SDK in `os/sdk`): Photos, Text and Video ship with the firmware and are copied to `/sd/apps` at boot; Files opens `.par` files and the file types they declare. Video plays the MJPEG files Sync prepares at half resolution and 256 colours, without sound (about 15 fps on the board).
+- **Left out:** Sync, which needs PSRAM, and a Bluetooth keyboard: Classic Bluetooth alone overflows the static RAM by 22 KB.
 
 ### Flashing it, step by step
 
@@ -101,7 +101,7 @@ Without PSRAM the internal RAM can't hold the graphics and the radio together. S
    tools/esp32.sh flash                       # the first /dev/cu.usbserial-*
    tools/esp32.sh flash /dev/cu.usbserial-210 # or a given port
    ```
-   It builds both profiles and writes the bootloader, the partition table, Grafica (0x20000) and Rete (0x200000).
+   It builds the firmware and writes the bootloader, the partition table and the app (0x20000). The NVS partition (saved Wi-Fi, passcode) is left alone.
    - It overwrites the board's firmware. To keep a copy, first run `. tools/idfenv.sh && python -m esptool --chip esp32 -p PORT read_flash 0 0x400000 backup.bin`; `tools/esp32.sh restore backup.bin` writes it back.
    - If writing fails with serial noise, slow it down: `ESPBAUD=115200 tools/esp32.sh flash`.
 5. **Check it:** `tools/esp32.sh log` restarts the board and shows 20 s of console. You should see `ILI9341 240x320, SPI 80 MHz`, `T_IRQ (GPIO32) a riposo: alto` and, every second, a line with `fps 60`.
@@ -109,7 +109,7 @@ Without PSRAM the internal RAM can't hold the graphics and the radio together. S
 ### First boot
 
 - **Unlock:** swipe up on the lock screen. Settings › Passcode adds a 4-digit code.
-- **Wi-Fi:** open Settings › Wi-Fi (the board moves to the Rete profile), pick the network and type the password on the on-screen keyboard. The network and its WPA2 key stay in the board's NVS.
+- **Wi-Fi:** open Settings › Wi-Fi, pick the network and type the password on the on-screen keyboard. The network and its WPA2 key stay in the board's NVS.
 - **Spotify:** open Spotify. The board shows an address; open it on a phone or computer on the same network and follow the page.
   - Create an app at developer.spotify.com/dashboard and add `http://127.0.0.1:8080/` as its Redirect URI.
   - Paste the Client ID, log in, then paste back the address you land on.
@@ -126,14 +126,15 @@ Without PSRAM the internal RAM can't hold the graphics and the radio together. S
 - **White screen:** check SDO, CS and VCC. In the log, `0Ah` should read `9c…`.
 - **Image dirty or shifted:** use shorter wires, or set Clock SPI to 40 in `idf.py -B os/build-esp32-board menuconfig` › Nucleo. Full-screen animations then run at about 30 fps.
 - **Touch mirrored or rotated:** in the same menu, `NUCLEO_TP_INVERT_X`, `NUCLEO_TP_INVERT_Y` and `NUCLEO_TP_SWAP_XY`.
-- **Wi-Fi doesn't connect:** WPA3-only networks aren't supported. The Rete profile speaks WPA2; mixed WPA2/WPA3 routers are fine.
-- **microSD not found** (`sd: nessuna scheda` in the log): only the Grafica profile reads the card, at boot. Check the four SD wires; on 30-pin DevKits GPIO16 is printed **RX2**. With jumper wires the card may not keep up with 20 MHz: Nucleo then drops to 10, 5 and 1 MHz by itself (on the test bench it settles at 5 MHz, plenty for music). `-D NUCLEO_SD_PROBE=1` logs the idle MISO line and the card's answer to a reset.
+- **Wi-Fi doesn't connect:** WPA3-only networks aren't supported. Nucleo speaks WPA2; mixed WPA2/WPA3 routers are fine.
+- **microSD not found** (`sd: nessuna scheda` in the log): the card is read at boot and whenever it's inserted. Check the four SD wires; on 30-pin DevKits GPIO16 is printed **RX2**. With jumper wires the card may not keep up with 20 MHz: Nucleo then drops to 10, 5 and 1 MHz by itself (on the test bench it settles at 5 MHz, plenty for music). `-D NUCLEO_SD_PROBE=1` logs the idle MISO line and the card's answer to a reset.
 
 ```bash
 tools/esp32.sh pins            # how to wire the module
-tools/esp32.sh flash           # build and flash both profiles (first /dev/cu.usbserial-*)
+tools/esp32.sh flash           # build and flash the firmware (first /dev/cu.usbserial-*)
 tools/esp32.sh log             # restart the board and show its console
 tools/esp32.sh bench           # scripted benchmark on the board: per-scene table in run/esp32-bench.txt
+tools/esp32.sh sdktest         # SDK check on the board: opens Text, Photos, Video, Spotify and Terminal by itself
 tools/esp32.sh emu             # the same firmware in the emulator (esp32-ili9341 machine, below)
 ```
 
@@ -219,7 +220,7 @@ The demo build (`-D NUCLEO_DEMO=1`) follows a fixed script in `os/main/autopilot
 
 ## Status and known limits
 
-- **Wi-Fi on the real ESP32-S3 board:** the code (own access point, or the home network saved from the web app) compiles, but it has not been run on that hardware yet. On the ESP32 + ILI9341 board Wi-Fi, Spotify and the SSH terminal run (Rete profile). Free internal RAM with the radio on is tight (85 KB of static DRAM left).
+- **Wi-Fi on the real ESP32-S3 board:** the code (own access point, or the home network saved from the web app) compiles, but it has not been run on that hardware yet. On the ESP32 + ILI9341 board Wi-Fi, Spotify and the SSH terminal run next to everything else; with local music playing there isn't room for Spotify's TLS (it waits and says so).
 - **Bluetooth audio:** not possible. The ESP32-S3 has no Bluetooth Classic (A2DP) and no LE Audio. The Spotify app sends playback to another device instead.
 - **Nucleo as a Spotify speaker (cspot):** paused. Since late 2025 Spotify refuses audio keys to unofficial receivers for most accounts.
 

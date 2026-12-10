@@ -1183,6 +1183,10 @@ static void app_retry_open(void *ctx)
     s_wait_pending = false;
     if (U.app >= 0 && EXT[U.app] && !app_ready(U.app)) {
         EXT[U.app]->open();
+        ESP_LOGI("ui", "%s aspettava RAM: libera %u KB, blocco %u KB, %s", EXT[U.app]->name,
+                 (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024),
+                 app_ready(U.app) ? "aperta" : "ancora niente");
         if (!app_ready(U.app)) {
             media_status_t ms;
             media_status(&ms);
@@ -1199,6 +1203,7 @@ static void app_wait_memory(float now)
     }
     s_wait_pending = true;
     s_wait_last = now;
+    ESP_LOGI("ui", "%s senza RAM per partire: si fa posto", EXT[U.app] ? EXT[U.app]->name : "?");
     nk_reclaim(24 * 1024, app_retry_open, NULL);
 }
 
@@ -2159,6 +2164,12 @@ static void link_hold(void)
             NUIContextMenuPresent(l->man.name, ITEMS, 2, 1u << 1, 0, r.y + r.h / 2, link_menu_done, NULL);
         }
     }
+}
+
+/* qualcosa che si guarda senza toccare (un film): niente blocco ne' standby per inattivita' */
+void ui_keep_awake(void)
+{
+    U.last_touch = U.now;
 }
 
 void ui_go_home(void)

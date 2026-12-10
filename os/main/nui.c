@@ -1418,6 +1418,18 @@ void NUINavigationPush(NUINavigationController *n, NUIViewController *vc, bool a
     }
 }
 
+/* barra nascosta (per esempio un film a tutto schermo): le viste dei controller occupano anche il suo posto */
+void NUINavigationSetBarHidden(NUINavigationController *n, bool hidden)
+{
+    if (!n || n->barHidden == hidden) {
+        return;
+    }
+    n->barHidden = hidden;
+    for (int i = 0; i < n->depth; i++) {
+        nav_place(n, n->stack[i]);
+    }
+}
+
 void NUINavigationPop(NUINavigationController *n, bool animated)
 {
     if (n->depth <= 1) {

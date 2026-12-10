@@ -2,10 +2,12 @@
  * NucleoMedia - film del Nucleo SDK
  *
  * NMMovie legge un MP4 con video MJPEG (quello che prepara tools/mkmedia.sh e la sincronizzazione):
- * dal file tiene in RAM solo dove sta ogni fotogramma e quanto e' grande (8 byte l'uno, in un NFData
- * che va nello swap). NMPlayerView lo mostra: decodifica i fotogrammi su NFUtilityThread in due buffer
- * a turno (niente strappi), al ritmo del film, mentre la UI resta a 60 fps. Sull'ESP32 senza PSRAM
- * i fotogrammi sono a meta' risoluzione e 256 colori; l'audio non c'e'.
+ * del file tiene in RAM solo le intestazioni (~1 KB, qualunque sia la durata); dove sta ogni
+ * fotogramma si legge dalle tabelle sulla scheda, a finestre, mentre il film va avanti.
+ * NMPlayerView lo mostra: un task del sistema decodifica i fotogrammi in due buffer a turno (niente
+ * strappi), al ritmo del film, saltando quelli che arriverebbero tardi; la UI resta a 60 fps. Sull'ESP32
+ * senza PSRAM i fotogrammi sono a meta' risoluzione e 256 colori; l'audio non c'e'. In background
+ * la vista si ferma e restituisce i fotogrammi da sola; tornando mostra di nuovo quello dov'era.
  */
 #pragma once
 #include "NucleoUI.h"
@@ -35,6 +37,7 @@ struct NMPlayerView {
     NMMovie *movie;
     const NMPlayerViewDelegate *delegate;
     void *ctx;
+    bool landscape;                         /* girato di 90 gradi: si tiene la scheda di lato (in alto a destra) */
     /* del sistema */
     void *engine;
 };

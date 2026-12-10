@@ -210,8 +210,13 @@ static void net_task(void *arg)
         snprintf(why, sizeof(why), "NO WI-FI: SETTINGS > WI-FI");
         goto done;
     }
+    /* la sessione (buffer e scambio delle chiavi, ~24 KB): quello che non lavora va nello swap prima */
+    nk_make_room(24 * 1024);
     s = ssh_new();
     if (!s) {
+        ESP_LOGW("term", "sessione: niente RAM (libera %u KB, blocco %u KB)",
+                 (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024),
+                 (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
         snprintf(why, sizeof(why), "NOT ENOUGH MEMORY");
         goto done;
     }

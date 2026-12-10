@@ -17,6 +17,8 @@
 #include "freertos/task.h"
 #include "lcd.h"
 #include "nk.h"
+#include "runloop.h"
+#include "esp_log.h"
 
 #define W LCD_W
 #define H LCD_H
@@ -54,11 +56,11 @@ static struct {
 #define GV_MAX 42
 #define GF_MAX 80
 /*
- * La geometria (14 KB) esiste solo con l'app aperta: si costruisce all'apertura (~1 ms) e si libera
- * alla chiusura. Fissa nel firmware toglieva 14 KB a tutte le altre app.
+ * La geometria (14 KB) esiste solo con l'app aperta: si costruisce all'apertura e si libera alla
+ * chiusura (fissa nel firmware toglieva 14 KB a tutte le altre app). Sta in quattro pezzi da 3,6 KB al
+ * massimo: con la musica che suona la RAM libera c'e' ma e' divisa, e un blocco da 14 KB non si trova.
  */
 typedef struct {
-    float shapes[3][NP][3];
     uint16_t order[NP];
     float depth[NP];
     float gv[GV_MAX][3];
@@ -66,7 +68,8 @@ typedef struct {
     int16_t gadj[GF_MAX][3];            /* faccia vicina su ogni lato */
 } geo_t;
 static geo_t *G;
-#define s_shapes (G->shapes)
+static float (*s_shp[3])[3];            /* le tre forme, NP punti l'una */
+#define s_shapes s_shp
 #define s_order (G->order)
 #define s_depth (G->depth)
 #define s_gv (G->gv)
@@ -417,23 +420,36 @@ static void a3d_prepare(void)
 {
 }
 
-/* la geometria si costruisce su un lavoratore mentre la finestra si apre: nessun frame lungo */
-static void build_job(void *ctx)
+static void geo_free(void)
 {
-    (void) ctx;
-    geo_t *g = heap_caps_malloc(sizeof(geo_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-    if (!g) {
-        return;
+    for (int k = 0; k < 3; k++) {
+        heap_caps_free(s_shp[k]);
+        s_shp[k] = NULL;
     }
-    geo_t *prev = G;
-    G = g;
-    a3d_build();                        /* s_built alla fine */
-    (void) prev;
+    heap_caps_free(G);
+    G = NULL;
+    s_built = false;
 }
 
-static void build_done(void *ctx)
+static bool geo_alloc(void)
 {
-    (void) ctx;
+    G = heap_caps_malloc(sizeof(geo_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    for (int k = 0; k < 3; k++) {
+        s_shp[k] = heap_caps_malloc(NP * sizeof(s_shp[k][0]), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    }
+    if (!G || !s_shp[0] || !s_shp[1] || !s_shp[2]) {
+        geo_free();
+        return false;
+    }
+    return true;
+}
+
+/* la geometria si costruisce su un lavoratore del sistema mentre la finestra si apre: nessun frame
+   lungo; il lavoro chiude da solo (s_built, poi s_building), senza callback che possano perdersi */
+static void build_job(void *data)
+{
+    (void) data;
+    a3d_build();
     s_building = false;
 }
 
@@ -441,9 +457,15 @@ static void a3d_open(void)
 {
     s_open = true;
     if (!G && !s_building) {
-        s_building = true;
-        if (!NFUtilityThread.dispatchThen(build_job, build_done, NULL)) {
-            s_building = false;
+        if (!geo_alloc()) {
+            /* niente RAM: la shell lo vede (a3d_ready), libera memoria e richiama questa */
+            ESP_LOGW("3d", "geometria: niente RAM (blocco %u B)",
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
+        } else {
+            s_building = true;
+            if (!rl_async(QOS_UTILITY, build_job, NULL, 0)) {
+                build_job(NULL);        /* coda piena: subito, qui */
+            }
         }
     }
     spring_init(&S.page, 0, 0.42f, 0.88f);
@@ -463,10 +485,13 @@ static void free_geo(void *ctx)
 {
     (void) ctx;
     if (!s_open && G && !s_building) {
-        heap_caps_free(G);
-        G = NULL;
-        s_built = false;
+        geo_free();
     }
+}
+
+static bool a3d_ready(void)
+{
+    return G != NULL;
 }
 
 static void a3d_close(void)
@@ -590,6 +615,7 @@ const app_t app_3d = {
     .icon = ICON_3D,
     .fullscreen = true,
     .prepare = a3d_prepare,
+    .ready = a3d_ready,
     .open = a3d_open,
     .close = a3d_close,
     .frame = a3d_frame,
