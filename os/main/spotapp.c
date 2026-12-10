@@ -641,11 +641,18 @@ static void spot_app_open(void)
 
 static void spot_app_close(void)
 {
-    spot_close();
-    if (SUI) {
-        S.g = G_NONE;
+    if (!SUI) {
+        SUI_open = false;               /* mai partita: niente da chiudere */
+        return;
     }
+    spot_close();
+    S.g = G_NONE;
     SUI_release_later();
+}
+
+static bool spot_ready(void)
+{
+    return SUI != NULL;
 }
 
 static void spot_frame(float now, float dt)
@@ -940,4 +947,5 @@ const app_t app_spotify = {
     .frame = spot_frame,
     .draw = spot_draw,
     .touch = spot_touch,
+    .ready = spot_ready,
 };

@@ -38,16 +38,23 @@ static void worker(void *arg)
     }
 }
 
+/*
+ * Pile misurate con il benchmark (pilota: pila ...): interactive fa solo calcoli brevi (Water, ~0,9 KB);
+ * utility carica le app .par, legge la scheda e fa lo swap (3,3 KB usati senza .par: si tiene larga);
+ * background parcheggia nello swap.
+ */
+static const uint32_t STACK[QOS_COUNT] = { 2560, 5632, 4096 };
+
 void rl_init(void)
 {
     for (int k = 0; k < QOS_COUNT; k++) {
         s_q[k] = xQueueCreate(DEPTH[k], sizeof(item_t));
 #if NUCLEO_FULL
-        xTaskCreatePinnedToCore(worker, NAME[k], 4096, s_q[k], PRIO[k], NULL, 0);
+        xTaskCreatePinnedToCore(worker, NAME[k], STACK[k] > 4096 ? STACK[k] : 4096, s_q[k], PRIO[k], NULL, 0);
 #else
         /* la coda utility legge la microSD (File): sullo stesso core dell'interrupt del suo bus
            (board.c), sotto la UI e il decoder */
-        xTaskCreatePinnedToCore(worker, NAME[k], 4096, s_q[k], PRIO[k], NULL, k == QOS_UTILITY ? 1 : 0);
+        xTaskCreatePinnedToCore(worker, NAME[k], STACK[k], s_q[k], PRIO[k], NULL, k == QOS_UTILITY ? 1 : 0);
 #endif
     }
     s_main = xQueueCreate(MAIN_DEPTH, sizeof(item_t));

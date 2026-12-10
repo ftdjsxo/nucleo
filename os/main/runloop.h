@@ -28,6 +28,11 @@
 
 #define RL_DATA_MAX 240
 
+/*
+ * QOS_INTERACTIVE: calcoli brevi che la UI aspetta dentro il frame (la superficie di Water): niente I/O,
+ * niente attese. QOS_UTILITY: il lavoro delle app e del sistema, scheda compresa (caricare, swap).
+ * QOS_BACKGROUND: quello che puo' aspettare.
+ */
 typedef enum { QOS_INTERACTIVE, QOS_UTILITY, QOS_BACKGROUND, QOS_COUNT } qos_t;
 typedef void (*rl_fn)(void *data);
 

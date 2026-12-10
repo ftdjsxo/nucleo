@@ -29,6 +29,8 @@
 #include "kernel.h"
 #include "net.h"
 #include "wifi.h"
+#include "media.h"
+#include "nk.h"
 
 static const char *TAG = "wifi";
 
@@ -295,7 +297,25 @@ static bool radio_start(void)
     N.phy = esp_eth_phy_new_dp83848(&phy_cfg);
     esp_eth_config_t ec = ETH_DEFAULT_CONFIG(N.mac, N.phy);
     if (!N.netif || !N.mac || !N.phy || esp_eth_driver_install(&ec, &N.eth) != ESP_OK) {
-        ESP_LOGW(TAG, "nessuna scheda di rete (lancia l'emulatore con --http PORTA)");
+        /* niente a meta': quello che e' partito si smonta, o ogni tentativo lascerebbe RAM indietro */
+        if (N.phy) {
+            N.phy->del(N.phy);
+            N.phy = NULL;
+        }
+        if (N.mac) {
+            N.mac->del(N.mac);
+            N.mac = NULL;
+        }
+        if (N.netif) {
+            esp_netif_destroy(N.netif);
+            N.netif = NULL;
+        }
+        N.eth = NULL;
+        if (ram_free() < 16 * 1024) {
+            ESP_LOGW(TAG, "scheda di rete non avviata: RAM libera %u KB", (unsigned) (ram_free() / 1024));
+        } else {
+            ESP_LOGW(TAG, "nessuna scheda di rete (lancia l'emulatore con --http PORTA)");
+        }
         return false;
     }
     N.glue = esp_eth_new_netif_glue(N.eth);
@@ -509,6 +529,10 @@ static void radio_scan(void)
 
 #endif
 
+/* quanto si libera prima di accendere la radio: il suo costo misurato sulla scheda (21 KB, a blocchi
+   piccoli) piu' un margine per i primi pacchetti; .ram qui sotto e' il picco con traffico pieno */
+#define RADIO_ROOM  (24 * 1024)
+
 static kservice_t s_radio = {
     .name = "wifi",
     .ram = 40 * 1024,
@@ -561,9 +585,16 @@ static void use(bool on)
 {
     if (on) {
         if (N.users++ == 0) {
+            if (!k_running(&s_radio)) {
+                /* la radio vuole ~26 KB: quello che non lavora (app in background, cache, servizi
+                   inattivi) va nello swap prima; resta in RAM solo cio' che e' attivo */
+                nk_make_room(RADIO_ROOM);
+            }
             if (!k_acquire(&s_radio)) {
                 N.users = 0;
-                publish(WIFI_FAILED, "NOT ENOUGH MEMORY");
+                media_status_t ms;
+                media_status(&ms);
+                publish(WIFI_FAILED, ms.state == MEDIA_PLAYING ? "MUSIC IS USING THE MEMORY" : "NOT ENOUGH MEMORY");
                 return;
             }
 #if CONFIG_NUCLEO_NET_EMULATOR

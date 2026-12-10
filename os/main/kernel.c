@@ -8,6 +8,7 @@
 #include "storage.h"
 #include "swap.h"
 #include "kernel.h"
+#include "nk.h"
 #include <string.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -142,6 +143,23 @@ static void tick_job(void *data)
     unlock();
 }
 
+/* pressione di memoria (nk_pressure_register): i servizi senza utenti si spengono subito, senza
+   aspettare il loro linger (la radio un minuto, l'audio qualche secondo) */
+static void k_pressure(size_t need)
+{
+    (void) need;
+    lock();
+    for (kservice_t *s = s_list; s; s = s->next) {
+        if (s->running && s->users == 0) {
+            const unsigned before = free_kb();
+            s->stop();
+            s->running = false;
+            ESP_LOGI(TAG, "%s spento per fare posto: RAM libera %u -> %u KB", s->name, before, free_kb());
+        }
+    }
+    unlock();
+}
+
 static void tick_cb(void *arg)
 {
     (void) arg;
@@ -230,4 +248,5 @@ void k_init(void)
     esp_timer_handle_t t;
     esp_timer_create(&ta, &t);
     esp_timer_start_periodic(t, 500000);
+    nk_pressure_register(k_pressure);
 }

@@ -13,6 +13,11 @@
 #include "lcd.h"
 #include "swap.h"
 #include "nk.h"
+#include "media.h"
+
+static bool app_ready(int a);
+static void app_wait_memory(float now);
+static const char *s_wait_msg;
 #include "storage.h"
 #include "clock.h"
 #include "dtpage.h"
@@ -956,7 +961,14 @@ static void draw_app(void)
         case APP_TIMER: draw_app_timer(ox, oy); break;
         case APP_SYSTEM: draw_app_system(ox, oy); break;
         case APP_GLYPH: draw_app_glyph(ox, oy); break;
-        default: EXT[U.app]->draw(ox, oy); break;
+        default:
+            if (app_ready(U.app)) {
+                EXT[U.app]->draw(ox, oy);
+            } else {
+                gfx_dottext(ox + W / 2, oy + 130, 3.0f, 2.4f, "NO MEMORY", C_TEXT, 1, 0.08f, ALIGN_CENTER, 1);
+                gfx_text(ox + W / 2, oy + 172, &font_label, s_wait_msg, C_TEXT2, 1, ALIGN_CENTER, 0.6f);
+            }
+            break;
         }
         /* Indicatore home, sul bordo della scheda */
         const float ia = (!app_fullscreen(U.app) || p < 0.999f) ? 0.85f : 0.5f;
@@ -1152,6 +1164,43 @@ static void draw_hud(void)
 }
 
 /* ---------------------------------------------------------------- gesti */
+
+/* ---------------------------------------------------------------- app senza RAM per partire */
+
+static bool s_wait_pending;
+static float s_wait_last = -10;
+static const char *s_wait_msg = "Freeing memory...";
+
+static bool app_ready(int a)
+{
+    return !EXT[a] || !EXT[a]->ready || EXT[a]->ready();
+}
+
+/* dopo nk_reclaim, sul thread principale: si riprova ad aprire l'app ancora davanti */
+static void app_retry_open(void *ctx)
+{
+    (void) ctx;
+    s_wait_pending = false;
+    if (U.app >= 0 && EXT[U.app] && !app_ready(U.app)) {
+        EXT[U.app]->open();
+        if (!app_ready(U.app)) {
+            media_status_t ms;
+            media_status(&ms);
+            s_wait_msg = ms.state == MEDIA_PLAYING ? "Music is using the memory" : "Close an app to free memory";
+        }
+    }
+}
+
+/* ogni mezzo secondo: le app in background e le cache vanno nello swap, poi si riapre */
+static void app_wait_memory(float now)
+{
+    if (s_wait_pending || now - s_wait_last < 0.5f) {
+        return;
+    }
+    s_wait_pending = true;
+    s_wait_last = now;
+    nk_reclaim(24 * 1024, app_retry_open, NULL);
+}
 
 static void open_app_here(int tile, int app);
 
@@ -1380,7 +1429,9 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
 {
     /* phase: 0 inizio, 1 movimento, 2 fine (tocco breve), 3 fine (trascinamento) */
     if (U.app >= 0 && EXT[U.app]) {
-        EXT[U.app]->touch(phase, x, y, vx, vy);
+        if (app_ready(U.app)) {
+            EXT[U.app]->touch(phase, x, y, vx, vy);
+        }
         return;
     }
     switch (U.app) {
@@ -2302,7 +2353,11 @@ void ui_frame(float now, float dt, const touch_state_t *t)
     }
     spring_step(&U.accent_t, dt);
     if (U.app >= 0 && EXT[U.app]) {
-        EXT[U.app]->frame(now, dt);
+        if (app_ready(U.app)) {
+            EXT[U.app]->frame(now, dt);
+        } else {
+            app_wait_memory(now);
+        }
     }
     while (U.nripple && U.now - U.ripples[0].t > 3.0f) {
         memmove(&U.ripples[0], &U.ripples[1], (U.nripple - 1) * sizeof(U.ripples[0]));

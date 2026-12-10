@@ -39,6 +39,9 @@ typedef struct {
     void (*draw)(float ox, float oy);
     void (*touch)(int phase, float x, float y, float vx, float vy);
     bool (*keyboard)(void);         /* se c'e' e dice true: tastiera aperta, i gesti dai bordi si spengono */
+    /* se c'e' e dice false: lo stato dell'app non e' ancora in RAM (open non ha trovato posto). La shell
+       non chiama frame, draw e touch, mostra l'attesa, libera RAM (nk_reclaim) e richiama open */
+    bool (*ready)(void);
 } app_t;
 
 extern const app_t app_3d, app_water, app_piano, app_music, app_video, app_photos, app_files, app_spotify, app_terminal;

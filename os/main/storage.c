@@ -35,7 +35,9 @@ static bool s_started;
 static SemaphoreHandle_t s_io;          /* standby: niente comandi alla scheda mentre si dorme */
 static SemaphoreHandle_t s_left;        /* la UI ha chiuso i file della scheda che se ne va */
 static volatile int s_req;
+#if NUCLEO_BOARD_ILI9341
 static int s_khz;                       /* la velocita' a cui la scheda si e' montata l'ultima volta */
+#endif
 static volatile int64_t s_refused_us;   /* l'ultima espulsione annullata (swap in uso) */
 enum { REQ_NONE, REQ_EJECT, REQ_MOUNT };
 

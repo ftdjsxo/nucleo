@@ -52,6 +52,11 @@ static const char *TAG = "media";
 #define HIST        64              /* ~1,7 s: l'anello audio e' di 93 ms (6 KB -> 1,5 KB di RAM interna) */
 #endif
 #define PRIO_MEDIA  10
+#if NUCLEO_FULL
+#define MEDIA_STACK 8192
+#else
+#define MEDIA_STACK 5120
+#endif
 
 /* ---------------------------------------------------------------- testo */
 
@@ -928,7 +933,7 @@ static bool lib_unpark(void)
         E.music = p;
         s_lib_parked = false;
         E.version++;
-        ESP_LOGI(TAG, "libreria tornata dallo swap");
+        ESP_LOGI(TAG, "libreria tornata dallo swap%s: %d brani", ok ? "" : " (PERSA)", E.n_music);
     }
     xSemaphoreGive(s_lib_mx);
     return ok;
@@ -943,8 +948,12 @@ static void media_pressure(size_t need)
         return;
     }
     xSemaphoreTake(s_lib_mx, portMAX_DELAY);
+    /* di nuovo sotto il mutex: due pressioni insieme (la radio e un'app che si apre) passano
+       tutte e due il controllo qui sopra, e la seconda non deve toccare il blocco della prima */
     void *p = E.music;
-    if (swap_park(&p, MEDIA_MAX * sizeof(media_track_t), MALLOC_CAP_8BIT, &s_lib_pk)) {
+    swap_parked_t pk;
+    if (!s_lib_parked && p && swap_park(&p, MEDIA_MAX * sizeof(media_track_t), MALLOC_CAP_8BIT, &pk)) {
+        s_lib_pk = pk;
         E.music = NULL;
         s_lib_parked = true;
         ESP_LOGI(TAG, "libreria nello swap: %u KB alla RAM", (unsigned) (MEDIA_MAX * sizeof(media_track_t) / 1024));
@@ -956,6 +965,7 @@ static void media_pressure(size_t need)
 /* scheda espulsa o tolta: la libreria si svuota */
 static void clear_library(void)
 {
+    ESP_LOGI(TAG, "libreria svuotata (scheda %d)", (int) storage_state());
     portENTER_CRITICAL(&E.lock);
     E.n_music = 0;
     E.n_video = 0;
@@ -1132,7 +1142,8 @@ static void ensure_task(void)
     }
     portEXIT_CRITICAL(&s_task_lock);
     /* core 1 sotto la UI: decodifica nei tempi morti fra un frame e l'altro */
-    if (start && xTaskCreatePinnedToCore(media_task, "media", 8192, NULL, PRIO_MEDIA, NULL, 1) != pdPASS) {
+    /* pila: il decoder MP3 e la scansione ne usano ~3 KB (misurato), 5 KB con il margine */
+    if (start && xTaskCreatePinnedToCore(media_task, "media", MEDIA_STACK, NULL, PRIO_MEDIA, NULL, 1) != pdPASS) {
         s_task_on = false;
     }
 }

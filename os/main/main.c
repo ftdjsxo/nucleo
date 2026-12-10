@@ -98,6 +98,23 @@ static struct {
     double sum_ms, max_ms, render_ms;
 } s_scene[AUTOPILOT_MAX_SCENES];
 
+/* pile dei nostri task: il minimo di spazio mai rimasto libero, per dimensionarle (campione al secondo) */
+static const char *const STK_NAME[] = { "ui", "gfx0", "media", "audio", "net", "q-interactive", "q-utility",
+                                        "q-background", "tiT", "sys_evt", "esp_timer" };
+#define STK_N (sizeof(STK_NAME) / sizeof(STK_NAME[0]))
+static uint32_t s_stk_min[STK_N];
+static void stack_sample(void)
+{
+    for (size_t i = 0; i < STK_N; i++) {
+        TaskHandle_t h = xTaskGetHandle(STK_NAME[i]);
+        if (h) {
+            const uint32_t w = uxTaskGetStackHighWaterMark(h);
+            if (!s_stk_min[i] || w < s_stk_min[i]) {
+                s_stk_min[i] = w;
+            }
+        }
+    }
+}
 /* la tabella si stampa subito e in ordine: chi legge la console si ferma su "pilota: fine" */
 #define REPORT_LOG(fmt, ...) printf("I (%lu) %s: " fmt "\n", (unsigned long) (esp_timer_get_time() / 1000), TAG, ##__VA_ARGS__)
 static void autopilot_report(void)
@@ -110,6 +127,11 @@ static void autopilot_report(void)
         REPORT_LOG("pilota: %-26s %6d %6d %5.2f ms %5.2f ms %5.2f ms %6d %6d", autopilot_scene_name(k),
                  s_scene[k].frames, n, n ? s_scene[k].sum_ms / n : 0, s_scene[k].max_ms,
                  n ? s_scene[k].render_ms / n : 0, s_scene[k].late, s_scene[k].dropped);
+    }
+    for (size_t i = 0; i < STK_N; i++) {
+        if (s_stk_min[i]) {
+            REPORT_LOG("pilota: pila %-14s mai usati %5lu byte", STK_NAME[i], (unsigned long) s_stk_min[i]);
+        }
     }
     REPORT_LOG("pilota: fine");
 }
@@ -274,8 +296,38 @@ static void memory_benchmark(void)
 }
 #endif
 
+#ifdef NUCLEO_AUTOPILOT
+/* sorvegliante del benchmark: se la UI non chiude frame per 2 s, i backtrace di tutti i task (una volta) */
+#include "esp_debug_helpers.h"
+static volatile uint32_t s_ui_beat;
+static void hang_watch(void *arg)
+{
+    (void) arg;
+    stack_sample();
+    static uint32_t last, still;
+    static bool told;
+    const uint32_t b = s_ui_beat;
+    still = (b == last) ? still + 1 : 0;
+    last = b;
+    if (still >= 2 && !told) {
+        told = true;
+        ESP_LOGE(TAG, "UI ferma da 2 s: backtrace di tutti i task");
+        esp_backtrace_print_all_tasks(20);
+    }
+}
+#endif
+
 static void ui_task(void *arg)
 {
+#ifdef NUCLEO_AUTOPILOT
+    {
+        const esp_timer_create_args_t a = { .callback = hang_watch, .dispatch_method = ESP_TIMER_TASK, .name = "hang" };
+        esp_timer_handle_t t;
+        if (esp_timer_create(&a, &t) == ESP_OK) {
+            esp_timer_start_periodic(t, 1000000);
+        }
+    }
+#endif
     gfx_init();
 #ifdef NUCLEO_AUTOPILOT
     memory_benchmark();
@@ -364,6 +416,9 @@ static void ui_task(void *arg)
         board_touch(&touch, t_anim);
 #endif
         const uint32_t cu = esp_cpu_get_cycle_count();
+#ifdef NUCLEO_AUTOPILOT
+        s_ui_beat++;
+#endif
         ui_frame(t_anim / 1e6f, dt, &touch);
         ui_cycles += esp_cpu_get_cycle_count() - cu;
 

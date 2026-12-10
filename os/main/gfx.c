@@ -53,11 +53,22 @@ typedef struct {
     const char *s;          /* nel pool del frame; ultimo campo: escluso dal memcmp */
 } gcmd_t;
 
-static gcmd_t s_lists[2][GFX_MAX_CMDS];
-static int s_count[2];
-static char s_pool[2][POOL_BYTES];
-static int s_pool_n[2];
-static int s_cur;
+/*
+ * La lista del frame che si costruisce, intera. Del frame gia' mostrato basta sapere cosa c'era e dove:
+ * un'impronta di ogni comando (testo compreso) e il suo riquadro, 12 byte invece di 64 piu' i testi.
+ * Una lista sola invece di due: 25 KB di RAM interna in meno, e il confronto costa lo stesso.
+ */
+typedef struct {
+    uint32_t h;
+    grect_t bbox;
+} gprev_t;
+
+static gcmd_t s_list[GFX_MAX_CMDS];
+static int s_count;
+static char s_pool[POOL_BYTES];
+static int s_pool_n;
+static gprev_t s_prev[GFX_MAX_CMDS];
+static int s_nprev;
 static bool s_first = true;
 static grect_t s_clip;
 static grect_t s_base;          /* il clip dei comandi non esce mai da qui */
@@ -387,8 +398,8 @@ void gfx_init(void)
 
 void gfx_begin(void)
 {
-    s_count[s_cur] = 0;
-    s_pool_n[s_cur] = 0;
+    s_count = 0;
+    s_pool_n = 0;
     s_base = SCREEN;
     s_clip = SCREEN;
     s_layer = 1.0f;
@@ -438,14 +449,14 @@ void gfx_layer_alpha(float a)
 static gcmd_t *push(uint8_t type, uint16_t color, float alpha, grect_t bbox)
 {
     alpha *= s_layer;
-    if (alpha <= 0.002f || s_count[s_cur] >= GFX_MAX_CMDS) {
+    if (alpha <= 0.002f || s_count >= GFX_MAX_CMDS) {
         return NULL;
     }
     bbox = rect_isect(bbox, s_clip);
     if (rect_empty(bbox)) {
         return NULL;
     }
-    gcmd_t *c = &s_lists[s_cur][s_count[s_cur]++];
+    gcmd_t *c = &s_list[s_count++];
     memset(c, 0, sizeof(*c));
     c->type = type;
     c->color = color;
@@ -458,14 +469,14 @@ static gcmd_t *push(uint8_t type, uint16_t color, float alpha, grect_t bbox)
 /* Copia n byte (piu' lo zero finale) nel pool del frame */
 static void pool_put(gcmd_t *c, const void *src, int n)
 {
-    if (s_pool_n[s_cur] + n + 1 > POOL_BYTES) {
+    if (s_pool_n + n + 1 > POOL_BYTES) {
         c->s = "";
         return;
     }
-    char *d = &s_pool[s_cur][s_pool_n[s_cur]];
+    char *d = &s_pool[s_pool_n];
     memcpy(d, src, n);
     d[n] = 0;
-    s_pool_n[s_cur] += n + 1;
+    s_pool_n += n + 1;
     c->s = d;
     c->slen = (uint16_t) n;
 }
@@ -1319,7 +1330,8 @@ static void start_worker(void)
     s_w.go = xSemaphoreCreateBinary();
     s_w.done = xSemaphoreCreateBinary();
     /* sopra lwIP (18) e il tocco (19); audio (21), timer (22) e Wi-Fi (23) restano sopra */
-    xTaskCreatePinnedToCore(gfx_worker, "gfx0", 6144, NULL, RL_PRIO_RENDER, &s_w.task, 0);
+    /* ~2,4 KB usati dal disegno piu' fitto (misurato): 4,5 KB con il margine per i raster delle app */
+    xTaskCreatePinnedToCore(gfx_worker, "gfx0", 4608, NULL, RL_PRIO_RENDER, &s_w.task, 0);
 }
 
 void gfx_set_write_hook(void (*hook)(int phase, int x0, int y0, int x1, int y1))
@@ -1327,32 +1339,62 @@ void gfx_set_write_hook(void (*hook)(int phase, int x0, int y0, int x1, int y1))
     s_write_hook = hook;
 }
 
+/* impronta di un comando: i campi fino a s (azzerati da push: il riempimento e' sempre zero) e il testo */
+/* (h ^ w) * K con K dispari e' una biiezione di h: un comando che cambia in una parola sola cambia
+   sempre l'impronta; il rimescolamento serve solo alla fine */
+static inline uint32_t mix(uint32_t h, uint32_t w)
+{
+    return (h ^ w) * 0x9E3779B1u;
+}
+
+static uint32_t cmd_hash(const gcmd_t *c)
+{
+    _Static_assert(offsetof(gcmd_t, s) % 4 == 0, "gcmd_t: campi a parole");
+    const uint32_t *w = (const uint32_t *) c;
+    uint32_t h = 0x811C9DC5u;
+    for (size_t k = 0; k < offsetof(gcmd_t, s) / 4; k++) {
+        h = mix(h, w[k]);
+    }
+    const uint8_t *t = (const uint8_t *) c->s;
+    int n = c->slen;
+    while (n >= 4) {
+        uint32_t v;
+        memcpy(&v, t, 4);
+        h = mix(h, v);
+        t += 4;
+        n -= 4;
+    }
+    uint32_t v = 0;
+    if (n > 0) {
+        memcpy(&v, t, (size_t) n);
+    }
+    h = mix(h, v ^ ((uint32_t) c->slen << 24));
+    return h ^ (h >> 15);
+}
+
 void gfx_present(bool full, gfx_stats_t *st)
 {
-    const int cur = s_cur, prv = s_cur ^ 1;
-    const gcmd_t *L = s_lists[cur], *P = s_lists[prv];
-    const int nl = s_count[cur], np = s_count[prv];
+    const gcmd_t *L = s_list;
+    const int nl = s_count, np = s_nprev;
     grect_t D = { 0, 0, 0, 0 };
 
     const uint32_t diff_c0 = esp_cpu_get_cycle_count();
-    if (full || s_first) {
-        D = SCREEN;
-    } else {
-        const int n = nl > np ? nl : np;
-        for (int i = 0; i < n; i++) {
-            if (i < nl && i < np && memcmp(&L[i], &P[i], offsetof(gcmd_t, s)) == 0 &&
-                (L[i].slen == 0 || memcmp(L[i].s, P[i].s, L[i].slen) == 0)) {
-                continue;
-            }
-            if (i < nl) {
-                D = rect_union(D, L[i].bbox);
-            }
+    /* nello stesso giro: confronto con il frame mostrato e impronte di questo, al posto di quelle */
+    for (int i = 0; i < nl; i++) {
+        const uint32_t h = cmd_hash(&L[i]);
+        if (i >= np || s_prev[i].h != h) {
+            D = rect_union(D, L[i].bbox);
             if (i < np) {
-                D = rect_union(D, P[i].bbox);
+                D = rect_union(D, s_prev[i].bbox);
             }
         }
-        D = rect_isect(D, SCREEN);
+        s_prev[i] = (gprev_t) { h, L[i].bbox };
     }
+    for (int i = nl; i < np; i++) {
+        D = rect_union(D, s_prev[i].bbox);  /* comandi spariti */
+    }
+    s_nprev = nl;
+    D = (full || s_first) ? SCREEN : rect_isect(D, SCREEN);
 
     const uint32_t diff_end = esp_cpu_get_cycle_count();
     memset(st, 0, sizeof(*st));
@@ -1429,5 +1471,4 @@ void gfx_present(bool full, gfx_stats_t *st)
         st->presented = true;
         s_first = false;
     }
-    s_cur = prv;
 }

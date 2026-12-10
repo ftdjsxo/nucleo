@@ -1053,8 +1053,17 @@ static void term_open(void)
     A.last_st = -1;
 }
 
+static bool term_ready(void)
+{
+    return TUI != NULL;
+}
+
 static void term_close(void)
 {
+    if (!TUI) {
+        TUI_open = false;               /* mai partito: niente da chiudere */
+        return;
+    }
     TUI_release_later();
     portENTER_CRITICAL(&S.lock);
     if (S.alive && S.st == N_SHELL && S.hib == H_NONE) {
@@ -1433,7 +1442,7 @@ const app_t app_terminal = {
     .frame = term_frame,
     .draw = term_draw,
     .touch = term_touch,
-    .keyboard = term_keyboard,
+    .keyboard = term_keyboard,    .ready = term_ready,
 };
 
 bool terminal_busy(void)

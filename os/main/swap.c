@@ -309,15 +309,25 @@ bool swap_in(swap_id_t id, void *dst, size_t n)
     /* si legge e si decifra qui, poi si copia: la destinazione puo' essere IRAM */
     uint8_t *buf = heap_caps_malloc(CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
     if (!buf) {
+        ESP_LOGW(TAG, "swap_in %d: niente buffer", id);
         return false;
     }
     lock();
     /* blocco di questa scheda, e per intero: il CRC copre tutto il blocco */
     bool ok = W.on && id >= 0 && id < ENTRIES && W.e[id].live && W.e[id].gen == W.gen && n == W.e[id].size;
+    if (!ok) {
+        ESP_LOGW(TAG, "swap_in %d rifiutato: on %d live %d gen %u/%u misura %u/%u", id, W.on,
+                 id >= 0 && id < ENTRIES ? W.e[id].live : -1, id >= 0 && id < ENTRIES ? W.e[id].gen : 0, W.gen,
+                 (unsigned) n, id >= 0 && id < ENTRIES ? (unsigned) W.e[id].size : 0);
+    }
     if (ok) {
         const int64_t t0 = esp_timer_get_time();
         FIL *f = file_open(FA_READ);
-        ok = f && f_lseek(f, (FSIZE_t) W.e[id].page * PAGE) == FR_OK;
+        FRESULT fr_dbg = f ? f_lseek(f, (FSIZE_t) W.e[id].page * PAGE) : FR_INT_ERR;
+        ok = f && fr_dbg == FR_OK;
+        if (!ok) {
+            ESP_LOGW(TAG, "swap_in %d: apertura %d posizionamento %d", id, f != NULL, (int) fr_dbg);
+        }
         uint32_t crc = 0;
         uint8_t *d = dst;
         for (size_t off = 0; ok && off < n; off += CHUNK) {
@@ -325,7 +335,12 @@ bool swap_in(swap_id_t id, void *dst, size_t n)
             UINT br = 0;
             /* nella IRAM si passa dal buffer (a parole), altrove si legge direttamente */
             uint8_t *t = esp_ptr_in_iram(d) ? buf : d + off;
-            ok = f_read(f, t, k, &br) == FR_OK && br == k;
+            const FRESULT fr = f_read(f, t, k, &br);
+            ok = fr == FR_OK && br == k;
+            if (!ok) {
+                ESP_LOGW(TAG, "swap_in %d: lettura a %u: errore %d, %u/%u byte", id, (unsigned) off, (int) fr,
+                         (unsigned) br, (unsigned) k);
+            }
             if (ok) {
                 swap_crypt(t, k, W.e[id].seq, off);
                 crc = esp_rom_crc32_le(crc, t, k);

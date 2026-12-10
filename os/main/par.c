@@ -92,6 +92,17 @@ static uint32_t *s_code;
 static nk_proc_t *volatile s_resident;  /* quello che sta nella zona e nel posto del codice */
 static nk_proc_t *s_front;              /* quello davanti (app_par) */
 static SemaphoreHandle_t s_heap_mx;
+/* il ciclo di vita dei processi (caricare, parcheggiare, rendere i posti) gira su lavoratori di
+   code diverse: uno alla volta */
+static SemaphoreHandle_t s_proc_mx;
+static void proc_lock(void)
+{
+    xSemaphoreTakeRecursive(s_proc_mx, portMAX_DELAY);
+}
+static void proc_unlock(void)
+{
+    xSemaphoreGiveRecursive(s_proc_mx);
+}
 static char s_error[48];
 
 /* il processo corrente di ogni task (thread principale e lavoratori) */
@@ -600,7 +611,16 @@ static void launched(void *data);
 /* caricamento o ritorno dallo swap, da un lavoratore */
 static void run_pressure(size_t need);
 
+static void bring_in_locked(void *data);
+
 static void bring_in(void *data)
+{
+    proc_lock();
+    bring_in_locked(data);
+    proc_unlock();
+}
+
+static void bring_in_locked(void *data)
 {
     nk_proc_t *p = ((job_t *) data)->p;
     s_error[0] = 0;
@@ -755,9 +775,11 @@ static void reclaim_done(void *data)
     r->done(r->ctx);
 }
 
-static void reclaim_work(void *data)
+static void reclaim_core(size_t need)
 {
-    const reclaim_t *r = data;
+    proc_lock();
+    const reclaim_t rr = { need, NULL, NULL };
+    const reclaim_t *r = &rr;
     bool front_par = false;
     for (int i = 0; s_procs && i < PROCS; i++) {
         nk_proc_t *p = &s_procs[i];
@@ -781,6 +803,20 @@ static void reclaim_work(void *data)
         ESP_LOGI(TAG, "processi nello swap, posti resi: RAM libera %u KB (blocco %u KB)",
                  (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024), (unsigned) (largest() / 1024));
     }
+    proc_unlock();
+}
+
+void nk_make_room(size_t need)
+{
+    if (largest() < need && s_proc_mx) {
+        reclaim_core(need);
+    }
+}
+
+static void reclaim_work(void *data)
+{
+    const reclaim_t *r = data;
+    reclaim_core(r->need);
     if (r->done) {
         rl_main_async(reclaim_done, r, sizeof(*r));
     }
@@ -789,7 +825,7 @@ static void reclaim_work(void *data)
 void nk_reclaim(size_t need, NFBlock done, void *ctx)
 {
     const reclaim_t r = { need, done, ctx };
-    if (!s_procs || largest() >= need || !rl_async(QOS_INTERACTIVE, reclaim_work, &r, sizeof(r))) {
+    if (largest() >= need || !rl_async(QOS_UTILITY, reclaim_work, &r, sizeof(r))) {
         if (done) {
             done(ctx);
         }
@@ -861,14 +897,14 @@ static void par_open(void)
         p->state = p->zone_swap >= 0 ? NKP_SWAPPED : p->heap ? NKP_RESIDENT : NKP_LOADING;
     }
     if (p->state == NKP_LOADING) {
-        rl_async(QOS_INTERACTIVE, bring_in, &j, sizeof(j));
+        rl_async(QOS_UTILITY, bring_in, &j, sizeof(j));
     } else if (p->state == NKP_SWAPPED || (p->state == NKP_RESIDENT && s_resident != p)) {
         p->state = NKP_RESUMING;
-        rl_async(QOS_INTERACTIVE, bring_in, &j, sizeof(j));
+        rl_async(QOS_UTILITY, bring_in, &j, sizeof(j));
     } else if (p->state == NKP_RESIDENT) {
         if (p->data_parked) {
             p->state = NKP_RESUMING;   /* in RAM ma con i dati grandi nello swap: tornano prima */
-            rl_async(QOS_INTERACTIVE, bring_in, &j, sizeof(j));
+            rl_async(QOS_UTILITY, bring_in, &j, sizeof(j));
         } else {
             launched((void *) &j);
         }
@@ -878,11 +914,13 @@ static void par_open(void)
 static void park_data_job(void *data)
 {
     nk_proc_t *p = ((job_t *) data)->p;
+    proc_lock();
     if (p->used && !p->front && p->state == NKP_RESIDENT && !(p->man.flags & NFProcessNoSwap) && !p->data_parked) {
         nk_data_park_all(p);
         p->data_parked = true;
         ESP_LOGI(TAG, "%s in background: dati grandi nello swap", p->man.name);
     }
+    proc_unlock();
 }
 
 static void park_data_later(void *ctx)
@@ -1329,6 +1367,9 @@ static void on_sd(sd_event_t ev)
 
 void nk_init(void)
 {
+    if (!s_proc_mx) {
+        s_proc_mx = xSemaphoreCreateRecursiveMutex();
+    }
     nf_init();
     storage_listen(on_sd);
 }
