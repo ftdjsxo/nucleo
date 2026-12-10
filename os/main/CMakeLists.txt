@@ -5,7 +5,7 @@
 #   sull'S3, per provarla nell'emulatore (con -D NUCLEO_GLASS_240=1 -D NUCLEO_NO_PIE=1).
 set(srcs "main.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
          "autopilot.c" "vsync.c" "runloop.c" "kernel.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c"
-         "clock.c" "picker.c" "dtpage.c" "swap.c" "nf.c" "nui.c" "par.c" "kbd.c")
+         "clock.c" "picker.c" "dtpage.c" "swap.c" "nf.c" "nui.c" "nui_image.c" "par.c" "kbd.c")
 if(IDF_TARGET STREQUAL "esp32")
     list(APPEND srcs "lcd_ili9341.c" "wifiui.c")
     if(NUCLEO_NET)

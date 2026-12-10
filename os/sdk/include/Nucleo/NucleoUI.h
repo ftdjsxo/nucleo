@@ -77,6 +77,19 @@ void NUIPopClip(void);
 typedef void (*NUIRasterFn)(void *ctx, uint16_t *buf, int stride, int bx0, int by0, int x0, int y0, int x1, int y1);
 void NUIDrawPixels(NUIRect r, NUIRasterFn fn, void *ctx, uint32_t version);
 
+/* molla per le animazioni, la stessa del sistema: si muove verso target (response: secondi, damping:
+   1 senza rimbalzo, meno di 1 con); NUISpringStep a ogni frame, true finche' si muove */
+typedef struct {
+    float value, velocity, target;
+    float response, damping;
+} NUISpring;
+static inline NUISpring NUISpringMake(float value, float response, float damping)
+{
+    NUISpring s = { value, 0, value, response, damping };
+    return s;
+}
+bool NUISpringStep(NUISpring *s, float dt);
+
 /* ---------------------------------------------------------------- eventi */
 
 typedef enum {
@@ -169,15 +182,32 @@ extern const NUIViewClass kNUIButton;
 NUIButton *NUIButtonCreate(NUIRect frame, const char *title, NUIButtonStyle style, NUIButtonAction action, void *ctx);
 void NUIButtonSetTitle(NUIButton *b, const char *title);
 
-/* icona a punti o pixel propri */
+/*
+ * Immagine: un JPEG della scheda ridotto quanto serve per stare in maxWidth x maxHeight e in maxBytes
+ * di RAM (RGB565, o 256 colori con la tavolozza dell'immagine quando non basta). La decodifica e'
+ * lenta: va fatta su NFUtilityThread (dispatchThen), poi l'immagine si da' alla vista. I pixel sono
+ * in un NFData: in background vanno nello swap da soli. E' un NFObject (NFRetain / NFRelease).
+ */
+typedef struct NUIImage NUIImage;
+NUIImage *NUIImageCreateFromJPEG(const char *path, int maxWidth, int maxHeight, size_t maxBytes);
+bool NUIImageJPEGSize(const char *path, int *width, int *height);   /* solo l'intestazione: veloce */
+int NUIImageWidth(const NUIImage *image);
+int NUIImageHeight(const NUIImage *image);
+
+typedef enum { NUIContentFit, NUIContentFill } NUIContentMode;
+
+/* icona a punti, o un'immagine adattata alla vista */
 typedef struct {
     NUIView view;
     const uint8_t *icon;
     NUIColor tint;
     float pitch;
+    NUIImage *image;                        /* la vista tiene un riferimento */
+    NUIContentMode mode;
 } NUIImageView;
 extern const NUIViewClass kNUIImageView;
 NUIImageView *NUIImageViewCreate(NUIRect frame, const uint8_t icon[7]);
+void NUIImageViewSetImage(NUIImageView *view, NUIImage *image);
 
 /* vista che scorre: le sottoviste si spostano di contentOffset */
 typedef struct NUIScrollView NUIScrollView;

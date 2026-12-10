@@ -177,6 +177,13 @@ static void spring1(float *x, float *v, float target, float response, float damp
     }
 }
 
+bool NUISpringStep(NUISpring *s, float dt)
+{
+    spring1(&s->value, &s->velocity, s->target, s->response > 0 ? s->response : 0.35f,
+            s->damping > 0 ? s->damping : 1, dt);
+    return s->value != s->target || s->velocity != 0;
+}
+
 /* ---------------------------------------------------------------- viste */
 
 static const NUIViewClass *vclass(const NUIView *v)
@@ -614,18 +621,37 @@ static void image_init(void *self)
     i->view.userInteractionEnabled = false;
 }
 
+void nui_image_draw(const NUIImage *im, NUIRect r, int mode);
+
+static void image_dealloc(void *self)
+{
+    NFRelease(((NUIImageView *) self)->image);
+    view_dealloc(self);
+}
+
+void NUIImageViewSetImage(NUIImageView *view, NUIImage *image)
+{
+    if (image) {
+        NFRetain(image);
+    }
+    NFRelease(view->image);
+    view->image = image;
+}
+
 static void image_draw(NUIView *self, NUIRect r)
 {
     NUIViewDraw(self, r);
     NUIImageView *i = (NUIImageView *) self;
-    if (i->icon) {
+    if (i->image) {
+        nui_image_draw(i->image, r, i->mode);
+    } else if (i->icon) {
         const float s = i->pitch * 6;
         gfx_doticon(r.x + r.w / 2 - s / 2, r.y + r.h / 2 - s / 2, i->pitch, i->pitch * 0.85f, i->icon, i->tint, 1);
     }
 }
 
 const NUIViewClass kNUIImageView = {
-    { "NUIImageView", &kNUIView.base, sizeof(NUIImageView), image_init, view_dealloc }, image_draw, NULL, NULL, NULL,
+    { "NUIImageView", &kNUIView.base, sizeof(NUIImageView), image_init, image_dealloc }, image_draw, NULL, NULL, NULL,
 };
 
 NUIImageView *NUIImageViewCreate(NUIRect frame, const uint8_t icon[7])
