@@ -395,7 +395,10 @@ static bool load_image(nk_proc_t *p, bool with_data)
     }
     bool ok = lseek(fd, h->hdr_size, SEEK_SET) >= 0;
     uint32_t *tmp = malloc(1024);
-    ok = ok && tmp;
+    if (ok && !tmp) {
+        snprintf(s_error, sizeof(s_error), "NOT ENOUGH MEMORY NOW");
+        ok = false;
+    }
     for (uint32_t off = 0; ok && off < h->text_size; off += 1024) {
         const uint32_t n = h->text_size - off < 1024 ? h->text_size - off : 1024;
         ok = read_all(fd, tmp, n);
@@ -432,7 +435,11 @@ static bool load_image(nk_proc_t *p, bool with_data)
     /* import: i nomi alla fine del file */
     uint32_t *imp = ok && h->nimp ? malloc(h->nimp * 8) : NULL;
     char *str = ok && h->strtab_size ? malloc(h->strtab_size) : NULL;
-    ok = ok && (!h->nimp || (imp && str && read_all(fd, imp, h->nimp * 8) && read_all(fd, str, h->strtab_size)));
+    if (ok && h->nimp && (!imp || !str)) {
+        snprintf(s_error, sizeof(s_error), "NOT ENOUGH MEMORY NOW");
+        ok = false;
+    }
+    ok = ok && (!h->nimp || (read_all(fd, imp, h->nimp * 8) && read_all(fd, str, h->strtab_size)));
     for (uint32_t k = 0; ok && k < h->nimp; k++) {
         const uint32_t e = imp[2 * k], off = e >> 2, name = imp[2 * k + 1];
         const bool in_data = e & 2;
@@ -513,6 +520,11 @@ static void forget_swapped(void)
     }
 }
 
+static size_t largest(void)
+{
+    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+}
+
 static size_t largest_block(void)
 {
     return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
@@ -591,11 +603,23 @@ typedef struct {
 static void launched(void *data);
 
 /* caricamento o ritorno dallo swap, da un lavoratore */
+static void run_pressure(size_t need);
+
 static void bring_in(void *data)
 {
     nk_proc_t *p = ((job_t *) data)->p;
     s_error[0] = 0;
+    /* per avviarla servono la zona e qualche KB per caricarla: se non ci sono, le cache del sistema
+       (la libreria di Musica...) vanno nello swap prima */
+    const size_t want = (s_zone ? 0 : (s_zone_size ? s_zone_size : p->zone_size)) + 6144;
+    if (largest() < want) {
+        run_pressure(want);
+    }
     bool ok = pools_for(p);                 /* se la zona torna altrove, i processi nello swap ripartono */
+    if (!ok) {
+        run_pressure(s_zone_size + 6144);
+        ok = pools_for(p);
+    }
     const bool resume = p->state == NKP_RESUMING;
     ok = ok && (s_resident == p || park_resident());
     if (ok && s_resident != p) {
@@ -712,9 +736,22 @@ typedef struct {
     void *ctx;
 } reclaim_t;
 
-static size_t largest(void)
+#define PRESSURE_MAX 6
+static void (*s_pressure[PRESSURE_MAX])(size_t);
+static int s_npressure;
+
+void nk_pressure_register(void (*fn)(size_t need))
 {
-    return heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (s_npressure < PRESSURE_MAX) {
+        s_pressure[s_npressure++] = fn;
+    }
+}
+
+static void run_pressure(size_t need)
+{
+    for (int i = 0; i < s_npressure && largest() < need; i++) {
+        s_pressure[i](need);
+    }
 }
 
 static void reclaim_done(void *data)
@@ -737,6 +774,7 @@ static void reclaim_work(void *data)
             ESP_LOGI(TAG, "%s: dati grandi nello swap per l'app davanti", p->man.name);
         }
     }
+    run_pressure(r->need);              /* le cache del sistema (la libreria di Musica...) */
     if (largest() < r->need && !front_par && s_zone && (!s_resident || !(s_resident->man.flags & NFProcessNoSwap))) {
         park_resident();
         s_zone_was = s_zone;

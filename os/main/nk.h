@@ -73,6 +73,9 @@ bool nk_launch(const char *par, const char *file);
 /* l'app davanti (di sistema) vuole un blocco da need: le app .par in background vanno nello swap e i
    loro posti tornano al sistema (in un lavoratore); done sul thread principale */
 void nk_reclaim(size_t need, NFBlock done, void *ctx);
+/* componenti di sistema con cache che possono andare nello swap (come didReceiveMemoryWarning):
+   fn gira su un lavoratore quando serve RAM per l'app davanti o per avviare un processo */
+void nk_pressure_register(void (*fn)(size_t need));
 extern app_t app_par;
 
 /* collegamenti nella home (NVS): percorsi dei .par */

@@ -163,8 +163,16 @@ void music_show_player(void)
     s_show_player = true;
 }
 
+static bool s_open;
+
+bool music_is_open(void)
+{
+    return s_open;
+}
+
 static void music_open(void)
 {
+    s_open = true;
     media_status(&U.st);
     spring_init(&U.page, s_show_player || (U.st.track >= 0 && U.st.state != MEDIA_IDLE) ? 1 : 0, 0.34f, 0.9f);
     s_show_player = false;
@@ -188,6 +196,7 @@ static void music_open(void)
 
 static void music_close(void)
 {
+    s_open = false;
     /* la musica continua: si chiude solo la vista */
     U.g = G_NONE;
 }

@@ -47,6 +47,7 @@ bool terminal_busy(void);
 
 /* Apertura di un elemento da un'altra app (File): da chiamare prima di ui_switch_app */
 void music_show_player(void);
+bool music_is_open(void);           /* Musica e' davanti (la sua libreria non va nello swap) */
 void video_open_path(const char *path);
 void photos_open_path(const char *path);
 

@@ -13,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_audio_dec.h"
@@ -528,10 +529,17 @@ static const float BAND_HZ[MEDIA_BANDS] = { 60, 100, 160, 250, 400, 630, 1000, 1
 
 /* ---------------------------------------------------------------- motore */
 
+static SemaphoreHandle_t s_lib_mx;          /* la lista dei brani: scansione, swap e lettore */
+static swap_parked_t s_lib_pk;
+static volatile bool s_lib_parked;
+static volatile bool s_unpark_asked;
+static bool lib_unpark(void);
+void media_rescan_soft(void);
+static bool post_raw(int op, int i, double t, void *p);
 static void scan(void);
 static void clear_library(void);
 
-enum { C_PLAY, C_TOGGLE, C_PAUSE, C_NEXT, C_PREV, C_SEEK, C_STOP, C_SOURCE, C_RESCAN, C_PLAY_PATH };
+enum { C_PLAY, C_TOGGLE, C_PAUSE, C_NEXT, C_PREV, C_SEEK, C_STOP, C_SOURCE, C_RESCAN, C_PLAY_PATH, C_UNPARK };
 
 typedef struct {
     int op;
@@ -549,12 +557,14 @@ typedef struct {
 static struct {
     QueueHandle_t q;
     /*
-     * Liste in due copie: la scansione riempie quella libera e poi la pubblica, cosi' la UI
-     * (e il server della sincronizzazione) leggono sempre una lista intera.
+     * La scansione riempie liste nuove e poi le pubblica, cosi' la UI (e il server della
+     * sincronizzazione) leggono sempre una lista intera; le vecchie si liberano sul thread della UI,
+     * fra un frame e l'altro (nessuno le sta leggendo). Sull'ESP32 la lista dei brani va nello swap
+     * quando il sistema chiede RAM e Musica non e' aperta (media_pressure): il lettore se la riprende
+     * nel suo task quando gli serve.
      */
     media_track_t *music, *video, *photos;
     int n_music, n_video, n_photos;
-    media_track_t *spare_music, *spare_video, *spare_photos;
     volatile bool rescan_pending;
     volatile bool ready;
     volatile uint32_t version;
@@ -763,7 +773,12 @@ static void start_track(int i)
         return;
     }
     E.track = i;
-    E.src = mp3_open(E.music[i].path);
+    char path[sizeof(E.music[0].path)];
+    lib_unpark();
+    xSemaphoreTake(s_lib_mx, portMAX_DELAY);
+    snprintf(path, sizeof(path), "%s", E.music ? E.music[i].path : "");
+    xSemaphoreGive(s_lib_mx);
+    E.src = mp3_open(path);
     E.nomem = !E.src && s_open_nomem;
     if (E.nomem && retry_after_reclaim(i)) {
         return;
@@ -861,8 +876,13 @@ static void handle(const cmd_t *c)
             clear_library();
         }
         break;
+    case C_UNPARK:
+        lib_unpark();
+        s_unpark_asked = false;
+        break;
     case C_PLAY_PATH:
-        for (int k = 0; k < E.n_music; k++) {
+        lib_unpark();
+        for (int k = 0; E.music && k < E.n_music; k++) {
             if (!strcmp(E.music[k].path, (const char *) c->src)) {
                 start_track(k);
                 break;
@@ -886,6 +906,51 @@ static void handle(const cmd_t *c)
 }
 
 /* ---------------------------------------------------------------- libreria */
+
+/* ---- la lista dei brani nello swap (sull'ESP32, quando il sistema chiede RAM) */
+
+
+static bool lib_unpark(void)
+{
+    if (!s_lib_parked) {
+        return true;
+    }
+    xSemaphoreTake(s_lib_mx, portMAX_DELAY);
+    bool ok = true;
+    if (s_lib_parked) {
+        void *p = NULL;
+        ok = swap_unpark(&p, &s_lib_pk);
+        if (!ok) {
+            p = big_calloc(MEDIA_MAX, sizeof(media_track_t));
+            E.n_music = 0;              /* persa (scheda tolta): si rilegge alla prossima scansione */
+        }
+        E.music = p;
+        s_lib_parked = false;
+        E.version++;
+        ESP_LOGI(TAG, "libreria tornata dallo swap");
+    }
+    xSemaphoreGive(s_lib_mx);
+    return ok;
+}
+
+/* da un lavoratore del sistema: Musica chiusa, nessuna scansione: la lista va nello swap */
+static void media_pressure(size_t need)
+{
+    (void) need;
+#if !NUCLEO_FULL
+    if (s_lib_parked || !E.music || !E.n_music || music_is_open() || E.rescan_pending) {
+        return;
+    }
+    xSemaphoreTake(s_lib_mx, portMAX_DELAY);
+    void *p = E.music;
+    if (swap_park(&p, MEDIA_MAX * sizeof(media_track_t), MALLOC_CAP_8BIT, &s_lib_pk)) {
+        E.music = NULL;
+        s_lib_parked = true;
+        ESP_LOGI(TAG, "libreria nello swap: %u KB alla RAM", (unsigned) (MEDIA_MAX * sizeof(media_track_t) / 1024));
+    }
+    xSemaphoreGive(s_lib_mx);
+#endif
+}
 
 /* scheda espulsa o tolta: la libreria si svuota */
 static void clear_library(void)
@@ -959,9 +1024,28 @@ static void scan_dir(const char *dir, const char *ext, media_track_t *list, int 
     qsort(list, *n, sizeof(media_track_t), cmp_track);
 }
 
+static void free_lists(void *data)
+{
+    media_track_t *const *l = data;
+    for (int i = 0; i < 3; i++) {
+        heap_caps_free(l[i]);
+    }
+}
+
 static void scan(void)
 {
-    media_track_t *mu = E.spare_music, *vi = E.spare_video, *ph = E.spare_photos;
+    lib_unpark();
+    media_track_t *mu = big_calloc(MEDIA_MAX, sizeof(media_track_t));
+    media_track_t *vi = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
+    media_track_t *ph = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
+    if (!mu || !vi || !ph) {
+        heap_caps_free(mu);
+        heap_caps_free(vi);
+        heap_caps_free(ph);
+        ESP_LOGW(TAG, "libreria: niente RAM per rileggerla, resta quella di prima");
+        E.ready = true;
+        return;
+    }
     int nm = 0, nv = 0, np = 0;
     scan_dir(SD_ROOT "/music", ".mp3", mu, &nm, MEDIA_MAX);
     scan_dir(SD_ROOT "/video", ".mp4", vi, &nv, MEDIA_MAX_VIDEO);
@@ -970,7 +1054,7 @@ static void scan(void)
         scan_dir(SD_ROOT, ".mp3", mu, &nm, MEDIA_MAX);
     }
     if (!nv) {
-        scan_dir(SD_ROOT, ".mp4", vi, &nv, MEDIA_MAX);
+        scan_dir(SD_ROOT, ".mp4", vi, &nv, MEDIA_MAX_VIDEO);
     }
     for (int i = 0; i < nm; i++) {
         ESP_LOGI(TAG, "brano %d: %s - %s, %.0f s, %u kbit/s", i, mu[i].title, mu[i].artist,
@@ -980,9 +1064,10 @@ static void scan(void)
         ESP_LOGI(TAG, "video %d: %s", i, vi[i].title);
     }
     ESP_LOGI(TAG, "foto: %d", np);
+    xSemaphoreTake(s_lib_mx, portMAX_DELAY);
     /* il brano in corso resta lo stesso anche se cambia posto nella lista */
     int track = -1;
-    if (E.track >= 0 && E.track < E.n_music) {
+    if (E.music && E.track >= 0 && E.track < E.n_music) {
         for (int i = 0; i < nm; i++) {
             if (!strcmp(mu[i].path, E.music[E.track].path)) {
                 track = i;
@@ -990,10 +1075,8 @@ static void scan(void)
             }
         }
     }
+    media_track_t *old[3] = { E.music, E.video, E.photos };
     portENTER_CRITICAL(&E.lock);
-    E.spare_music = E.music;
-    E.spare_video = E.video;
-    E.spare_photos = E.photos;
     E.music = mu;
     E.video = vi;
     E.photos = ph;
@@ -1004,8 +1087,12 @@ static void scan(void)
         E.track = track >= 0 ? track : (E.src_music ? E.track : -1);
     }
     portEXIT_CRITICAL(&E.lock);
+    xSemaphoreGive(s_lib_mx);
     if (track < 0 && E.src_music && E.track >= nm) {
         E.track = -1;
+    }
+    if (!rl_main_async(free_lists, old, sizeof(old))) {
+        free_lists(old);
     }
     E.version++;
     E.ready = true;
@@ -1106,9 +1193,8 @@ void media_init(void)
     E.music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
     E.video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
     E.photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
-    E.spare_music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
-    E.spare_video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
-    E.spare_photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
+    s_lib_mx = xSemaphoreCreateMutex();
+    nk_pressure_register(media_pressure);
 #if NUCLEO_FULL
     k_acquire(&s_player);           /* con la PSRAM i buffer del lettore restano, come prima */
 #endif
@@ -1137,6 +1223,10 @@ static void post(int op, int i, double t, asrc_t *src)
 
 bool media_library_ready(void)
 {
+    if (s_lib_parked) {
+        media_rescan_soft();            /* nello swap: torna (nel task del lettore), intanto "READING" */
+        return false;
+    }
     return E.ready;
 }
 
@@ -1152,7 +1242,7 @@ int media_music_count(void)
 
 const media_track_t *media_music(int i)
 {
-    return E.ready && i >= 0 && i < E.n_music ? &E.music[i] : NULL;
+    return E.ready && !s_lib_parked && E.music && i >= 0 && i < E.n_music ? &E.music[i] : NULL;
 }
 
 int media_video_count(void)
@@ -1177,6 +1267,7 @@ const media_track_t *media_photo(int i)
 
 int media_find(const char *path, int *kind)
 {
+    lib_unpark();                       /* un tocco in File: la lista torna subito */
     for (int k = 0; k < 3; k++) {
         const int n = k == 0 ? E.n_music : (k == 1 ? E.n_video : E.n_photos);
         const media_track_t *l = k == 0 ? E.music : (k == 1 ? E.video : E.photos);
@@ -1188,6 +1279,15 @@ int media_find(const char *path, int *kind)
         }
     }
     return -1;
+}
+
+/* la lista dei brani torna dallo swap nel task del lettore (una richiesta per volta) */
+
+void media_rescan_soft(void)
+{
+    if (!s_unpark_asked && s_lib_parked) {
+        s_unpark_asked = post_raw(C_UNPARK, 0, 0, NULL);
+    }
 }
 
 void media_rescan(void)
