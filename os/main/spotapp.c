@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_attr.h"
 #include "nucleo_cfg.h"
@@ -20,6 +21,7 @@
 #include "media.h"
 #include "spotify.h"
 #include "apps.h"
+#include "nk.h"
 #include "lcd.h"
 
 #define W LCD_W
@@ -42,7 +44,7 @@
 enum { G_NONE, G_BTN, G_SCRUB, G_DEVICE_PILL, G_SHEET_ROW, G_SHEET_BACK, G_VOLUME, G_SHEET_BTN, G_LIB_BTN, G_LIST_ROW,
        G_LIST_SCROLL, G_LIST_BACK, G_IDLE_LIB };
 
-static struct {
+typedef struct {
     float now;
     spot_state_t st;
     int g, btn, row;
@@ -72,7 +74,44 @@ static struct {
     const uint16_t *cov_cur, *cov_prev;
     uint32_t cov_ver;
     float cov_t;
-} S = { .optimistic = -1, .vol_set = -1, .played_row = -1, .cov_t = 1 };
+} spotui_t;
+/* lo stato dell'interfaccia di Spotify: allocato all'apertura, liberato dopo la chiusura */
+static spotui_t *SUI;
+#define S (*SUI)
+static bool SUI_open;
+
+static void SUI_free(void *ctx)
+{
+    (void) ctx;
+    if (!SUI_open && SUI) {
+        heap_caps_free(SUI);
+        SUI = NULL;
+    }
+}
+
+static bool SUI_alloc(void)
+{
+    SUI_open = true;
+    if (SUI) {
+        return true;
+    }
+    SUI = heap_caps_calloc(1, sizeof(spotui_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!SUI) {
+        return false;
+    }
+    S.optimistic = -1;
+    S.vol_set = -1;
+    S.played_row = -1;
+    S.cov_t = 1;
+    return true;
+}
+
+/* dopo l'animazione di chiusura (che disegna ancora): la RAM torna libera */
+static void SUI_release_later(void)
+{
+    SUI_open = false;
+    NFMainThread.dispatchAfter(900, SUI_free, NULL);
+}
 
 /* ---------------------------------------------------------------- utilita' */
 
@@ -571,6 +610,9 @@ static void spot_draw(float ox, float oy)
 
 static void spot_app_open(void)
 {
+    if (!SUI_alloc()) {
+        return;
+    }
     spot_open();
     for (int i = 0; i < 3; i++) {
         spring_init(&S.btn_s[i], 1, 0.35f, 0.6f);
@@ -600,7 +642,10 @@ static void spot_app_open(void)
 static void spot_app_close(void)
 {
     spot_close();
-    S.g = G_NONE;
+    if (SUI) {
+        S.g = G_NONE;
+    }
+    SUI_release_later();
 }
 
 static void spot_frame(float now, float dt)

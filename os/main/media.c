@@ -535,6 +535,7 @@ static volatile bool s_lib_parked;
 static volatile bool s_unpark_asked;
 static bool lib_unpark(void);
 void media_rescan_soft(void);
+static void ensure_task(void);
 static bool post_raw(int op, int i, double t, void *p);
 static void scan(void);
 static void clear_library(void);
@@ -1112,26 +1113,69 @@ static void on_sd(sd_event_t ev)
     }
 }
 
+/*
+ * Il task del lettore vive solo mentre c'e' lavoro: un brano aperto, comandi in coda, la scansione.
+ * Fermo da 2 s senza sorgente, finisce e la sua pila (8 KB) torna alla RAM; il primo comando lo
+ * ricrea (post_raw). Come il servizio audio di iOS: in RAM solo mentre suona.
+ */
+static volatile bool s_task_on;
+static portMUX_TYPE s_task_lock = portMUX_INITIALIZER_UNLOCKED;
+static void media_task(void *arg);
+
+static void ensure_task(void)
+{
+    bool start = false;
+    portENTER_CRITICAL(&s_task_lock);
+    if (!s_task_on) {
+        s_task_on = true;
+        start = true;
+    }
+    portEXIT_CRITICAL(&s_task_lock);
+    /* core 1 sotto la UI: decodifica nei tempi morti fra un frame e l'altro */
+    if (start && xTaskCreatePinnedToCore(media_task, "media", 8192, NULL, PRIO_MEDIA, NULL, 1) != pdPASS) {
+        s_task_on = false;
+    }
+}
+
 static void media_task(void *arg)
 {
     (void) arg;
-    while (storage_state() == SD_PENDING) {
-        vTaskDelay(pdMS_TO_TICKS(20));
-    }
-    if (storage_state() == SD_READY) {
-        scan();
-    } else {
-        E.version++;
-        E.ready = true;
+    static bool booted;
+    if (!booted) {
+        booted = true;
+        while (storage_state() == SD_PENDING) {
+            vTaskDelay(pdMS_TO_TICKS(20));
+        }
+        if (storage_state() == SD_READY) {
+            scan();
+        } else {
+            E.version++;
+            E.ready = true;
+        }
     }
     for (;;) {
         /* con lavoro da fare si guarda la coda senza aspettare */
         const bool busy = E.src && !E.eof;
         cmd_t c;
-        TickType_t wait = busy ? 0 : (E.src ? pdMS_TO_TICKS(10) : portMAX_DELAY);
+        TickType_t wait = busy ? 0 : (E.src ? pdMS_TO_TICKS(10) : pdMS_TO_TICKS(2000));
+        bool got = false;
         while (xQueueReceive(E.q, &c, wait) == pdTRUE) {
             handle(&c);
             wait = 0;
+            got = true;
+        }
+        if (!E.src && !got) {
+            bool quit = false;
+            portENTER_CRITICAL(&s_task_lock);
+            if (!E.src && uxQueueMessagesWaiting(E.q) == 0) {
+                s_task_on = false;
+                quit = true;
+            }
+            portEXIT_CRITICAL(&s_task_lock);
+            if (quit) {
+                vTaskDelete(NULL);
+            }
+            continue;
         }
         if (!E.src) {
             continue;
@@ -1181,15 +1225,6 @@ static void media_task(void *arg)
 void media_init(void)
 {
     E.q = xQueueCreate(8, sizeof(cmd_t));
-#if NUCLEO_NET
-    /*
-     * Profilo Rete (kernel.h): niente lettore. Musica e File girano nel profilo Grafica, e qui i
-     * 30 KB di liste e task servono alla radio e al TLS: la libreria resta vuota e i comandi restano
-     * in coda senza effetto. La microSD si monta lo stesso (1-2 KB): lo swap c'e' anche con il Wi-Fi.
-     */
-    storage_init();
-    return;
-#endif
     E.music = big_calloc(MEDIA_MAX, sizeof(media_track_t));
     E.video = big_calloc(MEDIA_MAX_VIDEO, sizeof(media_track_t));
     E.photos = big_calloc(MEDIA_MAX_PHOTOS, sizeof(media_track_t));
@@ -1202,8 +1237,7 @@ void media_init(void)
     esp_aac_dec_register();
     storage_listen(on_sd);
     storage_init();
-    /* core 1 sotto la UI: decodifica nei tempi morti fra un frame e l'altro */
-    xTaskCreatePinnedToCore(media_task, "media", 8192, NULL, PRIO_MEDIA, NULL, 1);
+    ensure_task();                  /* la prima scansione; poi il task vive solo quando serve */
 }
 
 /* ---------------------------------------------------------------- API */
@@ -1211,7 +1245,11 @@ void media_init(void)
 static bool post_raw(int op, int i, double t, void *p)
 {
     const cmd_t c = { .op = op, .i = i, .t = t, .src = p };
-    return xQueueSend(E.q, &c, 0) == pdTRUE;
+    const bool ok = E.q && xQueueSend(E.q, &c, 0) == pdTRUE;
+    if (ok) {
+        ensure_task();
+    }
+    return ok;
 }
 
 static void post(int op, int i, double t, asrc_t *src)

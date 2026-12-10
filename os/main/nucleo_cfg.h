@@ -45,8 +45,5 @@
  * Grafica) e la copertina si disegna bene anche dalla flash.
  */
 #include "esp_attr.h"
-#if NUCLEO_NET
-#define HOT_IRAM
-#else
+/* le funzioni del disegno nella IRAM: i 60 fps (nel firmware unico, con la radio, ci stanno ancora) */
 #define HOT_IRAM IRAM_ATTR
-#endif

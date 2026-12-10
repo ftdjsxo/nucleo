@@ -23,6 +23,7 @@
 #include "font.h"
 #include "gfx.h"
 #include "apps.h"
+#include "nk.h"
 #include "kbd.h"
 #include "lcd.h"
 #include "runloop.h"
@@ -342,7 +343,7 @@ done:
 
 /* ---------------------------------------------------------------- interfaccia */
 
-static struct {
+typedef struct {
     host_t hosts[MAX_HOSTS];
     int nhosts;
     bool loaded;
@@ -370,7 +371,40 @@ static struct {
     int xpress;                         /* tasto della riga in piu' sotto il dito */
     float xpress_t, xrep_t;
     bool xrepeating;
-} A;
+} termui_t;
+/* l'interfaccia del Terminale (elenco, scheda, tastiera): allocata all'apertura, liberata dopo la chiusura */
+static termui_t *TUI;
+#define A (*TUI)
+static bool TUI_open;
+
+static void TUI_free(void *ctx)
+{
+    (void) ctx;
+    if (!TUI_open && TUI) {
+        heap_caps_free(TUI);
+        TUI = NULL;
+    }
+}
+
+static bool TUI_alloc(void)
+{
+    TUI_open = true;
+    if (TUI) {
+        return true;
+    }
+    TUI = heap_caps_calloc(1, sizeof(termui_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!TUI) {
+        return false;
+    }
+    return true;
+}
+
+/* dopo l'animazione di chiusura (che disegna ancora): la RAM torna libera */
+static void TUI_release_later(void)
+{
+    TUI_open = false;
+    NFMainThread.dispatchAfter(900, TUI_free, NULL);
+}
 
 static void hosts_load(void)
 {
@@ -997,6 +1031,9 @@ static void term_frame(float now, float dt)
 
 static void term_open(void)
 {
+    if (!TUI_alloc()) {
+        return;
+    }
     if (!A.loaded) {
         hosts_load();
         A.loaded = true;
@@ -1018,6 +1055,7 @@ static void term_open(void)
 
 static void term_close(void)
 {
+    TUI_release_later();
     portENTER_CRITICAL(&S.lock);
     if (S.alive && S.st == N_SHELL && S.hib == H_NONE) {
         S.hib = H_REQ;                  /* il task parcheggia la sessione quando la finestra e' chiusa */

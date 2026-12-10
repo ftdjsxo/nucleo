@@ -45,13 +45,8 @@
 
 static const char *TAG = "par";
 
-#if NUCLEO_NET
-#define ZONE_POOL (12 * 1024)
-#define CODE_POOL (12 * 1024)
-#else
 #define ZONE_POOL (24 * 1024)
 #define CODE_POOL (24 * 1024)
-#endif
 #define PROCS 4
 #define APPS_DIR SD_ROOT "/apps"
 
@@ -1270,7 +1265,7 @@ void nk_link_remove(int i)
 /* le app incluse nel firmware sulla scheda, se mancano o sono diverse (prima della scansione) */
 void nk_install_bundled(void)
 {
-#if !NUCLEO_NET
+#if 1
     if (!nk_bundled_n || storage_state() != SD_READY) {
         return;
     }

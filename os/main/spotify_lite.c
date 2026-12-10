@@ -48,7 +48,7 @@ typedef struct {
     int cmd, arg;
 } cmd_t;
 
-static struct {
+typedef struct {
     QueueHandle_t q;
     portMUX_TYPE lock;
     spot_state_t st;
@@ -75,11 +75,71 @@ static struct {
     char pl_error[48];
     esp_http_client_handle_t api, acc;
     httpd_handle_t web;
-} P = { .lock = portMUX_INITIALIZER_UNLOCKED, .pl_pub = -1 };
+} spot_p_t;
+
+/*
+ * Tutto lo stato di Spotify sta in un blocco allocato con l'app (spot_open) e liberato quando il suo
+ * task finisce: con Spotify chiusa non tiene RAM (prima erano 10 KB fissi nel firmware). I token si
+ * rileggono dall'NVS alla prossima apertura.
+ */
+typedef struct {
+    spot_p_t p;
+    sjson_t json;                       /* lavoro dei parser: la pila del task serve alla stretta di mano TLS */
+    spot_state_t next;
+    spot_device_t dev[SPOT_DEVICES];
+    int ndev;
+    spot_device_t cur;
+    int cover_tries;
+    char cover_tried[160];              /* l'ultima copertina tentata: i tentativi si contano per lei */
+    char img_url[160], img_pending[160];
+    int img_best, img_w, img_idx;
+    char cover_url[160];                /* la copertina mostrata */
+} spot_mem_t;
+static spot_mem_t *M;
+#define P (M->p)
+#define s_json (M->json)
+#define s_next (M->next)
+#define s_dev (M->dev)
+#define s_ndev (M->ndev)
+#define s_cur (M->cur)
+#define s_cover_tries (M->cover_tries)
+#define s_cover_tried (M->cover_tried)
+#define s_img_url (M->img_url)
+#define s_img_pending (M->img_pending)
+#define s_img_best (M->img_best)
+#define s_img_w (M->img_w)
+#define s_img_idx (M->img_idx)
+#define s_cover_url (M->cover_url)
+
+static bool mem_ready(void)
+{
+    if (M) {
+        return true;
+    }
+    M = heap_caps_calloc(1, sizeof(spot_mem_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!M) {
+        return false;
+    }
+    portMUX_INITIALIZE(&P.lock);
+    P.pl_pub = -1;
+    s_img_idx = -1;
+    return true;
+}
+
+/* sul thread della UI, quando il task e' finito e l'app e' chiusa */
+static void mem_release(void *data)
+{
+    (void) data;
+    if (M && !P.open && !P.running) {
+        if (P.q) {
+            vQueueDelete(P.q);
+        }
+        heap_caps_free(M);
+        M = NULL;
+    }
+}
 
 /* lavoro dei parser: statico, la pila del task serve alla stretta di mano TLS */
-static sjson_t s_json;
-static spot_state_t s_next;
 
 /* ---------------------------------------------------------------- HTTP */
 
@@ -312,8 +372,6 @@ static void fetch_profile(void)
 
 /* ---------------------------------------------------------------- dispositivi */
 
-static spot_device_t s_dev[SPOT_DEVICES];
-static int s_ndev;
 
 /* campo di un dispositivo; vale per /me/player/devices e per il "device" di /me/player */
 static void device_field(spot_device_t *d, const char *key, const char *val, int type, bool *restricted)
@@ -382,15 +440,9 @@ static void poll_devices(void)
 
 /* ---------------------------------------------------------------- riproduzione */
 
-static spot_device_t s_cur;
-static char s_cover_url[160];             /* la copertina mostrata (piu' sotto) */
 static bool load_cover(const char *url);
-static int s_cover_tries;
-static char s_cover_tried[160];            /* l'ultima copertina tentata: i tentativi si contano per lei */
 
 /* copertina: l'immagine piu' piccola che sia almeno grande quanto quella sullo schermo */
-static char s_img_url[160], s_img_pending[160];
-static int s_img_best, s_img_w, s_img_idx = -1;
 
 static void image_candidate(void)
 {
@@ -545,7 +597,6 @@ static void poll_player(void)
  * chiede a pezzi e lo riduce gia' in decodifica: in RAM dati restano solo i suoi 3 KB di lavoro.
  */
 static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello */
-static char s_cover_url[160];
 
 typedef struct {
     esp_http_client_handle_t h;
@@ -1006,7 +1057,7 @@ bool spot_login_url(char *out, int n)
 {
     wifi_info_t w;
     wifi_info(&w);
-    if (w.state != WIFI_CONNECTED || !P.web) {
+    if (!M || w.state != WIFI_CONNECTED || !P.web) {
         if (n > 0) {
             out[0] = 0;
         }
@@ -1068,6 +1119,7 @@ static void spot_task(void *arg)
             }
             portEXIT_CRITICAL(&P.lock);
             if (quit) {
+                rl_main_async(mem_release, NULL, 0);    /* il blocco dello stato torna alla RAM */
                 vTaskDelete(NULL);
             }
             continue;
@@ -1126,6 +1178,9 @@ static void load_account(void)
 
 void spot_open(void)
 {
+    if (!mem_ready()) {
+        return;
+    }
     if (!P.q) {
         P.q = xQueueCreate(8, sizeof(cmd_t));
         load_account();
@@ -1151,6 +1206,9 @@ void spot_open(void)
 
 void spot_close(void)
 {
+    if (!M) {
+        return;
+    }
     P.open = false;
     if (P.wifi_held) {
         wifi_use(false);
@@ -1163,6 +1221,11 @@ void spot_close(void)
 
 void spot_state(spot_state_t *out)
 {
+    if (!M) {
+        memset(out, 0, sizeof(*out));
+        out->status = SPOT_LOGGED_OUT;
+        return;
+    }
     portENTER_CRITICAL(&P.lock);
     *out = P.st;
     portEXIT_CRITICAL(&P.lock);
@@ -1170,7 +1233,7 @@ void spot_state(spot_state_t *out)
 
 void spot_cmd(int cmd, int arg)
 {
-    if (P.q) {
+    if (M && P.q) {
         const cmd_t c = { cmd, arg };
         xQueueSend(P.q, &c, 0);
     }
@@ -1178,6 +1241,10 @@ void spot_cmd(int cmd, int arg)
 
 void spot_playlists(spot_playlists_t *out)
 {
+    if (!M) {
+        memset(out, 0, sizeof(*out));
+        return;
+    }
     portENTER_CRITICAL(&P.lock);
     out->list = P.pl_pub >= 0 ? P.pl[P.pl_pub] : NULL;
     out->n = P.pl_pub >= 0 ? P.pl_n[P.pl_pub] : 0;
@@ -1201,6 +1268,9 @@ void spot_want_thumbs(int lo, int hi)
 
 bool spot_login(const char *client_id, const char *refresh_token, const char *user, const char *product)
 {
+    if (!mem_ready()) {
+        return false;
+    }
     if (!client_id[0] || strlen(client_id) >= sizeof(P.client_id) || !refresh_token[0] ||
         strlen(refresh_token) >= sizeof(P.refresh)) {
         return false;
@@ -1227,6 +1297,9 @@ void spot_logout(void)
     cfg_put("sp_refresh", "");
     cfg_put("sp_user", "");
     cfg_put("sp_product", "");
+    if (!M) {
+        return;
+    }
     P.refresh[0] = P.access[0] = 0;
     P.user_id[0] = 0;
     portENTER_CRITICAL(&P.lock);
@@ -1237,6 +1310,17 @@ void spot_logout(void)
 
 void spot_account(char client_id[64], char user[48], char product[16], bool *logged_in)
 {
+    if (!M) {
+        /* app chiusa: dall'NVS, senza allocare lo stato */
+        char refresh[8];
+        cfg_get("sp_client", client_id, 64);
+        cfg_get("sp_user", user, 48);
+        cfg_get("sp_product", product, 16);
+        refresh[0] = 0;
+        cfg_get("sp_refresh", refresh, sizeof(refresh));
+        *logged_in = refresh[0] != 0;
+        return;
+    }
     if (!P.q) {
         load_account();
     }

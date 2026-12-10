@@ -1180,6 +1180,10 @@ static struct {
 
 static k_profile_t app_profile(int app)
 {
+#if NUCLEO_NET
+    (void) app;
+    return k_profile();                 /* firmware unico: tutte le app qui, il Wi-Fi e' un servizio */
+#endif
     /* Water vuole le superfici, Musica e File il lettore e la microSD, che il profilo Rete non ha;
        Spotify vuole la rete */
     if (app == APP_SPOTIFY || app == APP_TERMINAL) {

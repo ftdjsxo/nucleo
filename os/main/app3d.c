@@ -8,6 +8,7 @@
  * Trascinando si ruota (con inerzia), un lancio orizzontale cambia demo.
  */
 #include <math.h>
+#include "esp_heap_caps.h"
 #include <string.h>
 #include "fastmath.h"
 #include "motion.h"
@@ -15,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "lcd.h"
+#include "nk.h"
 
 #define W LCD_W
 #define H LCD_H
@@ -48,9 +50,28 @@ static struct {
 /* ---------------------------------------------------------------- geometria */
 
 #define NP 300
-static float s_shapes[3][NP][3];
-static uint16_t s_order[NP];
-static float s_depth[NP];
+/* Sfera geodetica: icosaedro suddiviso una volta (42 vertici, 80 facce) */
+#define GV_MAX 42
+#define GF_MAX 80
+/*
+ * La geometria (14 KB) esiste solo con l'app aperta: si costruisce all'apertura (~1 ms) e si libera
+ * alla chiusura. Fissa nel firmware toglieva 14 KB a tutte le altre app.
+ */
+typedef struct {
+    float shapes[3][NP][3];
+    uint16_t order[NP];
+    float depth[NP];
+    float gv[GV_MAX][3];
+    uint8_t gf[GF_MAX][3];
+    int16_t gadj[GF_MAX][3];            /* faccia vicina su ogni lato */
+} geo_t;
+static geo_t *G;
+#define s_shapes (G->shapes)
+#define s_order (G->order)
+#define s_depth (G->depth)
+#define s_gv (G->gv)
+#define s_gf (G->gf)
+#define s_gadj (G->gadj)
 
 static void build_shapes(void)
 {
@@ -91,12 +112,6 @@ static void build_shapes(void)
     }
 }
 
-/* Sfera geodetica: icosaedro suddiviso una volta (42 vertici, 80 facce) */
-#define GV_MAX 42
-#define GF_MAX 80
-static float s_gv[GV_MAX][3];
-static uint8_t s_gf[GF_MAX][3];
-static int16_t s_gadj[GF_MAX][3];     /* faccia vicina su ogni lato */
 static int s_nv, s_nf;
 
 static int geo_vertex(float x, float y, float z)
@@ -370,9 +385,11 @@ static void draw_waves(float ox, float oy)
 /* ---------------------------------------------------------------- app */
 
 static volatile bool s_built;
+static volatile bool s_building;
+static bool s_open;
 
 /* In background all'avvio: le forme e la sfera geodetica (con le adiacenze) */
-static void a3d_prepare(void)
+static void a3d_build(void)
 {
     build_shapes();
     build_geodesic();
@@ -396,10 +413,38 @@ static void a3d_prepare(void)
     s_built = true;
 }
 
+static void a3d_prepare(void)
+{
+}
+
+/* la geometria si costruisce su un lavoratore mentre la finestra si apre: nessun frame lungo */
+static void build_job(void *ctx)
+{
+    (void) ctx;
+    geo_t *g = heap_caps_malloc(sizeof(geo_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!g) {
+        return;
+    }
+    geo_t *prev = G;
+    G = g;
+    a3d_build();                        /* s_built alla fine */
+    (void) prev;
+}
+
+static void build_done(void *ctx)
+{
+    (void) ctx;
+    s_building = false;
+}
+
 static void a3d_open(void)
 {
-    while (!s_built) {
-        vTaskDelay(1);      /* solo se si apre l'app nei primi millisecondi dall'avvio */
+    s_open = true;
+    if (!G && !s_building) {
+        s_building = true;
+        if (!NFUtilityThread.dispatchThen(build_job, build_done, NULL)) {
+            s_building = false;
+        }
     }
     spring_init(&S.page, 0, 0.42f, 0.88f);
     S.target_page = 0;
@@ -414,13 +459,29 @@ static void a3d_open(void)
     S.nrip = 0;
 }
 
+static void free_geo(void *ctx)
+{
+    (void) ctx;
+    if (!s_open && G && !s_building) {
+        heap_caps_free(G);
+        G = NULL;
+        s_built = false;
+    }
+}
+
 static void a3d_close(void)
 {
+    /* la chiusura anima ancora la finestra per qualche frame: la geometria si libera dopo */
+    s_open = false;
+    NFMainThread.dispatchAfter(800, free_geo, NULL);
 }
 
 static void a3d_frame(float now, float dt)
 {
     S.now = now;
+    if (!G || !s_built) {
+        return;
+    }
     spring_step(&S.page, dt);
     spring_step(&S.pulse, dt);
     spring_step(&S.morph, dt);
@@ -441,6 +502,9 @@ static void a3d_frame(float now, float dt)
 
 static void a3d_draw(float ox, float oy)
 {
+    if (!G || !s_built) {
+        return;                         /* niente RAM per la geometria */
+    }
     const float pg = S.page.x;
     for (int p = 0; p < NPAGES; p++) {
         const float off = (p - pg) * W;

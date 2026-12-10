@@ -30,8 +30,8 @@
 #define LCD_SPI_HZ      80000000
 #define LCD_NAME        (LCD_W == 172 ? "JD9853  172X320" : "JD9853  240X320")
 #endif
-#if NUCLEO_NET && !defined(NUCLEO_STRIP32)
-/* profilo Rete (kernel.h): strisce piu' basse, 15 KB in meno per la radio e il TLS (stessa pipeline) */
+#if defined(NUCLEO_STRIP24)
+/* strisce piu' basse: 8 KB in meno (prova) */
 #define LCD_STRIP_ROWS  24
 #else
 #define LCD_STRIP_ROWS  32

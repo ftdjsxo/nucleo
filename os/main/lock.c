@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "esp_random.h"
 #include "mbedtls/sha256.h"
 #include "fastmath.h"
@@ -45,9 +46,6 @@ static struct {
     int state;
     float now;
     /* nuvola */
-    float pts[NP][3];
-    uint16_t order[NP];
-    float depth[NP];
     float ry, rx, spin;             /* rotazione, velocita' del giro dato con il dito */
     float ot;                       /* orologio della nuvola: si ferma con lo standby, l'ora vera no */
     spring_t motion;                /* 1 la nuvola si muove, 0 ferma (standby) */
@@ -173,17 +171,43 @@ static void clear_entry(void)
     L.entry[0] = 0;
 }
 
+/*
+ * La nuvola (5 KB di punti) esiste solo mentre la schermata di blocco si vede: si costruisce quando
+ * serve (~0,3 ms) e si libera allo sblocco. Fissa nel firmware toglieva 5 KB alle app.
+ */
+typedef struct {
+    float pts[NP][3];
+    uint16_t order[NP];
+    float depth[NP];
+} orb_t;
+static orb_t *ORB;
+
+static bool orb_ready(void)
+{
+    if (ORB) {
+        return true;
+    }
+    ORB = heap_caps_malloc(sizeof(orb_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!ORB) {
+        return false;
+    }
+    const float ga = 2.39996323f;
+    for (int i = 0; i < NP; i++) {
+        const float y = 1 - 2 * (i + 0.5f) / NP, r = fsqrt(1 - y * y), th = ga * i;
+        ORB->pts[i][0] = fcos(th) * r;
+        ORB->pts[i][1] = y;
+        ORB->pts[i][2] = fsin(th) * r;
+        ORB->order[i] = (uint16_t) i;
+        ORB->depth[i] = 0;
+    }
+    return true;
+}
+
 void lock_init(void)
 {
     /* sfera di Fibonacci: punti distribuiti in modo uniforme */
     const float ga = 2.39996323f;
-    for (int i = 0; i < NP; i++) {
-        const float y = 1 - 2 * (i + 0.5f) / NP, r = fsqrt(1 - y * y), th = ga * i;
-        L.pts[i][0] = fcos(th) * r;
-        L.pts[i][1] = y;
-        L.pts[i][2] = fsin(th) * r;
-        L.order[i] = (uint16_t) i;
-    }
+    (void) ga;
     cfg_get("pin_hash", L.hash, sizeof(L.hash));
     cfg_get("pin_salt", L.salt, sizeof(L.salt));
     L.has_pin = strlen(L.hash) == 64 && L.salt[0];
@@ -341,6 +365,10 @@ void lock_frame(float now, float dt)
 {
     L.now = now;
     if (L.state == L_UNLOCKED) {
+        if (ORB) {
+            heap_caps_free(ORB);        /* sbloccato: la nuvola torna RAM */
+            ORB = NULL;
+        }
         return;
     }
     /* la nuvola gira piano; il giro dato con il dito rallenta come una trottola. Tutto col suo
@@ -380,6 +408,9 @@ void lock_frame(float now, float dt)
 /* la nuvola: centro, raggio in pixel, quanto e' grande rispetto alla schermata bloccata */
 static void draw_cloud(float cx, float cy, float rad, float alpha)
 {
+    if (!orb_ready()) {
+        return;                         /* niente RAM per la nuvola: l'orologio basta */
+    }
     const float cxr = fcos(L.rx), sxr = fsin(L.rx), cyr = fcos(L.ry), syr = fsin(L.ry);
     const float ex = L.explode.x, burst = 1 + 5.5f * ex * ex;
     const float pulse = L.pulse.x;
@@ -390,7 +421,7 @@ static void draw_cloud(float cx, float cy, float rad, float alpha)
     float sx[NP], sy[NP];
     uint8_t band[NP];
     for (int i = 0; i < NP; i++) {
-        const float *p = L.pts[i];
+        const float *p = ORB->pts[i];
         /* respiro: un'onda che scorre lungo l'asse, piu' il battito delle cifre */
         const float r = (1 + 0.055f * fsin(t * 2.1f + p[1] * 4.0f) + 0.16f * pulse) * burst;
         const float x = p[0] * r, y = p[1] * r, z = p[2] * r;
@@ -400,26 +431,26 @@ static void draw_cloud(float cx, float cy, float rad, float alpha)
         const float s = FOCAL / (CAM - z2 * 0.85f) * (rad / 73.5f);
         sx[i] = cx + x1 * s;
         sy[i] = cy - y2 * s;
-        L.depth[i] = z2;
+        ORB->depth[i] = z2;
         band[i] = p[1] > -0.08f && p[1] < 0.08f;
     }
     /* dal lontano al vicino: l'ordine del frame prima e' quasi giusto (insertion sort) */
     for (int i = 1; i < NP; i++) {
-        const uint16_t v = L.order[i];
+        const uint16_t v = ORB->order[i];
         int j = i - 1;
-        while (j >= 0 && L.depth[L.order[j]] > L.depth[v]) {
-            L.order[j + 1] = L.order[j];
+        while (j >= 0 && ORB->depth[ORB->order[j]] > ORB->depth[v]) {
+            ORB->order[j + 1] = ORB->order[j];
             j--;
         }
-        L.order[j + 1] = v;
+        ORB->order[j + 1] = v;
     }
     const float fade = alpha * (1 - ex);
     if (fade < 0.01f) {
         return;
     }
     for (int n = 0; n < NP; n++) {
-        const int i = L.order[n];
-        const float near = clampf((L.depth[i] / (burst > 1 ? burst : 1) + 1.0f) * 0.5f, 0, 1);
+        const int i = ORB->order[n];
+        const float near = clampf((ORB->depth[i] / (burst > 1 ? burst : 1) + 1.0f) * 0.5f, 0, 1);
         uint16_t col = band[i] ? acc : gfx_mix(C_TEXT3, C_TEXT, 0.2f + 0.8f * near);
         if (pulse > 0.02f && !band[i]) {
             col = gfx_mix(col, acc, clampf(pulse * 2.2f, 0, 0.7f));

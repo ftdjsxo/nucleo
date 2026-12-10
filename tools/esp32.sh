@@ -94,9 +94,7 @@ EOF
     ;;
 build)
     . tools/idfenv.sh >/dev/null
-    # i due profili (kernel.h): Grafica nella prima partizione, Rete (-D NUCLEO_NET=1) nella seconda
-    # shellcheck disable=SC2046
-    idf.py $(cfg_board os/build-esp32-board) build
+    # un firmware solo: grafica, musica, File, app .par e la rete come servizio del sistema
     # shellcheck disable=SC2046
     idf.py $(cfg_board_net os/build-esp32-board-net) build
     ;;
@@ -104,9 +102,9 @@ flash)
     p=$(port_arg "${1:-}")
     "$0" build > /dev/null || { echo "build fallita: tools/esp32.sh build" >&2; exit 1; }
     . tools/idfenv.sh >/dev/null
-    # bootloader, tabella, otadata e Grafica come idf.py flash, piu' Rete nella sua partizione
-    ( cd os/build-esp32-board && python -m esptool --chip esp32 -p "$p" -b "$baud" --before default_reset \
-        --after hard_reset write_flash @flash_args "$NET_OFFSET" ../build-esp32-board-net/nucleo.bin )
+    # bootloader, tabella, otadata (si riparte dalla prima partizione) e il firmware, come idf.py flash
+    ( cd os/build-esp32-board-net && python -m esptool --chip esp32 -p "$p" -b "$baud" --before default_reset \
+        --after hard_reset write_flash @flash_args )
     ;;
 log)
     p=$(port_arg "${1:-}")
@@ -119,7 +117,7 @@ bench)
     . tools/idfenv.sh >/dev/null
     mkdir -p run
     # shellcheck disable=SC2046
-    idf.py $(cfg_board os/build-esp32-board-bench -D NUCLEO_AUTOPILOT=1) -p "$p" -b 460800 flash
+    idf.py $(cfg_board_net os/build-esp32-board-net-bench -D NUCLEO_AUTOPILOT=1) -p "$p" -b 460800 flash
     console "$p" 150 run/esp32-bench.txt | grep --line-buffered -E "memoria:|lcd:|pilota: (risultati|fine)|^.{0,40}pilota: [^s]" || true
     echo "Log completo in run/esp32-bench.txt"
     ;;
@@ -132,20 +130,17 @@ restore)
 emu)
     # il firmware per ESP32 cosi' com'e', nella macchina esp32-ili9341 (ESP32 + ILI9341 + XPT2046 + microSD)
     . tools/idfenv.sh >/dev/null
-    b=os/build-esp32
+    b=os/build-esp32-net
     if [ "${1:-}" != "--bench" ]; then
         # shellcheck disable=SC2046
-        idf.py $(cfg "$b") build > /dev/null || { echo "build fallita: idf.py -B $b build" >&2; exit 1; }
-        # shellcheck disable=SC2046
-        idf.py $(cfg_net "$b-net") build > /dev/null ||
-            { echo "build fallita: idf.py -B $b-net build" >&2; exit 1; }
-        exec ./esp32s3-lcd147 -b esp32 --extra "$NET_OFFSET" "$b-net/nucleo.bin" "$@" "$b"
+        idf.py $(cfg_net "$b") build > /dev/null || { echo "build fallita: idf.py -B $b build" >&2; exit 1; }
+        exec ./esp32s3-lcd147 -b esp32 "$@" "$b"
     fi
     # --bench: il copione a tempo esatto a 240 MHz; a "pilota: fine" chiude e stampa la tabella
     shift
-    b=os/build-esp32-bench
+    b=os/build-esp32-net-bench
     # shellcheck disable=SC2046
-    idf.py $(cfg "$b" -D NUCLEO_AUTOPILOT=1) build > /dev/null || { echo "build fallita: idf.py -B $b build" >&2; exit 1; }
+    idf.py $(cfg_net "$b" -D NUCLEO_AUTOPILOT=1) build > /dev/null || { echo "build fallita: idf.py -B $b build" >&2; exit 1; }
     S=state/qmp-esp32-ili9341-bench.sock
     log=run/esp32-emu-bench.txt
     ./tools/tmo 1200 ./esp32s3-lcd147 -b esp32 --cpu-mhz 240 --bench --instance bench --fresh "$@" "$b" \

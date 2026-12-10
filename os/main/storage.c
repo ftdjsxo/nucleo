@@ -209,7 +209,7 @@ static void post(sd_event_t ev)
 
 static char s_drv[3] = "0:";            /* il volume per le funzioni di FatFs (storage_drive) */
 
-#if NUCLEO_NET && NUCLEO_BOARD_ILI9341
+#if defined(NUCLEO_SD_BARE) && NUCLEO_BOARD_ILI9341
 #include "diskio_impl.h"
 #include "diskio_sdmmc.h"
 #include "ff.h"
@@ -292,11 +292,7 @@ static esp_err_t mount(void)
         .format_if_mount_failed = false,
         /* ogni file aperto insieme costa ~560 byte fissi: in Grafica il brano, la lettura della libreria,
            lo swap e un'app .par; in Rete lo swap e un'app */
-#if NUCLEO_NET
-        .max_files = 2,
-#else
         .max_files = 4,
-#endif
         .allocation_unit_size = 16 * 1024,
     };
 #if NUCLEO_BOARD_ILI9341
@@ -319,7 +315,7 @@ static esp_err_t mount(void)
         sdspi_device_config_t slot = SDSPI_DEVICE_CONFIG_DEFAULT();
         slot.gpio_cs = CONFIG_NUCLEO_PIN_SD_CS;
         slot.host_id = host.slot;
-#if NUCLEO_NET
+#if defined(NUCLEO_SD_BARE)
         (void) mc;
         err = mount_bare(&host, &slot, &s_card);
 #else
@@ -444,7 +440,7 @@ static bool try_mount(bool boot)
 static void unmount(void)
 {
     if (s_card) {
-#if NUCLEO_NET && NUCLEO_BOARD_ILI9341
+#if defined(NUCLEO_SD_BARE) && NUCLEO_BOARD_ILI9341
         unmount_bare();
 #else
         esp_vfs_fat_sdcard_unmount(SD_ROOT, s_card);

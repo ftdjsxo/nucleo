@@ -595,6 +595,11 @@ static void update_rssi(void)
     portEXIT_CRITICAL(&N.lock);
 }
 
+/* il gestore della rete vive solo con la radio accesa o con richieste in coda: spento, la sua pila
+   (4 KB) torna alla RAM; la prima richiesta lo ricrea (post) */
+static volatile bool s_net_on;
+static portMUX_TYPE s_net_lock = portMUX_INITIALIZER_UNLOCKED;
+
 static void net_task(void *arg)
 {
     (void) arg;
@@ -603,6 +608,16 @@ static void net_task(void *arg)
         if (xQueueReceive(N.q, &o, pdMS_TO_TICKS(3000)) != pdTRUE) {
             if (N.info.state == WIFI_CONNECTED) {
                 update_rssi();
+            }
+            bool quit = false;
+            portENTER_CRITICAL(&s_net_lock);
+            if (!k_running(&s_radio) && uxQueueMessagesWaiting(N.q) == 0) {
+                s_net_on = false;
+                quit = true;
+            }
+            portEXIT_CRITICAL(&s_net_lock);
+            if (quit) {
+                vTaskDelete(NULL);
             }
             continue;
         }
@@ -651,8 +666,17 @@ static void net_task(void *arg)
 
 static void post(const op_t *o)
 {
-    if (N.q) {
-        xQueueSend(N.q, o, 0);
+    if (N.q && xQueueSend(N.q, o, 0) == pdTRUE) {
+        bool start = false;
+        portENTER_CRITICAL(&s_net_lock);
+        if (!s_net_on) {
+            s_net_on = true;
+            start = true;
+        }
+        portEXIT_CRITICAL(&s_net_lock);
+        if (start && xTaskCreatePinnedToCore(net_task, "net", 4096, NULL, RL_PRIO_UTILITY, NULL, 0) != pdPASS) {
+            s_net_on = false;
+        }
     }
 }
 
@@ -742,5 +766,6 @@ void wifi_init(void)
     cfg_get("wifi_ssid", ssid, sizeof(ssid));
     set_ssid(ssid);
     N.info.state = WIFI_OFF;
+    s_net_on = true;
     xTaskCreatePinnedToCore(net_task, "net", 4096, NULL, RL_PRIO_UTILITY, NULL, 0);
 }

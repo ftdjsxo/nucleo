@@ -9,10 +9,12 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include "esp_heap_caps.h"
 #include "motion.h"
 #include "font.h"
 #include "gfx.h"
 #include "apps.h"
+#include "nk.h"
 #include "lcd.h"
 #include "picker.h"
 #include "clock.h"
@@ -30,7 +32,7 @@ enum { WD_DAY, WD_MON, WD_YEAR, WD_HOUR, WD_MIN, WD_N };
 static const char *MONTH_NAMES[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
                                        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
 
-static struct {
+typedef struct {
     wheel_t wh[WD_N];
     int active;
     bool grabbed;
@@ -38,7 +40,40 @@ static struct {
     float back_w;
     bool pressing;
     bool ready;
-} D;
+} dtpage_t;
+/* le rotelle della data e dell'ora: solo con la pagina aperta */
+static dtpage_t *DTP;
+#define D (*DTP)
+static bool DTP_open;
+
+static void DTP_free(void *ctx)
+{
+    (void) ctx;
+    if (!DTP_open && DTP) {
+        heap_caps_free(DTP);
+        DTP = NULL;
+    }
+}
+
+static bool DTP_alloc(void)
+{
+    DTP_open = true;
+    if (DTP) {
+        return true;
+    }
+    DTP = heap_caps_calloc(1, sizeof(dtpage_t), MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!DTP) {
+        return false;
+    }
+    return true;
+}
+
+/* dopo l'animazione di chiusura (che disegna ancora): la RAM torna libera */
+static void DTP_release_later(void)
+{
+    DTP_open = false;
+    NFMainThread.dispatchAfter(900, DTP_free, NULL);
+}
 
 static int days_in(int year, int month)
 {
@@ -97,6 +132,9 @@ static void column(int k, float x, float w, int align, float pad, int n, bool lo
 
 void dtpage_enter(void)
 {
+    if (!DTP_alloc()) {
+        return;
+    }
     struct tm t;
     clock_now(&t);
     /* dal bordo sinistro si torna indietro: le rotelle cominciano piu' in la' */
@@ -114,7 +152,10 @@ void dtpage_enter(void)
 
 void dtpage_leave(void)
 {
-    D.active = -1;
+    if (DTP) {
+        D.active = -1;
+    }
+    DTP_release_later();
 }
 
 static bool any_moving(void)
@@ -129,6 +170,9 @@ static bool any_moving(void)
 
 void dtpage_frame(float now, float dt)
 {
+    if (!DTP) {
+        return;
+    }
     (void) now;
     if (!D.ready) {
         return;
@@ -160,6 +204,9 @@ void dtpage_frame(float now, float dt)
 
 void dtpage_draw(float ox, float oy)
 {
+    if (!DTP) {
+        return;
+    }
     if (!D.ready) {
         return;
     }
@@ -183,6 +230,9 @@ void dtpage_draw(float ox, float oy)
 
 int dtpage_touch(int phase, float x, float y, float vy)
 {
+    if (!DTP) {
+        return 1;
+    }
     const bool on_back = y > 24 && y < 30 + 28 + 8 && x < M + D.back_w + 10;
     if (phase == 0) {
         D.pressing = on_back;
