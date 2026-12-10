@@ -116,11 +116,209 @@ static void set_ssid(const char *ssid)
     portEXIT_CRITICAL(&N.lock);
 }
 
+/* ---------------------------------------------------------------- reti salvate */
+
+/*
+ * Il portachiavi del Wi-Fi: fino a KC_MAX reti nella flash (impostazioni "nucleo"), ognuna con nome
+ * ("wn<i>"), password ("wp<i>") e chiave WPA gia' calcolata ("wk<i>", il calcolo costa mezzo secondo).
+ * In RAM solo i nomi; la password si legge quando ci si collega. "wifi_order" tiene gli indici dalla rete
+ * usata per ultima: quando sono piene se ne va la meno usata. La rete di prima (wifi_ssid/wifi_pass)
+ * entra da sola alla prima accensione.
+ */
+#define KC_MAX 8
+static char s_kc[KC_MAX][33];
+static char s_kc_order[KC_MAX + 1];
+static int s_kc_cur = -1;               /* la rete scelta adesso */
+static uint16_t s_kc_tried;             /* reti gia' provate in questo giro (bit) */
+static bool s_kc_loaded;
+
+static void kc_key(char out[8], char what, int i)
+{
+    out[0] = 'w';
+    out[1] = what;
+    out[2] = (char) ('0' + (i & 7));
+    out[3] = 0;
+}
+
+static void kc_put(char what, int i, const char *v)
+{
+    char k[8];
+    kc_key(k, what, i);
+    cfg_put(k, v);
+}
+
+static void kc_touch(int slot)
+{
+    char o[KC_MAX + 1];
+    int n = 0;
+    o[n++] = (char) ('0' + slot);
+    for (const char *c = s_kc_order; *c && n < KC_MAX; c++) {
+        if (*c != '0' + slot) {
+            o[n++] = *c;
+        }
+    }
+    o[n] = 0;
+    if (strcmp(o, s_kc_order)) {
+        memcpy(s_kc_order, o, sizeof(o));
+        cfg_put("wifi_order", s_kc_order);      /* solo quando cambia: la flash ferma la UI */
+    }
+}
+
+static int kc_find(const char *ssid)
+{
+    for (int i = 0; ssid && ssid[0] && i < KC_MAX; i++) {
+        if (!strcmp(s_kc[i], ssid)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int kc_count(void)
+{
+    int n = 0;
+    for (int i = 0; i < KC_MAX; i++) {
+        n += s_kc[i][0] != 0;
+    }
+    return n;
+}
+
+static void kc_load(void)
+{
+    if (s_kc_loaded) {
+        return;
+    }
+    s_kc_loaded = true;
+    for (int i = 0; i < KC_MAX; i++) {
+        char k[8];
+        kc_key(k, 'n', i);
+        s_kc[i][0] = 0;
+        cfg_get(k, s_kc[i], sizeof(s_kc[i]));
+    }
+    s_kc_order[0] = 0;
+    cfg_get("wifi_order", s_kc_order, sizeof(s_kc_order));
+    /* la rete di prima del portachiavi */
+    char ssid[33] = "";
+    cfg_get("wifi_ssid", ssid, sizeof(ssid));
+    if (!kc_count() && ssid[0]) {
+        char pass[65] = "", psk[65] = "";
+        cfg_get("wifi_pass", pass, sizeof(pass));
+        cfg_get("wifi_psk", psk, sizeof(psk));
+        snprintf(s_kc[0], sizeof(s_kc[0]), "%s", ssid);
+        kc_put('n', 0, ssid);
+        kc_put('p', 0, pass);
+        kc_put('k', 0, psk);
+        cfg_put("wifi_pass", "");
+        cfg_put("wifi_psk", "");
+        memset(pass, 0, sizeof(pass));
+        kc_touch(0);
+        ESP_LOGI(TAG, "la rete salvata e' passata nel portachiavi");
+    }
+    /* l'ordine conosce solo reti che ci sono */
+    char o[KC_MAX + 1];
+    int n = 0;
+    for (const char *c = s_kc_order; *c && n < KC_MAX; c++) {
+        const int i = *c - '0';
+        if (i >= 0 && i < KC_MAX && s_kc[i][0] && !memchr(o, *c, n)) {
+            o[n++] = *c;
+        }
+    }
+    for (int i = 0; i < KC_MAX && n < KC_MAX; i++) {
+        if (s_kc[i][0] && !memchr(o, '0' + i, n)) {
+            o[n++] = (char) ('0' + i);
+        }
+    }
+    o[n] = 0;
+    memcpy(s_kc_order, o, sizeof(o));
+}
+
+/* nuova (o la stessa con una password nuova): il posto libero, o quello della meno usata */
+static int kc_add(const char *ssid, const char *pass)
+{
+    int slot = kc_find(ssid);
+    for (int i = 0; slot < 0 && i < KC_MAX; i++) {
+        if (!s_kc[i][0]) {
+            slot = i;
+        }
+    }
+    if (slot < 0) {
+        const size_t n = strlen(s_kc_order);
+        slot = n ? s_kc_order[n - 1] - '0' : KC_MAX - 1;
+    }
+    snprintf(s_kc[slot], sizeof(s_kc[slot]), "%s", ssid);
+    kc_put('n', slot, ssid);
+    kc_put('p', slot, pass ? pass : "");
+    kc_put('k', slot, "");                      /* la chiave si ricalcola */
+    kc_touch(slot);
+    return slot;
+}
+
+static void kc_remove(int slot)
+{
+    if (slot < 0 || slot >= KC_MAX) {
+        return;
+    }
+    s_kc[slot][0] = 0;
+    kc_put('n', slot, "");
+    kc_put('p', slot, "");
+    kc_put('k', slot, "");
+    char o[KC_MAX + 1];
+    int n = 0;
+    for (const char *c = s_kc_order; *c; c++) {
+        if (*c != '0' + slot) {
+            o[n++] = *c;
+        }
+    }
+    o[n] = 0;
+    memcpy(s_kc_order, o, sizeof(o));
+    cfg_put("wifi_order", s_kc_order);
+}
+
+#if !CONFIG_NUCLEO_NET_EMULATOR
+static bool s_no_psk;
+#endif
+
+/* la rete del posto slot diventa quella da raggiungere (password dalla flash) */
+static bool kc_select(int slot)
+{
+    if (slot < 0 || slot >= KC_MAX || !s_kc[slot][0]) {
+        return false;
+    }
+    char k[8];
+    kc_key(k, 'p', slot);
+    N.pass[0] = 0;
+    cfg_get(k, N.pass, sizeof(N.pass));
+    set_ssid(s_kc[slot]);
+    s_kc_cur = slot;
+#if !CONFIG_NUCLEO_NET_EMULATOR
+    s_no_psk = false;
+#endif
+    N.want = true;
+    return true;
+}
+
+/* la prossima rete salvata da provare fra quelle trovate dall'ultima ricerca (gia' in ordine di segnale) */
+static int kc_next_visible(void)
+{
+    for (int i = 0; i < N.info.nap; i++) {
+        const int slot = kc_find(N.info.ap[i].ssid);
+        if (slot >= 0 && !(s_kc_tried & (1u << slot))) {
+            return slot;
+        }
+    }
+    return -1;
+}
+
+bool wifi_saved(const char *ssid)
+{
+    return kc_find(ssid) >= 0;
+}
+
 /* ---------------------------------------------------------------- eventi */
 
 #if !CONFIG_NUCLEO_NET_EMULATOR
 static char s_psk[65];              /* la chiave WPA2 gia' calcolata (vedi psk_prepare) */
-static bool s_no_psk;               /* la rete l'ha rifiutata: si usa la password */
+static bool s_choosing;             /* piu' reti salvate: si cerca prima, poi si sceglie la migliore */
 static void set_config(void);
 #endif
 
@@ -137,6 +335,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         N.info.ver++;
         portEXIT_CRITICAL(&N.lock);
         N.retries = 0;
+        s_kc_tried = 0;
+        if (s_kc_cur >= 0) {
+            kc_touch(s_kc_cur);
+            cfg_put("wifi_ssid", s_kc[s_kc_cur]);
+        }
         ESP_LOGI(TAG, "collegato, indirizzo %s", N.info.ip);
         return;
     }
@@ -145,7 +348,11 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         return;
     }
     if (id == WIFI_EVENT_STA_START && N.want) {
-        esp_wifi_connect();
+        if (kc_count() > 1 && esp_wifi_scan_start(NULL, false) == ESP_OK) {
+            s_choosing = true;          /* il collegamento parte a ricerca finita, verso la rete migliore */
+        } else {
+            esp_wifi_connect();
+        }
     } else if (id == WIFI_EVENT_STA_DISCONNECTED) {
         const wifi_event_sta_disconnected_t *d = data;
         if (N.standby) {
@@ -170,6 +377,17 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                                  d->reason == WIFI_REASON_HANDSHAKE_TIMEOUT || d->reason == WIFI_REASON_MIC_FAILURE)
                                 ? "WRONG PASSWORD" : "CAN'T CONNECT";
             ESP_LOGW(TAG, "collegamento non riuscito (motivo %d)", d->reason);
+            if (s_kc_cur >= 0) {
+                s_kc_tried |= 1u << s_kc_cur;
+            }
+            const int next = kc_next_visible();
+            if (next >= 0 && kc_select(next)) {
+                ESP_LOGI(TAG, "si prova un'altra rete salvata");
+                set_config();
+                publish(WIFI_CONNECTING, NULL);
+                esp_wifi_connect();
+                return;
+            }
             N.want = false;
             publish(WIFI_FAILED, why);
         }
@@ -197,6 +415,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 snprintf(ap[k].ssid, sizeof(ap[k].ssid), "%s", s);
                 ap[k].rssi = r[i].rssi;
                 ap[k].secure = r[i].authmode != WIFI_AUTH_OPEN;
+                ap[k].saved = kc_find(s) >= 0;
                 k++;
             }
         } else {
@@ -209,6 +428,23 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         N.info.scanning = false;
         N.info.ver++;
         portEXIT_CRITICAL(&N.lock);
+        if (s_choosing) {
+            /* la rete salvata con il segnale migliore (la lista e' gia' in ordine); nessuna in vista: l'ultima
+               usata (magari e' nascosta) */
+            s_choosing = false;
+            int slot = -1;
+            for (int i = 0; i < k && slot < 0; i++) {
+                slot = kc_find(ap[i].ssid);
+            }
+            if (slot >= 0 && slot != s_kc_cur) {
+                kc_select(slot);
+                set_config();
+                ESP_LOGI(TAG, "fra le reti salvate si sceglie quella con il segnale migliore");
+            }
+            if (N.want) {
+                esp_wifi_connect();
+            }
+        }
     }
 #endif
 }
@@ -481,8 +717,9 @@ static void psk_prepare(void)
     if (pl < 8 || pl > 63 || s_no_psk) {
         return;                     /* rete aperta, PSK gia' esadecimale o rifiutata */
     }
-    char saved[65] = "";
-    cfg_get("wifi_psk", saved, sizeof(saved));
+    char saved[65] = "", key[8];
+    kc_key(key, 'k', s_kc_cur >= 0 ? s_kc_cur : 0);
+    cfg_get(key, saved, sizeof(saved));
     if (strlen(saved) == 64) {
         memcpy(s_psk, saved, sizeof(s_psk));
         return;
@@ -494,7 +731,9 @@ static void psk_prepare(void)
         snprintf(s_psk + 2 * i, 3, "%02x", k[i]);
     }
     memset(k, 0, sizeof(k));
-    cfg_put("wifi_psk", s_psk);
+    if (s_kc_cur >= 0) {
+        cfg_put(key, s_psk);
+    }
     ESP_LOGI(TAG, "chiave della rete calcolata in %lld ms e salvata", (long long) (esp_timer_get_time() - t0) / 1000);
 }
 
@@ -572,17 +811,21 @@ void wifi_standby(bool sleep)
 
 static void load_saved(void)
 {
-    char ssid[33] = "";
-    cfg_get("wifi_ssid", ssid, sizeof(ssid));
-    cfg_get("wifi_pass", N.pass, sizeof(N.pass));
+    kc_load();
+    s_kc_tried = 0;
+    /* l'ultima usata; con piu' reti la ricerca all'avvio puo' sceglierne una con un segnale migliore */
+    if (!(s_kc_order[0] && kc_select(s_kc_order[0] - '0'))) {
+        N.want = false;
+        N.pass[0] = 0;
+        s_kc_cur = -1;
 #if CONFIG_NUCLEO_NET_EMULATOR
-    /* nell'emulatore la LAN di QEMU c'e' sempre, come una rete di casa gia' nota */
-    if (!ssid[0]) {
-        snprintf(ssid, sizeof(ssid), EMU_SSID);
-    }
+        /* nell'emulatore la LAN di QEMU c'e' sempre, come una rete di casa gia' nota */
+        set_ssid(EMU_SSID);
+        N.want = true;
+#else
+        set_ssid("");
 #endif
-    set_ssid(ssid);
-    N.want = ssid[0] != 0;
+    }
 }
 
 static bool radio_wanted(void)
@@ -684,25 +927,24 @@ static void net_task(void *arg)
                 radio_scan();
             }
             break;
-        case OP_JOIN:
-            /* si salva prima: anche se il collegamento cade, al prossimo avvio si riprova */
-            cfg_put("wifi_ssid", o.ssid);
-            cfg_put("wifi_pass", o.pass);
-            cfg_put("wifi_psk", "");            /* la chiave si ricalcola per la rete nuova */
-#if !CONFIG_NUCLEO_NET_EMULATOR
-            s_no_psk = false;
-#endif
-            set_ssid(o.ssid);
-            snprintf(N.pass, sizeof(N.pass), "%s", o.pass);
-            N.want = true;
+        case OP_JOIN: {
+            /* nel portachiavi prima: anche se il collegamento cade, al prossimo avvio si riprova. o.on: una
+               rete gia' salvata, con la sua password */
+            kc_load();
+            const int slot = o.on && kc_find(o.ssid) >= 0 ? kc_find(o.ssid) : kc_add(o.ssid, o.pass);
+            kc_touch(slot);
+            kc_select(slot);
+            s_kc_tried = 0;
             if (k_running(&s_radio)) {
                 radio_connect();
             }
             break;
-        case OP_FORGET:
-            cfg_put("wifi_ssid", "");
-            cfg_put("wifi_pass", "");
-            cfg_put("wifi_psk", "");
+        }
+        case OP_FORGET: {
+            /* via dal portachiavi la rete di adesso; se ce ne sono altre si passa alla piu' usata */
+            kc_load();
+            kc_remove(s_kc_cur >= 0 ? s_kc_cur : kc_find(N.info.ssid));
+            s_kc_cur = -1;
             N.pass[0] = 0;
             N.want = false;
             set_ssid("");
@@ -711,8 +953,15 @@ static void net_task(void *arg)
                 esp_wifi_disconnect();
             }
 #endif
+            if (s_kc_order[0] && kc_select(s_kc_order[0] - '0')) {
+                if (k_running(&s_radio)) {
+                    radio_connect();
+                }
+                break;
+            }
             publish(k_running(&s_radio) ? WIFI_IDLE : WIFI_OFF, "");
             break;
+        }
         }
         memset(&o, 0, sizeof(o));   /* la password non resta in giro sullo stack */
     }
@@ -768,7 +1017,7 @@ void wifi_scan(void)
 
 void wifi_join(const char *ssid, const char *pass)
 {
-    op_t o = { .op = OP_JOIN };
+    op_t o = { .op = OP_JOIN, .on = pass == NULL };     /* NULL: la password del portachiavi */
     snprintf(o.ssid, sizeof(o.ssid), "%s", ssid);
     snprintf(o.pass, sizeof(o.pass), "%s", pass ? pass : "");
     post(&o);
@@ -808,9 +1057,9 @@ static void wifi_set_from_build(void)
         return;
     }
     memcpy(pass, p, pl);
+    kc_load();
+    kc_add(ssid, pass);                         /* nel portachiavi, come dalla pagina Wi-Fi */
     cfg_put("wifi_ssid", ssid);
-    cfg_put("wifi_pass", pass);
-    cfg_put("wifi_psk", "");
     memset(pass, 0, sizeof(pass));
     ESP_LOGI(TAG, "rete della build salvata (nome di %u caratteri, password di %u)", (unsigned) strlen(ssid),
              (unsigned) pl);

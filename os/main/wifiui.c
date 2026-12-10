@@ -160,8 +160,12 @@ static void draw_list(float ox, float oy)
         gfx_rect(ox + M, y, W - 2 * M, ROW_H - 4, 10, i == Y.row ? C_TILE2 : C_TILE, 1);
         char name[33];
         snprintf(name, sizeof(name), "%s", a->ssid);
-        ui_fit(name, sizeof(name), &font_body, 0, W - 2 * M - 64);
+        ui_fit(name, sizeof(name), &font_body, 0, W - 2 * M - (a->saved ? 104 : 64));
         gfx_text(ox + M + 12, y + 20, &font_body, name, cur ? acc : C_TEXT, 1, ALIGN_LEFT, 0);
+        if (a->saved) {
+            /* nel portachiavi: un tocco e ci si collega, senza password */
+            gfx_text(ox + W - M - 56, y + 20, &font_label, "SAVED", C_TEXT2, 1, ALIGN_RIGHT, 0.6f);
+        }
         if (a->secure) {
             draw_lock(ox + W - M - 46, y + 20, C_TEXT2);
         }
@@ -217,6 +221,10 @@ void syncui_draw(float ox, float oy)
 static void choose(int i)
 {
     const wifi_ap_t *a = &Y.info.ap[i];
+    if (a->saved) {
+        wifi_join(a->ssid, NULL);   /* gia' nel portachiavi: la sua password */
+        return;
+    }
     if (!a->secure) {
         wifi_join(a->ssid, "");     /* rete aperta: niente password */
         return;

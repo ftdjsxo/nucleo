@@ -19,6 +19,7 @@ typedef struct {
     char ssid[33];
     int8_t rssi;                    /* dBm */
     bool secure;
+    bool saved;                     /* e' nel portachiavi: ci si collega senza chiedere la password */
 } wifi_ap_t;
 
 typedef struct {
@@ -37,8 +38,9 @@ void wifi_init(void);
 void wifi_info(wifi_info_t *out);
 void wifi_use(bool on);             /* chi usa la rete (pagina Wi-Fi, app): si accende e si collega */
 void wifi_scan(void);
-void wifi_join(const char *ssid, const char *pass);    /* salva e si collega */
-void wifi_forget(void);
+void wifi_join(const char *ssid, const char *pass);    /* nel portachiavi e si collega; pass NULL: quella salvata */
+bool wifi_saved(const char *ssid);  /* la rete e' nel portachiavi (fino a 8 reti, nella flash) */
+void wifi_forget(void);            /* toglie dal portachiavi la rete di adesso (e passa a un'altra salvata) */
 /* Solo stato e segnale, senza copiare l'elenco delle reti: per la barra di stato, a ogni frame */
 void wifi_brief(wifi_state_t *state, int8_t *rssi);
 /* Standby: la radio si ferma (esp_wifi_stop) e poi riparte e si ricollega */
