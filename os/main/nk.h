@@ -58,12 +58,15 @@ nui_host_t *nk_host(nk_proc_t *p);
 typedef struct {
     char path[128];
     NFManifest man;
+    uint32_t code, zone;                /* byte di codice (IRAM) e di zona (dati, statiche, heap) */
 } nk_app_info_t;
 int nk_registry_count(void);
 const nk_app_info_t *nk_registry_get(int i);
 const nk_app_info_t *nk_registry_for_type(const char *ext);   /* l'app che apre questa estensione */
 bool nk_read_manifest(const char *path, NFManifest *out);
+bool nk_read_info(const char *path, nk_app_info_t *out);
 void nk_registry_scan(void);
+void nk_install_bundled(void);
 
 /* lancia (o riporta davanti) il .par, con un file da aprire (anche NULL): poi ui_switch_app(&app_par) */
 bool nk_launch(const char *par, const char *file);

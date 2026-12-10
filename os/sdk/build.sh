@@ -1,11 +1,12 @@
 #!/bin/bash
-# Nucleo SDK - compila un'app: os/sdk/build.sh os/sdk/apps/Text  ->  os/sdk/build/Text.par
+# Nucleo SDK - compila un'app: os/sdk/build.sh os/sdk/apps/Text [CARTELLA]  ->  CARTELLA/Text.par
+# (di base os/sdk/build; il firmware la chiama da CMake per le app incluse)
 # Serve la toolchain di ESP-IDF (. tools/idfenv.sh): xtensa-esp32-elf-gcc.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 app="${1:?cartella della app}"
 name="$(basename "$app")"
-out="$here/build"
+out="$(mkdir -p "${2:-$here/build}" && cd "${2:-$here/build}" && pwd)"
 mkdir -p "$out/$name"
 cc=xtensa-esp32-elf-gcc
 command -v $cc >/dev/null || { echo "serve la toolchain: . tools/idfenv.sh" >&2; exit 1; }

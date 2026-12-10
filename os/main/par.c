@@ -91,7 +91,7 @@ struct nk_proc {
     bool data_parked;
 };
 
-static nk_proc_t s_procs[PROCS];
+static nk_proc_t *s_procs;              /* PROCS posti, alla prima app (niente RAM fissa per chi non le usa) */
 static uint8_t *s_zone;
 static uint32_t *s_code;
 static nk_proc_t *volatile s_resident;  /* quello che sta nella zona e nel posto del codice */
@@ -160,9 +160,11 @@ nui_host_t *nk_host(nk_proc_t *p)
 
 /* ---------------------------------------------------------------- memoria della zona */
 
+static uint32_t s_zone_size;
+
 static bool in_zone(const void *ptr)
 {
-    return s_zone && (const uint8_t *) ptr >= s_zone && (const uint8_t *) ptr < s_zone + ZONE_POOL;
+    return s_zone && (const uint8_t *) ptr >= s_zone && (const uint8_t *) ptr < s_zone + s_zone_size;
 }
 
 void *nk_malloc(size_t n)
@@ -280,6 +282,7 @@ bool nk_data_unpark_all(nk_proc_t *p)
 /* ---------------------------------------------------------------- export (il "dyld" di Nucleo) */
 
 #include "nk_exports.h"
+#include "nk_bundled.h"
 
 static const void *find_export(const char *name)
 {
@@ -310,6 +313,30 @@ static bool read_header(int fd, par_hdr_t *h)
 {
     return read_all(fd, h, sizeof(*h)) && !memcmp(h->magic, "PAR1", 4) && h->hdr_size == sizeof(*h) &&
            !memcmp(h->man.magic, "NKM1", 4) && h->man.sdk <= NUCLEO_SDK_VERSION;
+}
+
+static uint32_t zone_of(const par_hdr_t *h)
+{
+    return ((h->data_size + h->bss_size + 7) & ~7u) + h->man.heap + 64;
+}
+
+bool nk_read_info(const char *path, nk_app_info_t *out)
+{
+    const int fd = open(path, O_RDONLY);
+    par_hdr_t h;
+    const bool ok = fd >= 0 && read_header(fd, &h);
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (ok) {
+        snprintf(out->path, sizeof(out->path), "%s", path);
+        out->man = h.man;
+        out->man.name[sizeof(out->man.name) - 1] = 0;
+        out->man.types[sizeof(out->man.types) - 1] = 0;
+        out->code = h.text_size;
+        out->zone = zone_of(&h);
+    }
+    return ok;
 }
 
 bool nk_read_manifest(const char *path, NFManifest *out)
@@ -435,16 +462,30 @@ static bool load_image(nk_proc_t *p, bool with_data)
     return ok;
 }
 
-static bool pools(void)
+/*
+ * Il posto del codice e la zona: grandi quanto l'app piu' grande tra quelle installate (e quella che
+ * parte), non di piu': la RAM che avanza resta al sistema. Si prendono alla prima app e restano finche'
+ * c'e' un processo (i processi nello swap tornano agli stessi indirizzi).
+ */
+static uint32_t s_code_size;
+
+static bool pools_for(const nk_proc_t *p)
 {
     if (!s_heap_mx) {
         s_heap_mx = xSemaphoreCreateMutex();
     }
-    if (!s_code) {
-        s_code = heap_caps_malloc(CODE_POOL, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
-    }
     if (!s_zone) {
-        s_zone = heap_caps_malloc(ZONE_POOL, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        uint32_t zone = p->zone_size, code = p->hdr.text_size;
+        for (int i = 0; i < nk_registry_count(); i++) {
+            const nk_app_info_t *a = nk_registry_get(i);
+            zone = a->zone > zone && a->zone <= ZONE_POOL ? a->zone : zone;
+            code = a->code > code && a->code <= CODE_POOL ? a->code : code;
+        }
+        s_zone_size = (zone + 15) & ~15u;
+        s_code_size = (code + 15) & ~15u;
+        s_code = heap_caps_malloc(s_code_size, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
+        s_zone = heap_caps_malloc(s_zone_size, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+        ESP_LOGI(TAG, "posti delle app: codice %u B (IRAM), zona %u B", (unsigned) s_code_size, (unsigned) s_zone_size);
     }
     if (!s_code || !s_zone) {
         snprintf(s_error, sizeof(s_error), "NOT ENOUGH MEMORY");
@@ -493,7 +534,7 @@ static void bring_in(void *data)
     nk_proc_t *p = ((job_t *) data)->p;
     s_error[0] = 0;
     const bool resume = p->state == NKP_RESUMING;
-    bool ok = pools() && (s_resident == p || park_resident());
+    bool ok = pools_for(p) && (s_resident == p || park_resident());
     if (ok && s_resident != p) {
         if (resume) {
             ok = load_image(p, false) && swap_in(p->zone_swap, s_zone, p->zone_size);
@@ -564,7 +605,7 @@ static void quit_now(void *ctx);
 
 static nk_proc_t *find_proc(const char *path)
 {
-    for (int i = 0; i < PROCS; i++) {
+    for (int i = 0; s_procs && i < PROCS; i++) {
         if (s_procs[i].used && !strcmp(s_procs[i].path, path)) {
             return &s_procs[i];
         }
@@ -596,6 +637,12 @@ static nk_proc_t *new_proc(void)
 
 bool nk_launch(const char *par, const char *file)
 {
+    if (!s_procs) {
+        s_procs = heap_caps_calloc(PROCS, sizeof(nk_proc_t), MALLOC_CAP_8BIT);
+        if (!s_procs) {
+            return false;
+        }
+    }
     nk_proc_t *p = find_proc(par);
     if (!p) {
         p = new_proc();
@@ -610,8 +657,9 @@ bool nk_launch(const char *par, const char *file)
         if (fd >= 0) {
             close(fd);
         }
-        const uint32_t zone = ((p->hdr.data_size + p->hdr.bss_size + 7) & ~7u) + p->hdr.man.heap + 64;
-        if (!ok || p->hdr.text_size > CODE_POOL || zone > ZONE_POOL) {
+        const uint32_t zone = zone_of(&p->hdr);
+        if (!ok || p->hdr.text_size > CODE_POOL || zone > ZONE_POOL ||
+            (s_zone && (zone > s_zone_size || p->hdr.text_size > s_code_size))) {
             ESP_LOGW(TAG, "%s: non e' un'app per questo sistema (codice %u, zona %u)", par,
                      (unsigned) p->hdr.text_size, (unsigned) zone);
             return false;
@@ -824,6 +872,18 @@ static void quit_now(void *ctx)
     if (s_front == p) {
         s_front = NULL;
     }
+    bool any = false;
+    for (int i = 0; i < PROCS; i++) {
+        any |= s_procs[i].used;
+    }
+    if (!any && s_zone) {
+        /* nessun processo: i posti tornano al sistema */
+        heap_caps_free(s_zone);
+        heap_caps_free(s_code);
+        s_zone = NULL;
+        s_code = NULL;
+        s_zone_size = s_code_size = 0;
+    }
 }
 
 void NUIApplicationQuit(void)
@@ -851,26 +911,26 @@ static int s_nreg;
 
 static void reg_add(const char *path)
 {
-    if (!s_reg) {
-        s_reg = calloc(REG_MAX, sizeof(nk_app_info_t));
-    }
-    if (!s_reg) {
-        return;
-    }
     for (int i = 0; i < s_nreg; i++) {
         if (!strcmp(s_reg[i].path, path)) {
             return;
         }
     }
-    if (s_nreg < REG_MAX && nk_read_manifest(path, &s_reg[s_nreg].man)) {
-        snprintf(s_reg[s_nreg].path, sizeof(s_reg[s_nreg].path), "%s", path);
-        s_nreg++;
+    nk_app_info_t info;
+    if (s_nreg >= REG_MAX || !nk_read_info(path, &info)) {
+        return;
+    }
+    nk_app_info_t *r = realloc(s_reg, (s_nreg + 1) * sizeof(nk_app_info_t));
+    if (r) {
+        s_reg = r;
+        s_reg[s_nreg++] = info;
     }
 }
 
 void nk_registry_scan(void)
 {
     s_nreg = 0;
+    nk_install_bundled();
     DIR *d = opendir(APPS_DIR);
     struct dirent *e;
     char path[200];
@@ -931,24 +991,26 @@ static void links_load(void)
         return;
     }
     s_nlinks = 0;
-    if (!s_links) {
-        s_links = calloc(NK_LINKS_MAX, sizeof(nk_app_info_t));
-    }
     nvs_handle_t h;
     char *buf = malloc(NK_LINKS_MAX * 130);
     size_t n = NK_LINKS_MAX * 130;
-    if (s_links && buf && nvs_open("nucleo", NVS_READONLY, &h) == ESP_OK) {
+    if (buf && nvs_open("nucleo", NVS_READONLY, &h) == ESP_OK) {
         if (nvs_get_str(h, "links", buf, &n) == ESP_OK) {
             for (char *s = buf, *e; s && *s && s_nlinks < NK_LINKS_MAX; s = e ? e + 1 : NULL) {
                 e = strchr(s, '\n');
                 if (e) {
                     *e = 0;
                 }
+                nk_app_info_t *r = realloc(s_links, (s_nlinks + 1) * sizeof(nk_app_info_t));
+                if (!r) {
+                    break;
+                }
+                s_links = r;
                 nk_app_info_t *l = &s_links[s_nlinks++];
-                snprintf(l->path, sizeof(l->path), "%s", s);
-                if (!nk_read_manifest(l->path, &l->man)) {
+                if (!nk_read_info(s, l)) {
                     /* scheda assente: il nome dal file, l'icona di base */
-                    memset(&l->man, 0, sizeof(l->man));
+                    memset(l, 0, sizeof(*l));
+                    snprintf(l->path, sizeof(l->path), "%s", s);
                     snprintf(l->man.name, sizeof(l->man.name), "%.*s", (int) (strcspn(NFPathName(s), ".")),
                              NFPathName(s));
                     memcpy(l->man.icon, ICON_APP, 7);
@@ -997,7 +1059,7 @@ const nk_app_info_t *nk_link(int i)
 bool nk_link_add(const char *par)
 {
     links_load();
-    if (!s_links || s_nlinks >= NK_LINKS_MAX) {
+    if (s_nlinks >= NK_LINKS_MAX) {
         return false;
     }
     for (int i = 0; i < s_nlinks; i++) {
@@ -1005,12 +1067,16 @@ bool nk_link_add(const char *par)
             return true;
         }
     }
-    nk_app_info_t *l = &s_links[s_nlinks];
-    if (!nk_read_manifest(par, &l->man)) {
+    nk_app_info_t info;
+    if (!nk_read_info(par, &info)) {
         return false;
     }
-    snprintf(l->path, sizeof(l->path), "%s", par);
-    s_nlinks++;
+    nk_app_info_t *r = realloc(s_links, (s_nlinks + 1) * sizeof(nk_app_info_t));
+    if (!r) {
+        return false;
+    }
+    s_links = r;
+    s_links[s_nlinks++] = info;
     links_save();
     reg_add(par);
     return true;
@@ -1025,6 +1091,54 @@ void nk_link_remove(int i)
     memmove(&s_links[i], &s_links[i + 1], (s_nlinks - i - 1) * sizeof(nk_app_info_t));
     s_nlinks--;
     links_save();
+}
+
+/* le app incluse nel firmware sulla scheda, se mancano o sono diverse (prima della scansione) */
+void nk_install_bundled(void)
+{
+#if !NUCLEO_NET
+    if (!nk_bundled_n || storage_state() != SD_READY) {
+        return;
+    }
+    NFFileMakeDirectory(APPS_DIR);
+    uint8_t *buf = malloc(512);
+    for (int i = 0; buf && i < nk_bundled_n; i++) {
+        const nk_bundled_t *b = &nk_bundled[i];
+        const size_t n = (size_t) (b->end - b->start);
+        char path[64], tmp[72];
+        snprintf(path, sizeof(path), "%s/%s.par", APPS_DIR, b->name);
+        struct stat st;
+        bool same = stat(path, &st) == 0 && (size_t) st.st_size == n;
+        const int fd = same ? open(path, O_RDONLY) : -1;
+        for (size_t off = 0; same && fd >= 0 && off < n; off += 512) {
+            const size_t k = n - off < 512 ? n - off : 512;
+            same = read_all(fd, buf, k) && !memcmp(buf, b->start + off, k);
+        }
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (same) {
+            continue;
+        }
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        const int out = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0664);
+        bool ok = out >= 0;
+        for (size_t off = 0; ok && off < n; off += 512) {
+            const size_t k = n - off < 512 ? n - off : 512;
+            memcpy(buf, b->start + off, k);
+            ok = write(out, buf, k) == (int) k;
+        }
+        if (out >= 0) {
+            close(out);
+        }
+        if (ok) {
+            unlink(path);
+            ok = rename(tmp, path) == 0;
+        }
+        ESP_LOGI(TAG, "%s: %s", path, ok ? "installata dal firmware" : "non installata");
+    }
+    free(buf);
+#endif
 }
 
 static void scan_job(void *ctx)

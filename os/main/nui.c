@@ -1623,7 +1623,7 @@ bool nui_host_keyboard(nui_host_t *h)
 enum { OV_NONE, OV_ALERT, OV_MENU, OV_PROMPT };
 #define MENU_MAX 10
 
-static struct {
+typedef struct {
     int kind;
     bool shown;
     float open, openV;
@@ -1642,15 +1642,28 @@ static struct {
     nk_proc_t *owner;
     kbd_t kbd;
     float blink;
-} O;
+} ov_t;
+static ov_t *s_ov;                      /* allo strato serve RAM solo dal primo avviso */
+#define O (*s_ov)
+
+static bool ov_ready(void)
+{
+    if (!s_ov) {
+        s_ov = heap_caps_calloc(1, sizeof(ov_t), MALLOC_CAP_8BIT);
+    }
+    return s_ov != NULL;
+}
 
 bool NUIOverlayVisible(void)
 {
-    return O.kind != OV_NONE && (O.shown || O.open > 0.01f);
+    return s_ov && O.kind != OV_NONE && (O.shown || O.open > 0.01f);
 }
 
-static void ov_show(int kind, void *ctx)
+static bool ov_show(int kind, void *ctx)
 {
+    if (!ov_ready()) {
+        return false;
+    }
     O.kind = kind;
     O.shown = true;
     O.open = 0;
@@ -1658,6 +1671,7 @@ static void ov_show(int kind, void *ctx)
     O.pressed = -1;
     O.ctx = ctx;
     O.owner = nk_current();
+    return true;
 }
 
 static void ov_finish_i(int v)
@@ -1687,7 +1701,9 @@ static void ov_finish_s(const char *s)
 void NUIAlertPresent(const char *title, const char *message, const char *ok, const char *cancel, bool destructive,
                      void (*done)(int result, void *ctx), void *ctx)
 {
-    ov_show(OV_ALERT, ctx);
+    if (!ov_show(OV_ALERT, ctx)) {
+        return;
+    }
     snprintf(O.title, sizeof(O.title), "%s", title ? title : "");
     snprintf(O.message, sizeof(O.message), "%s", message ? message : "");
     snprintf(O.ok, sizeof(O.ok), "%s", ok ? ok : "OK");
@@ -1699,7 +1715,9 @@ void NUIAlertPresent(const char *title, const char *message, const char *ok, con
 void NUIContextMenuPresent(const char *title, const char *const *items, int count, uint32_t destructive,
                            uint32_t disabled, float anchorY, void (*done)(int index, void *ctx), void *ctx)
 {
-    ov_show(OV_MENU, ctx);
+    if (!ov_show(OV_MENU, ctx)) {
+        return;
+    }
     snprintf(O.title, sizeof(O.title), "%s", title ? title : "");
     O.n = count < MENU_MAX ? count : MENU_MAX;
     for (int i = 0; i < O.n; i++) {
@@ -1714,7 +1732,9 @@ void NUIContextMenuPresent(const char *title, const char *const *items, int coun
 
 void NUIPromptPresent(const char *title, const char *initial, void (*done)(const char *text, void *ctx), void *ctx)
 {
-    ov_show(OV_PROMPT, ctx);
+    if (!ov_show(OV_PROMPT, ctx)) {
+        return;
+    }
     snprintf(O.title, sizeof(O.title), "%s", title ? title : "");
     kbd_open(&O.kbd, initial ? initial : "", KBD_MAX);
     O.done_s = done;
@@ -1722,6 +1742,9 @@ void NUIPromptPresent(const char *title, const char *initial, void (*done)(const
 
 void nui_overlay_dismiss(void)
 {
+    if (!s_ov) {
+        return;
+    }
     O.shown = false;
     O.open = 0;
     O.kind = OV_NONE;
@@ -1733,7 +1756,7 @@ void nui_overlay_frame(float now, float dt)
 {
     nf_tick(now);
     s_now_ui = now;
-    if (O.kind == OV_NONE) {
+    if (!s_ov || O.kind == OV_NONE) {
         return;
     }
     spring1(&O.open, &O.openV, O.shown ? 1 : 0, 0.3f, 0.82f, dt);
