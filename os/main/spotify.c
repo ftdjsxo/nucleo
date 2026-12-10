@@ -1022,6 +1022,11 @@ const uint16_t *spot_thumb(int i)
     return i >= 0 && i < SPOT_PLAYLISTS && P.thumb_ok[i] ? P.thumb[i] : NULL;
 }
 
+void spot_cover_visible(bool on)
+{
+    (void) on;                      /* con la PSRAM la copertina resta dov'e' */
+}
+
 void spot_want_thumbs(int lo, int hi)
 {
     P.want_lo = lo;

@@ -75,6 +75,8 @@ typedef struct {
     uint32_t pl_ver;
     volatile bool pl_loading;
     char pl_error[48];
+    int64_t pl_retry_us;            /* letture fallite per la memoria: il prossimo tentativo */
+    int pl_retries;
     esp_http_client_handle_t api, acc;
     httpd_handle_t web;
 } spot_p_t;
@@ -127,6 +129,12 @@ typedef struct {
 static thumbs_t *T;
 static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello: */
 static uint32_t *s_cover_lo;                    /* meta' alta e meta' bassa, 16 KB ciascuna, dove c'e' posto */
+/* la copertina si vede (spot_cover_visible); con la lista davanti va nello swap o si rende */
+static volatile bool s_cover_want = true;
+static swap_id_t s_cover_sid[2] = { -1, -1 };
+static bool s_cover_parked;
+static void cover_drop_parked(void);
+static void cover_policy(void);
 #define P (M->p)
 #define s_json (M->json)
 #define s_next (M->next)
@@ -169,6 +177,8 @@ static void mem_release(void *data)
         heap_caps_free(s_cover_lo);
         s_cover = NULL;
         s_cover_lo = NULL;
+        cover_drop_parked();
+        s_cover_want = true;
         if (T) {
             for (int i = 0; i < SPOT_PLAYLISTS; i++) {
                 heap_caps_free(T->px[i]);
@@ -605,7 +615,7 @@ static void poll_player(void)
     n->cover_ver = P.st.cover_ver;
     P.st = *n;
     portEXIT_CRITICAL(&P.lock);
-    if (strcmp(s_img_url, s_cover_url)) {
+    if (strcmp(s_img_url, s_cover_url) && s_cover_want) {
         snprintf(s_cover_url, sizeof(s_cover_url), "%s", s_img_url);
         if (strcmp(s_img_url, s_cover_tried)) {
             snprintf(s_cover_tried, sizeof(s_cover_tried), "%s", s_img_url);
@@ -922,6 +932,14 @@ static void playlists_cb(sjson_t *j, const char *path, const char *val, int type
 static void fetch_playlists(void)
 {
     P.pl_loading = true;
+    P.pl_retry_us = 0;
+    /* la lista sta entrando: quando e' tutta davanti la copertina se ne va (cover_policy) e la lettura
+       (TLS, ~17 KB contigui per ogni blocco che arriva) trova la RAM */
+    for (int i = 0; i < 25 && s_cover_want; i++) {
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+    cover_policy();
+    nk_make_room(20 * 1024);
     if (!P.user_id[0]) {
         fetch_profile();
     }
@@ -987,11 +1005,22 @@ static void fetch_playlists(void)
             snprintf(err, sizeof(err), "LOG IN AGAIN TO ALLOW PLAYLISTS");
         } else if (code == 429) {
             snprintf(err, sizeof(err), "SPOTIFY IS BUSY, TRY AGAIN SOON");
+        } else if (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) < 18 * 1024) {
+            /* la connessione cifrata non ha trovato posto: si riprova da soli fra poco (fino a 3 volte) */
+            snprintf(err, sizeof(err), P.pl_retries < 3 ? "NOT ENOUGH MEMORY, RETRYING" : "NOT ENOUGH MEMORY");
+            if (P.pl_retries++ < 3) {
+                P.pl_retry_us = esp_timer_get_time() + 3 * 1000000LL;
+            }
+            ESP_LOGW(TAG, "playlist: niente RAM per la lettura (blocco %u KB)",
+                     (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
         } else {
             snprintf(err, sizeof(err), code ? "COULD NOT READ PLAYLISTS" : "NO INTERNET");
         }
     }
     ESP_LOGI(TAG, "playlist: %d (HTTP %d)", n, code);
+    if (code == 200) {
+        P.pl_retries = 0;
+    }
     /* miniature di playlist cambiate: quelle in RAM le rende la UI (T_STALE), quelle nello swap si buttano */
     for (int i = 0; T && L && (n || !err[0]) && i < SPOT_PLAYLISTS; i++) {
         T->key_hash[i] = T->key[i][0] ? key_hash(T->key[i]) : 0;
@@ -1284,6 +1313,76 @@ bool spot_login_url(char *out, int n)
 
 /* app chiusa: via connessioni, server e playlist; la loro RAM serve ad altri */
 static bool thumb_step(void);
+static uint32_t *half_alloc(size_t n);
+
+static void cover_drop_parked(void)
+{
+    for (int k = 0; k < 2; k++) {
+        if (s_cover_sid[k] >= 0) {
+            swap_drop(s_cover_sid[k]);
+            s_cover_sid[k] = -1;
+        }
+    }
+    s_cover_parked = false;
+}
+
+/*
+ * In RAM solo quello che si vede. Con la lista davanti (il lettore non si disegna e la UI ha gia' lasciato
+ * i puntatori) la copertina va nello swap, o se lo swap non c'e' si rende e si riscarichera'; i suoi 32 KB
+ * servono alla lettura delle playlist (TLS) e alle miniature. Con il lettore di nuovo davanti torna.
+ */
+static void cover_policy(void)
+{
+    const size_t hn = SPOT_COVER * SPOT_COVER;          /* meta' copertina */
+    if (!s_cover_want && (s_cover || s_cover_lo)) {
+        portENTER_CRITICAL(&P.lock);
+        const bool shown = P.st.cover != NULL;
+        P.st.cover = NULL;
+        P.st.cover_lo = NULL;
+        P.st.cover_ver++;
+        portEXIT_CRITICAL(&P.lock);
+        vTaskDelay(pdMS_TO_TICKS(60));                  /* i frame in corso hanno lo stato senza */
+        cover_drop_parked();
+        if (shown && s_cover && s_cover_lo && swap_ready()) {
+            s_cover_sid[0] = swap_out(s_cover, hn);
+            s_cover_sid[1] = swap_out(s_cover_lo, hn);
+            s_cover_parked = s_cover_sid[0] >= 0 && s_cover_sid[1] >= 0;
+            if (!s_cover_parked) {
+                cover_drop_parked();
+            }
+        }
+        if (!s_cover_parked) {
+            s_cover_url[0] = 0;                         /* si riscarica quando torna il lettore */
+        }
+        heap_caps_free(s_cover);
+        heap_caps_free(s_cover_lo);
+        s_cover = s_cover_lo = NULL;
+        ESP_LOGI(TAG, "copertina %s: 32 KB alla RAM", s_cover_parked ? "nello swap" : "resa, si riscarichera'");
+    } else if (s_cover_want && s_cover_parked) {
+        bool ok = !strcmp(s_img_url, s_cover_url);      /* nel frattempo e' cambiato il brano: si scarica la nuova */
+        if (ok) {
+            nk_make_room(hn);
+            s_cover = half_alloc(hn);
+            s_cover_lo = half_alloc(hn);
+            ok = s_cover && s_cover_lo && swap_in(s_cover_sid[0], s_cover, hn) && swap_in(s_cover_sid[1], s_cover_lo, hn);
+        }
+        cover_drop_parked();
+        if (ok) {
+            portENTER_CRITICAL(&P.lock);
+            P.st.cover = (const uint16_t *) s_cover;
+            P.st.cover_lo = (const uint16_t *) s_cover_lo;
+            P.st.cover_ver++;
+            portEXIT_CRITICAL(&P.lock);
+            ESP_LOGI(TAG, "copertina tornata dallo swap");
+        } else {
+            heap_caps_free(s_cover);
+            heap_caps_free(s_cover_lo);
+            s_cover = s_cover_lo = NULL;
+            s_cover_url[0] = 0;
+        }
+    }
+}
+
 static void drop_all(void)
 {
     if (P.api) {
@@ -1363,6 +1462,7 @@ static void spot_task(void *arg)
             continue;
         }
         web_stop();
+        cover_policy();
         if (got) {
             run_cmds(c);
             next_poll = esp_timer_get_time() + 350 * 1000LL;   /* Spotify aggiorna lo stato con un attimo di ritardo */
@@ -1378,8 +1478,13 @@ static void spot_task(void *arg)
             }
             next_poll = esp_timer_get_time() + POLL_MS * 1000LL;
         }
+        /* playlist non lette per la memoria: si riprova da soli, con la lista davanti */
+        if (P.pl_retry_us && esp_timer_get_time() >= P.pl_retry_us && !s_cover_want) {
+            fetch_playlists();
+        }
         /* fino al prossimo giro: le miniature delle righe sullo schermo, una alla volta */
         while (esp_timer_get_time() < next_poll && uxQueueMessagesWaiting(P.q) == 0 && P.open && thumb_step()) {
+            cover_policy();
         }
     }
 }
@@ -1393,9 +1498,6 @@ static bool thumb_step(void)
     }
     const int n = P.pl_n[pub];
     const int lo = T->want_lo, hi = T->want_hi < n - 1 ? T->want_hi : n - 1;
-    if (lo < 0 || hi < lo) {
-        return false;
-    }
     /* quelle uscite dallo schermo: una copia nello swap (la RAM la rende la UI quando non le disegna) */
     for (int i = 0; i < n; i++) {
         if ((i < lo - 1 || i > hi + 1) && T->st[i] == T_RAM && T->sid[i] < 0 && T->px[i]) {
@@ -1407,6 +1509,9 @@ static bool thumb_step(void)
             ESP_LOGI(TAG, "miniatura %d nello swap", i);
             return true;
         }
+    }
+    if (lo < 0 || hi < lo) {
+        return false;                   /* nessuna riga sullo schermo: niente da caricare */
     }
     int in_ram = 0;
     for (int i = 0; i < n; i++) {
@@ -1433,8 +1538,10 @@ static bool thumb_step(void)
         } else {
             char url[200];
             url_from_key(T->key[i], url, sizeof(url));
+            /* a parole, volatile: il compilatore ne farebbe un memset a byte, e la IRAM li rifiuta */
+            volatile uint32_t *vz = px;
             for (int k = 0; k < THUMB_BYTES / 4; k++) {
-                px[k] = 0;
+                vz[k] = 0;
             }
             ok = decode_url(url, px, NULL, SPOT_THUMB);
             if (ok) {
@@ -1556,6 +1663,12 @@ void spot_playlists(spot_playlists_t *out)
     out->loading = P.pl_loading;
     snprintf(out->error, sizeof(out->error), "%s", P.pl_error);
     portEXIT_CRITICAL(&P.lock);
+}
+
+/* dal thread della UI: off quando la UI ha gia' lasciato i puntatori della copertina */
+void spot_cover_visible(bool on)
+{
+    s_cover_want = on;
 }
 
 /* dal thread della UI: la miniatura della riga i, se e' in RAM (resta valida fino al prossimo

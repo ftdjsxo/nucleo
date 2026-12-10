@@ -90,6 +90,9 @@ typedef struct {
 void spot_playlists(spot_playlists_t *out);
 const uint16_t *spot_thumb(int i);              /* SPOT_THUMB x SPOT_THUMB, NULL se non ancora arrivata */
 void spot_want_thumbs(int lo, int hi);          /* righe visibili: le loro miniature per prime */
+/* la copertina si vede (il lettore e' sullo schermo)? Prima di dire di no la UI lascia i suoi puntatori:
+   sull'ESP32 la copertina va nello swap (o si rende) mentre c'e' la lista e torna con il lettore */
+void spot_cover_visible(bool on);
 
 #if !NUCLEO_FULL
 /* ESP32: dove aprire la pagina di login dal telefono ("http://192.168.1.23/"), false senza rete */

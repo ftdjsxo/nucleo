@@ -22,10 +22,10 @@ static const char *TAG = "sdk";
 
 extern const app_t app_spotify, app_terminal, app_music;
 
-static char s_txt[128], s_jpg[128], s_mp4[128];
+__attribute__((unused)) static char s_txt[128], s_jpg[128], s_mp4[128];
 static int s_step;
 
-static bool find(const char *dir, const char *ext, char *out, size_t n)
+__attribute__((unused)) static bool find(const char *dir, const char *ext, char *out, size_t n)
 {
     DIR *d = opendir(dir);
     if (!d) {
@@ -55,7 +55,7 @@ static void ram(const char *when)
              (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT));
 }
 
-static void launch(const char *app, const char *file)
+__attribute__((unused)) static void launch(const char *app, const char *file)
 {
     char par[48];
     snprintf(par, sizeof(par), "/sd/apps/%s.par", app);
@@ -67,7 +67,7 @@ static void launch(const char *app, const char *file)
     }
 }
 
-static void make_room_job(void *data)
+__attribute__((unused)) static void make_room_job(void *data)
 {
     (void) data;
     nk_make_room(200 * 1024);           /* tutto quello che puo' andare nello swap ci va */
@@ -76,9 +76,11 @@ static void make_room_job(void *data)
 }
 
 /*
- * Il giro: Spotify (con la copertina), Video, Photos, Musica, di nuovo Spotify; dopo ogni chiusura la
- * RAM, alla fine tutto nello swap: quello che manca rispetto all'avvio non e' stato reso.
+ * Il giro di Spotify: lettore (con la copertina), lista delle playlist (lettura in TLS, miniature),
+ * di nuovo il lettore; la RAM a ogni passo.
  */
+extern void spotapp_test_list(bool on);
+
 static void step(void *ctx)
 {
     (void) ctx;
@@ -87,56 +89,36 @@ static void step(void *ctx)
     switch (s_step++) {
     case 0:
         lock_skip();
-        if (!find("/sd/documents", "txt", s_txt, sizeof(s_txt))) {
-            find("/sd", "txt", s_txt, sizeof(s_txt));
-        }
-        if (!find("/sd/photos", "jpg", s_jpg, sizeof(s_jpg))) {
-            find("/sd", "jpg", s_jpg, sizeof(s_jpg));
-        }
-        if (!find("/sd/video", "mp4", s_mp4, sizeof(s_mp4))) {
-            find("/sd", "mp4", s_mp4, sizeof(s_mp4));
-        }
         ram("avvio");
         ESP_LOGI(TAG, "Spotify: aperta");
         ui_switch_app(&app_spotify);
         next = 15000;
         break;
     case 1:
+        ram("lettore");
+        ESP_LOGI(TAG, "Spotify: lista delle playlist");
+        spotapp_test_list(true);
+        next = 15000;
+        break;
+    case 2:
+        ram("lista");
+        ESP_LOGI(TAG, "Spotify: di nuovo il lettore");
+        spotapp_test_list(false);
+        next = 8000;
+        break;
     case 3:
-    case 5:
-    case 7:
-    case 9:
-        ram("app aperta");
+        ram("lettore di nuovo");
+        spotapp_test_list(true);
+        next = 8000;
+        break;
+    case 4:
+        ram("lista di nuovo");
         ui_go_home();
         next = 3000;
         break;
-    case 2:
-        ram("Spotify chiusa");
-        launch("Video", s_mp4);
-        next = 10000;
-        break;
-    case 4:
-        ram("Video chiusa");
-        launch("Photos", s_jpg);
-        next = 6000;
-        break;
-    case 6:
-        ram("Photos chiusa");
-        ESP_LOGI(TAG, "Musica: aperta, primo brano");
-        ui_switch_app(&app_music);
-        media_play_track(0);
-        next = 8000;
-        break;
-    case 8:
-        media_stop();
-        ram("Musica chiusa e ferma");
-        ESP_LOGI(TAG, "Spotify: di nuovo");
-        ui_switch_app(&app_spotify);
-        next = 15000;
-        break;
     default:
-        ram("Spotify chiusa di nuovo");
-        rl_async(QOS_UTILITY, make_room_job, NULL, 0);
+        ram("Spotify chiusa");
+        ESP_LOGI(TAG, "fine");
         return;
     }
     NFMainThread.dispatchAfter(next, step, NULL);

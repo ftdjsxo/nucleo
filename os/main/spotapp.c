@@ -73,6 +73,7 @@ typedef struct {
     /* copertina mostrata: quella che arriva, quella che se ne va, e la dissolvenza fra le due */
     const uint16_t *cov_cur, *cov_prev;
     const uint16_t *cov_cur_lo, *cov_prev_lo;
+    bool cover_hidden;
     uint32_t cov_ver;
     float cov_t;
 } spotui_t;
@@ -679,7 +680,27 @@ static void spot_frame(float now, float dt)
 {
     S.now = now;
     spot_state(&S.st);
-    if (S.st.cover_ver != S.cov_ver) {
+    /* il lettore non si vede (la lista e' tutta davanti): la copertina si lascia, cosi' puo' andare nello
+       swap; le miniature invece si lasciano quando c'e' il lettore */
+    const float lib = S.lib.x;
+    if (lib > 0.999f) {
+        if (S.cov_cur || S.cov_prev) {
+            S.cov_cur = S.cov_prev = NULL;
+            S.cov_cur_lo = S.cov_prev_lo = NULL;
+        }
+        S.cover_hidden = true;
+        spot_cover_visible(false);
+    } else {
+        if (S.cover_hidden) {
+            S.cover_hidden = false;
+            S.cov_ver = S.st.cover_ver - 1;     /* si riprende la copertina com'e' adesso */
+        }
+        spot_cover_visible(true);
+        if (lib < 0.001f) {
+            spot_want_thumbs(-100, -100);       /* nessuna riga della lista sullo schermo */
+        }
+    }
+    if (!S.cover_hidden && S.st.cover_ver != S.cov_ver) {     /* nascosta: nessun puntatore nuovo */
         S.cov_ver = S.st.cover_ver;
         if (S.st.cover != S.cov_cur) {
             S.cov_prev = S.cov_cur;
@@ -771,6 +792,21 @@ static void open_list(void)
     spot_cmd(SPOT_PLAYLISTS_REFRESH, 0);
     spring_to(&S.lib, 1);
 }
+
+#if defined(NUCLEO_SDK_TEST)
+/* la prova sulla scheda (sdktest.c): la lista delle playlist come con il dito */
+void spotapp_test_list(bool on)
+{
+    if (!SUI) {
+        return;
+    }
+    if (on) {
+        open_list();
+    } else {
+        spring_to(&S.lib, 0);
+    }
+}
+#endif
 
 static void send_volume(bool final)
 {
