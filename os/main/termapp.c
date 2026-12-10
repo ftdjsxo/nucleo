@@ -1455,6 +1455,7 @@ const app_t app_terminal = {
     .touch = term_touch,
     .keyboard = term_keyboard,    .ready = term_ready,
     .defers_home = term_defers_home,
+    .appearance = APPEARANCE_DARK,          /* entitlement: resta scura anche nel tema chiaro */
 };
 
 bool terminal_busy(void)

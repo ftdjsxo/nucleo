@@ -112,6 +112,9 @@ static struct {
     char ring[768];
     volatile uint32_t ring_head, ring_tail;
     bool follow;                        /* lo schermo segue il fondo */
+    bool grew;                          /* e' arrivato testo: se segue, si va in fondo */
+    float auto_pos;                     /* l'ultima posizione messa dall'app (non dal dito) */
+    float last_h;                       /* l'altezza del testo al frame prima */
 } C;
 
 /* ---------------------------------------------------------------- conversazione: scheda o RAM */
@@ -309,6 +312,7 @@ static void show_text(const char *s)
 {
     if (C.chat && C.chat->text) {
         NUITextViewAppend(C.chat->text, s, strlen(s));
+        C.grew = true;
     }
 }
 
@@ -1168,8 +1172,13 @@ static void chat_tick(NUIView *v, float dt)
     ring_drain();
     NUIScrollView *s = &c->text->scroll;
     const float max = s->contentHeight - s->view.frame.h;
-    if (C.follow && max > 0 && s->contentOffset < max - 0.5f) {
-        NUIScrollViewScrollTo(s, max, false);   /* di colpo: la posizione resta in fondo e "segue" resta vero */
+    /* in fondo solo quando il testo cresce (e chi legge non si e' spostato in su): mai mentre si scorre */
+    const bool grown = C.grew || s->contentHeight != C.last_h;
+    C.grew = false;
+    C.last_h = s->contentHeight;
+    if (grown && C.follow && max > 0 && s->contentOffset < max - 0.5f) {
+        C.auto_pos = max;
+        NUIScrollViewScrollTo(s, max, false);
     }
     if (c->signin->hidden == false && !C.validating) {
         char addr[48];
@@ -1186,8 +1195,13 @@ static void chat_tick(NUIView *v, float dt)
 static void scrolled(NUIScrollView *s, void *ctx)
 {
     (void) ctx;
-    /* chi scorre in su legge: lo schermo smette di seguire il fondo finche' non ci torna */
-    C.follow = s->contentOffset >= s->contentHeight - s->view.frame.h - 24;
+    const float d = s->contentOffset - C.auto_pos;
+    if (d > -0.5f && d < 0.5f) {
+        return;                         /* lo spostamento l'ha fatto l'app */
+    }
+    /* chi scorre in su legge: lo schermo smette di seguire il fondo finche' non ci torna (o manda un messaggio) */
+    const float max = s->contentHeight - s->view.frame.h;
+    C.follow = max <= 0 || s->contentOffset >= max - 4;
 }
 
 static const NUIScrollViewDelegate SCROLL = { scrolled };

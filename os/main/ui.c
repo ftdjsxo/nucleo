@@ -10,6 +10,7 @@
 #include <math.h>
 #include "esp_timer.h"
 #include "gfx.h"
+#include "net.h"
 #include "lcd.h"
 #include "swap.h"
 #include "nk.h"
@@ -203,6 +204,8 @@ static struct {
     bool reduce_motion;
     scroller_t settings;
     spring_t sw_t[2];       /* interruttori HUD e movimento ridotto */
+    bool light;             /* tema chiaro di sistema (Impostazioni > Light mode, salvato nella flash) */
+    spring_t light_t;       /* il suo interruttore */
 
     /* timer */
     bool sw_running;
@@ -407,7 +410,14 @@ static void draw_switch(float x, float y, float t, float alpha)
 {
     /* interruttore 40x24: binario che passa al colore d'accento, manopola a molla */
     gfx_rect(x, y, 40, 24, 12, gfx_mix(C_TILE2, accent(), clampf(t, 0, 1)), alpha);
-    gfx_dot(x + 12 + 16 * t, y + 12, 19, C_TEXT, alpha);
+    /* la manopola resta bianca anche nel tema chiaro, con un bordo per staccarla dal binario chiaro */
+    const bool light = gfx_get_light();
+    gfx_set_light(false);
+    if (light) {
+        gfx_dot(x + 12 + 16 * t, y + 12, 20.5f, HEX(0xC8C8CC), alpha);
+    }
+    gfx_dot(x + 12 + 16 * t, y + 12, 19, HEX(0xFFFFFF), alpha);
+    gfx_set_light(light);
 }
 
 /* ---------------------------------------------------------------- home */
@@ -601,14 +611,14 @@ static void swap_text(char *b, size_t n)
 #define STANDBY_S   8.0f
 #define BRIGHT_MIN  0.2f
 
-/* righe delle impostazioni: 0 accento, 1 prestazioni, 2 meno movimento, 3 luminosita', 4 Sync,
+/* righe delle impostazioni: 0 accento, 11 tema chiaro, 1 prestazioni, 2 meno movimento, 3 luminosita', 4 Sync,
    5 codice, 6 blocco automatico, 9 data e ora, 10 microSD, 7 display, 8 versione. Senza rete (build leggera)
    niente Sync */
 #if NUCLEO_FULL || NUCLEO_BOARD_ILI9341
 /* sull'ESP32 la riga 4 e' il Wi-Fi: la sua pagina sta nel profilo Rete (kernel.h) */
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 4, 5, 6, 9, 10, 7, 8 };
+static const int8_t SET_IDS[] = { 0, 11, 1, 2, 3, 4, 5, 6, 9, 10, 7, 8 };
 #else
-static const int8_t SET_IDS[] = { 0, 1, 2, 3, 5, 6, 9, 10, 7, 8 };
+static const int8_t SET_IDS[] = { 0, 11, 1, 2, 3, 5, 6, 9, 10, 7, 8 };
 #endif
 #define SET_ROWS        ((int) sizeof(SET_IDS))
 #define SETTINGS_H      (SET_ROW_Y(SET_ROWS) + 12)
@@ -668,6 +678,10 @@ static void draw_settings_list(float ox, float oy)
                 }
                 gfx_dot(cx, cy, 13, ACCENTS[k], 1);
             }
+            break;
+        case 11:
+            gfx_text(tx, ty, &font_body, "Light mode", C_TEXT, 1, ALIGN_LEFT, 0);
+            draw_switch(ox + W - M - 52, y + 13, U.light_t.x, 1);
             break;
         case 1:
             gfx_text(tx, ty, &font_body, "Performance", C_TEXT, 1, ALIGN_LEFT, 0);
@@ -923,7 +937,18 @@ static void app_window(frect_t *r, float *radius)
     *radius = lerpf(20, 0, clampf(p, 0, 1));
 }
 
+static void draw_app_body(void);
+static bool app_light(int a);
+
+/* la finestra dell'app con il suo aspetto (entitlement o tema del sistema), poi di nuovo quello del sistema */
 static void draw_app(void)
+{
+    gfx_set_light(app_light(U.app));
+    draw_app_body();
+    gfx_set_light(U.light);
+}
+
+static void draw_app_body(void)
 {
     const float p = U.app_p.x;
     if (U.app < 0 || p <= 0.001f) {
@@ -1138,6 +1163,25 @@ static void set_toggle(int i, bool on)
     if (i == 5) {
         spring_to(&U.sw_t[1], on ? 0 : 1);
     }
+}
+
+/* tema chiaro di sistema: salvato nella flash (solo quando cambia) e tutto lo schermo ridisegnato */
+static void set_light(bool on)
+{
+    if (on == U.light) {
+        return;
+    }
+    U.light = on;
+    spring_to(&U.light_t, on ? 1 : 0);
+    cfg_put("appearance", on ? "light" : "dark");
+    gfx_invalidate();
+}
+
+/* l'aspetto di un'app: il suo entitlement, o il tema del sistema */
+static bool app_light(int a)
+{
+    const int8_t ap = a >= 0 && EXT[a] ? EXT[a]->appearance : APPEARANCE_SYSTEM;
+    return ap == APPEARANCE_LIGHT || (ap == APPEARANCE_SYSTEM && U.light);
 }
 
 static void set_accent(int k)
@@ -1504,6 +1548,8 @@ static void app_touch(int phase, float x, float y, float vx, float vy)
                                 set_accent(k);
                             }
                         }
+                    } else if (i == 11) {
+                        set_light(!U.light);
                     } else if (i == 1) {
                         set_toggle(4, !U.hud);
                     } else if (i == 2) {
@@ -2050,6 +2096,14 @@ void ui_init(void)
         spring_init(&U.btn_scale[i], 1, 0.35f, 0.6f);
         spring_init(&U.sw_t[i], 0, 0.3f, 0.78f);
     }
+    /* il tema: dalla flash, gia' giusto al primo frame (la microSD si monta dopo) */
+    {
+        char ap[8] = "";
+        cfg_get("appearance", ap, sizeof(ap));
+        U.light = !strcmp(ap, "light");
+        spring_init(&U.light_t, U.light ? 1 : 0, 0.3f, 0.78f);
+        gfx_set_base_light(U.light);
+    }
     U.toggles[0] = U.toggles[1] = true;
     spring_set(&U.toggle_t[0], 1);
     spring_set(&U.toggle_t[1], 1);
@@ -2350,6 +2404,7 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         spring_step(&U.btn_scale[i], dt);
         spring_step(&U.sw_t[i], dt);
     }
+    spring_step(&U.light_t, dt);
     spring_step(&U.knob_s, dt);
     spring_step(&U.bright_s, dt);
 #if NUCLEO_BOARD_ILI9341
@@ -2422,8 +2477,13 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         U.standby = 2;
     }
 
-    /* Scena */
+    /* Scena: il tema del sistema, il fondo come quello che copre lo schermo */
     gfx_begin();
+    gfx_set_light(U.light);
+    {
+        const bool full_app = U.app >= 0 && U.app_p.x >= 0.999f && !lock_covers();
+        gfx_set_base_light(full_app ? app_light(U.app) : U.light);
+    }
     if (lock_covers()) {
         lock_draw();                /* la schermata di blocco copre tutto: sotto non si disegna */
         return;
@@ -2460,10 +2520,13 @@ void ui_frame(float now, float dt, const touch_state_t *t)
         }
     }
     draw_app();
+    /* sopra l'app la barra di stato e gli avvisi di NucleoUI hanno il suo aspetto */
+    gfx_set_light(U.app >= 0 ? app_light(U.app) : U.light);
     if (covered && !app_fullscreen(U.app)) {
         draw_status_bar(1, false);
     }
     nui_overlay_draw(0, 0);         /* avvisi, menu e richieste di NucleoUI, sopra l'app (o la home) */
+    gfx_set_light(U.light);
     draw_cc();
     draw_hud();
     lock_draw();

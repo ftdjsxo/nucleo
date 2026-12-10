@@ -28,6 +28,9 @@ enum {
     NFProcessNoSwap = 1 << 0,           /* in background resta in RAM (chi suona, chi scarica) */
     NFProcessNoKill = 1 << 1,           /* il sistema non la chiude per fare posto ad altre */
     NFProcessPriority = 1 << 2,         /* ha la precedenza sugli altri processi */
+    /* l'aspetto: senza nessuno dei due segue il tema del sistema (Impostazioni > Light mode) */
+    NFProcessDarkAppearance = 1 << 3,   /* sempre scura (film, giochi, foto) */
+    NFProcessLightAppearance = 1 << 4,  /* sempre chiara */
 };
 
 typedef struct {

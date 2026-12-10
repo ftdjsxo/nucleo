@@ -698,4 +698,5 @@ const app_t app_water = {
     .frame = water_frame,
     .draw = water_draw,
     .touch = water_touch,
+    .appearance = APPEARANCE_DARK,          /* entitlement: resta scura anche nel tema chiaro */
 };

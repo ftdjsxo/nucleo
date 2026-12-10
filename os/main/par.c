@@ -1003,6 +1003,8 @@ static void par_frame(float now, float dt)
         nui_host_frame(&p->host, now, dt);
         nk_set_current(prev);
         app_par.fullscreen = p->host.fullscreen;
+        app_par.appearance = (p->man.flags & NFProcessDarkAppearance) ? APPEARANCE_DARK
+                             : (p->man.flags & NFProcessLightAppearance) ? APPEARANCE_LIGHT : APPEARANCE_SYSTEM;
     }
 }
 

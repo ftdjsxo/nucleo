@@ -468,7 +468,12 @@ legge da li' a pezzi. La risposta si legge byte per byte mentre arriva (i blocch
 loro firme tornano invariati, come vuole l'API). Modello di base Claude Opus 5.5 (effort low), Sonnet 5.5
 e Haiku 5.5 dal menu. `tools/claudesim.py` simula l'API per l'emulatore. Per le app l'SDK ha ora la rete
 (`NFHTTPRequest*`, `NFNetworkUse`, gli eventi `didConnectToNetwork` / `isNegotiating` /
-`didLoseConnection`, `NFWebFormPresent`). Chiusura dal bordo basso: se l'app ha comandi in fondo o la
+`didLoseConnection`, `NFWebFormPresent`). Tema chiaro (Impostazioni > Light mode, salvato nella flash): tutto il
+sistema diventa chiaro, tastiera e app dell'SDK comprese; i grigi si invertono, i colori veri (accento,
+verde di Spotify) e le immagini restano. Un'app puo' forzare il suo aspetto nell'entitlement:
+`appearance = APPEARANCE_DARK` per quelle di sistema (Spotify, Terminale, 3D, Water),
+`NFProcessDarkAppearance` / `NFProcessLightAppearance` in `NUCLEO_APP` per le `.par` (Video). Chiusura dal
+bordo basso: se l'app ha comandi in fondo o la
 tastiera aperta, il primo swipe accende solo la barra e il secondo, entro 3 s, chiude (come iOS a schermo
 intero).
 

@@ -1025,4 +1025,5 @@ const app_t app_spotify = {
     .touch = spot_touch,
     .ready = spot_ready,
     .defers_home = spot_defers_home,
+    .appearance = APPEARANCE_DARK,          /* entitlement: resta scura anche nel tema chiaro */
 };

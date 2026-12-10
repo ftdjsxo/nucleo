@@ -621,4 +621,5 @@ const app_t app_3d = {
     .frame = a3d_frame,
     .draw = a3d_draw,
     .touch = a3d_touch,
+    .appearance = APPEARANCE_DARK,          /* entitlement: resta scura anche nel tema chiaro */
 };

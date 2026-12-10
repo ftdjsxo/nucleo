@@ -52,6 +52,17 @@ void gfx_clip(float x0, float y0, float x1, float y1);
 void gfx_noclip(void);
 void gfx_get_clip(int *x0, int *y0, int *x1, int *y1);   /* il ritaglio di adesso (per rimetterlo) */
 void gfx_layer_alpha(float a);          /* moltiplica l'opacita' dei comandi successivi */
+/*
+ * Tema chiaro. Con gfx_set_light(true) i colori grigi dei comandi successivi si invertono (nero -> bianco,
+ * testo chiaro -> scuro, i grigi delle schede -> grigi chiari); i colori veri (accento, verde, rosso) e i
+ * pixel delle immagini (gfx_custom) restano. La shell lo accende per il sistema e lo cambia intorno a
+ * un'app che forza il suo aspetto. gfx_set_base_light: il fondo delle strisce (bianco o nero).
+ * gfx_invalidate: il prossimo frame si ridisegna tutto (dopo un cambio di tema).
+ */
+void gfx_set_light(bool on);
+bool gfx_get_light(void);
+void gfx_set_base_light(bool on);
+void gfx_invalidate(void);
 float gfx_get_layer_alpha(void);
 /* Clip di base, in pixel interi: anche gfx_clip e gfx_noclip restano dentro questa zona */
 void gfx_base_clip(int x0, int y0, int x1, int y1);

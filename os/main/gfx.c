@@ -446,8 +446,44 @@ void gfx_layer_alpha(float a)
     s_layer = a < 0 ? 0 : (a > 1 ? 1 : a);
 }
 
+static bool s_light;                    /* tema chiaro per i comandi che arrivano */
+static uint16_t s_fill;                 /* il fondo delle strisce (ordine del pannello) */
+
+void gfx_set_light(bool on)
+{
+    s_light = on;
+}
+
+bool gfx_get_light(void)
+{
+    return s_light;
+}
+
+void gfx_set_base_light(bool on)
+{
+    s_fill = on ? 0xFFFF : 0;
+}
+
+/* un grigio (i tre canali vicini) con la luminosita' rovesciata; un colore vero resta com'e' */
+static uint16_t light_color(uint16_t c)
+{
+    const int r = (c >> 11) & 31, g = (c >> 5) & 63, b = c & 31;
+    const int r8 = r << 3 | r >> 2, g8 = g << 2 | g >> 4, b8 = b << 3 | b >> 2;
+    const int mx = r8 > g8 ? (r8 > b8 ? r8 : b8) : (g8 > b8 ? g8 : b8);
+    const int mn = r8 < g8 ? (r8 < b8 ? r8 : b8) : (g8 < b8 ? g8 : b8);
+    if (mx - mn > 24) {
+        return c;
+    }
+    /* grigio neutro: in RGB565 il verde ha un bit in piu', invertire i canali da soli darebbe un grigio rosa */
+    const int v = 255 - (r8 + g8 + b8) / 3;
+    return RGB(v, v, v);
+}
+
 static gcmd_t *push(uint8_t type, uint16_t color, float alpha, grect_t bbox)
 {
+    if (s_light) {
+        color = light_color(color);
+    }
     alpha *= s_layer;
     if (alpha <= 0.002f || s_count >= GFX_MAX_CMDS) {
         return NULL;
@@ -1232,7 +1268,7 @@ static void IRAM_ATTR raster_custom(const target_t *t, grect_t R, const gcmd_t *
 static void IRAM_ATTR render_strip(uint16_t *buf, grect_t S, const gcmd_t *list, int n)
 {
     const target_t t = { buf, S.x1 - S.x0, S.x0, S.y0 };
-    fill_row(buf, (S.x1 - S.x0) * (S.y1 - S.y0), 0);       /* fondo nero */
+    fill_row(buf, (S.x1 - S.x0) * (S.y1 - S.y0), s_fill);  /* fondo: nero, o bianco nel tema chiaro */
     for (int i = 0; i < n; i++) {
         const gcmd_t *c = &list[i];
         const grect_t R = rect_isect(c->bbox, S);
@@ -1502,6 +1538,11 @@ static int dirty_zones(const grect_t *R, int nr, grect_t out[2])
     out[0] = C[0];
     out[1] = nc > 1 ? C[1] : C[0];
     return nc;
+}
+
+void gfx_invalidate(void)
+{
+    s_first = true;
 }
 
 void gfx_present(bool full, gfx_stats_t *st)

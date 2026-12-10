@@ -46,7 +46,11 @@ typedef struct {
        vuole allora due swipe, come iOS a schermo intero: il primo accende la barra (e il tocco resta
        all'app), il secondo entro 3 s chiude. Con la tastiera aperta (keyboard) e' sempre cosi' */
     bool (*defers_home)(void);
+    /* l'aspetto (entitlement): 0 segue il tema del sistema, 1 sempre scura (Spotify, i giochi, i film), 2 sempre
+       chiara */
+    int8_t appearance;
 } app_t;
+enum { APPEARANCE_SYSTEM, APPEARANCE_DARK, APPEARANCE_LIGHT };
 
 extern const app_t app_3d, app_water, app_piano, app_music, app_video, app_photos, app_files, app_spotify, app_terminal;
 /* una sessione SSH aperta (termapp.c): lo standby non spegne la radio */

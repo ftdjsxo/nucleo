@@ -13,7 +13,7 @@
 #include <string.h>
 #include <strings.h>
 
-NUCLEO_APP("Video", "\x7F\x51\x59\x5D\x59\x51\x7F", "mp4", 0, 12 * 1024);
+NUCLEO_APP("Video", "\x7F\x51\x59\x5D\x59\x51\x7F", "mp4", NFProcessDarkAppearance, 12 * 1024);
 
 #define VIDEOS 32
 
