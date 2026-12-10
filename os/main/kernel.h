@@ -19,6 +19,9 @@ typedef struct kservice {
     uint32_t linger_ms;             /* resta acceso cosi' a lungo dopo l'ultimo rilascio */
     bool (*start)(void);            /* false se non parte (RAM): tutto quello che ha preso e' reso */
     void (*stop)(void);
+    /* se c'e': true quando qualcuno l'ha appena chiesto ma la richiesta non e' ancora arrivata al servizio
+       (la radio: wifi_use dalla UI): il kernel non lo spegne ne' per fare posto ne' a fine linger */
+    bool (*wanted)(void);
     /* del kernel */
     int users;
     bool running;

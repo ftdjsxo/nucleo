@@ -51,7 +51,9 @@ static const nk_export_t EXPORTS[] = {
     E(NFFileMove), E(NFFileCopy), E(NFPathName), E(NFPathExtension),
     E(NFDataCreate), E(NFDataCreateWithContentsOfFile), E(NFDataLength), E(NFDataSetLength), E(NFDataBytes),
     E(NFDataWriteToFile),
-    E(NFDefaultsInt), E(NFDefaultsSetInt), E(NFDefaultsString), E(NFDefaultsSetString),
+    E(NFDefaultsInt), E(NFDefaultsSetInt), E(NFDefaultsString), E(NFDefaultsSetString), E(NFDefaultsSetProtection),
+    E(NFLibraryAvailable), E(NFLibraryWrite), E(NFLibraryAppend), E(NFLibraryRead), E(NFLibrarySize), E(NFLibraryRemove),
+    E(NFKeychainGet), E(NFKeychainSet),
     E(NFTimeMicros), E(NFLog), E(NFMemoryAvailable),
     /* NucleoUI */
     E(NUIColorAccent), E(NUITextWidth), E(NUIScreenWidth), E(NUIScreenHeight), E(NUISpringStep),

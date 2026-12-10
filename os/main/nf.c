@@ -20,6 +20,8 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "nvs.h"
+#include "freertos/semphr.h"
+#include "library.h"
 #include "nk.h"
 #include "runloop.h"
 
@@ -643,10 +645,179 @@ nk_proc_t *nf_data_owner(const NFData *d)
 
 /* ---------------------------------------------------------------- preferenze */
 
+/*
+ * Con la microSD le preferenze di un'app stanno in /Library/<App>/<App>.state: righe "chiave=valore" (a
+ * capo e barra rovesciata scritti \n e \\), in chiaro o cifrato come sceglie l'app (NFDefaultsSetProtection),
+ * come le user defaults di iOS. Il file si legge una volta quando l'app lo chiede e resta in RAM; ogni
+ * modifica si scrive in background (NFUtilityThread): la UI non aspetta mai la scheda. Una chiave che il
+ * .state non ha ancora si cerca nella flash, dove stanno le preferenze di prima della scheda (e dove vanno
+ * quando la scheda non c'e').
+ */
+#define STATE_MAX 2048
+
+static struct {
+    SemaphoreHandle_t mx;
+    char app[24];
+    char *text;                         /* il .state in RAM: righe "chiave=valore\n" */
+    size_t len;
+    bool loaded;
+    bool encrypted;
+} D;
+
+static const char *app_name(void)
+{
+    return nk_current() ? nk_proc_name(nk_current()) : "System";
+}
+
+static void d_lock(void)
+{
+    if (!D.mx) {
+        D.mx = xSemaphoreCreateRecursiveMutex();
+    }
+    xSemaphoreTakeRecursive(D.mx, portMAX_DELAY);
+}
+
+static void d_unlock(void)
+{
+    xSemaphoreGiveRecursive(D.mx);
+}
+
+/* il .state dell'app di adesso in RAM (sotto d_lock); false senza scheda */
+static bool state_load(void)
+{
+    if (!lib_ready()) {
+        return false;
+    }
+    const char *app = app_name();
+    if (D.loaded && !strcmp(D.app, app)) {
+        return true;
+    }
+    free(D.text);
+    D.text = calloc(1, STATE_MAX + 1);
+    D.len = 0;
+    D.loaded = false;
+    D.encrypted = false;
+    if (!D.text) {
+        return false;
+    }
+    snprintf(D.app, sizeof(D.app), "%s", app);
+    char name[40];
+    snprintf(name, sizeof(name), "%s.state", app);
+    const int n = lib_read(app, name, 0, D.text, STATE_MAX);
+    D.len = n > 0 ? (size_t) n : 0;
+    D.text[D.len] = 0;
+    D.loaded = true;
+    return true;
+}
+
+/* il valore della chiave (gia' senza i caratteri di fuga); false se il .state non ce l'ha */
+static bool state_get(const char *key, char *out, size_t n)
+{
+    const size_t kl = strlen(key);
+    for (const char *l = D.text; l && *l;) {
+        const char *e = strchr(l, '\n');
+        const size_t ll = e ? (size_t) (e - l) : strlen(l);
+        if (ll > kl && !strncmp(l, key, kl) && l[kl] == '=') {
+            size_t o = 0;
+            for (const char *v = l + kl + 1; v < l + ll && o + 1 < n; v++) {
+                if (*v == '\\' && v + 1 < l + ll) {
+                    v++;
+                    out[o++] = *v == 'n' ? '\n' : *v;
+                } else {
+                    out[o++] = *v;
+                }
+            }
+            out[o] = 0;
+            return true;
+        }
+        l = e ? e + 1 : NULL;
+    }
+    return false;
+}
+
+typedef struct {
+    char app[24];
+    char *text;
+    size_t len;
+    bool encrypted;
+} state_save_t;
+
+static void state_save_job(void *data)
+{
+    const state_save_t *j = data;
+    char name[40];
+    snprintf(name, sizeof(name), "%s.state", j->app);
+    if (!lib_write(j->app, name, j->text, j->len, j->encrypted)) {
+        ESP_LOGW(TAG, "%s: preferenze non scritte sulla scheda", j->app);
+    }
+    free(j->text);
+}
+
+/* scrive la chiave nel .state in RAM e lo salva in background */
+static bool state_set(const char *key, const char *val)
+{
+    if (!state_load()) {
+        return false;
+    }
+    char *nt = calloc(1, STATE_MAX + 1);
+    if (!nt) {
+        return false;
+    }
+    size_t o = 0;
+    const size_t kl = strlen(key);
+    for (const char *l = D.text; *l;) {
+        const char *e = strchr(l, '\n');
+        const size_t ll = e ? (size_t) (e - l) + 1 : strlen(l);
+        if (!(ll > kl && !strncmp(l, key, kl) && l[kl] == '=') && o + ll <= STATE_MAX) {
+            memcpy(nt + o, l, ll);
+            o += ll;
+        }
+        l += ll;
+    }
+    if (o && nt[o - 1] != '\n' && o < STATE_MAX) {
+        nt[o++] = '\n';
+    }
+    /* la riga nuova, con i caratteri di fuga */
+    char line[256];
+    size_t k = (size_t) snprintf(line, sizeof(line), "%s=", key);
+    for (const char *v = val; *v && k + 3 < sizeof(line); v++) {
+        if (*v == '\n' || *v == '\\') {
+            line[k++] = '\\';
+            line[k++] = *v == '\n' ? 'n' : '\\';
+        } else {
+            line[k++] = *v;
+        }
+    }
+    line[k++] = '\n';
+    if (o + k > STATE_MAX) {
+        free(nt);
+        return false;
+    }
+    memcpy(nt + o, line, k);
+    o += k;
+    nt[o] = 0;
+    if (D.len == o && !memcmp(D.text, nt, o)) {
+        free(nt);                       /* uguale: niente da scrivere */
+        return true;
+    }
+    free(D.text);
+    D.text = nt;
+    D.len = o;
+    state_save_t j = { .len = o, .encrypted = D.encrypted, .text = malloc(o + 1) };
+    snprintf(j.app, sizeof(j.app), "%s", D.app);
+    if (j.text) {
+        memcpy(j.text, nt, o + 1);
+        if (!rl_async(QOS_UTILITY, state_save_job, &j, sizeof(j))) {
+            free(j.text);
+        }
+    }
+    return true;
+}
+
 static bool defaults_open(nvs_handle_t *h)
 {
     /* uno spazio NVS per app: "nd" e un hash del nome */
-    const char *name = nk_current() ? nk_proc_name(nk_current()) : "system";
+    const char *name = app_name();
     uint32_t x = 2166136261u;
     for (const char *s = name; *s; s++) {
         x = (x ^ (uint8_t) *s) * 16777619u;
@@ -656,23 +827,90 @@ static bool defaults_open(nvs_handle_t *h)
     return nvs_open(ns, NVS_READWRITE, h) == ESP_OK;
 }
 
-int32_t NFDefaultsInt(const char *key, int32_t def)
+static bool nvs_string(const char *key, char *out, size_t n)
 {
     nvs_handle_t h;
-    int32_t v = def;
+    bool ok = false;
     if (defaults_open(&h)) {
-        nvs_get_i32(h, key, &v);
+        size_t len = n;
+        ok = nvs_get_str(h, key, out, &len) == ESP_OK;
+        if (!ok) {
+            int32_t v;
+            if (nvs_get_i32(h, key, &v) == ESP_OK) {
+                snprintf(out, n, "%ld", (long) v);
+                ok = true;
+            }
+        }
         nvs_close(h);
     }
-    return v;
+    return ok;
+}
+
+void NFDefaultsSetProtection(NFLibraryProtection p)
+{
+    d_lock();
+    if (state_load()) {
+        D.encrypted = p == NFLibraryEncrypted;
+    }
+    d_unlock();
+}
+
+bool NFDefaultsString(const char *key, char *out, size_t n)
+{
+    if (!n) {
+        return false;
+    }
+    d_lock();
+    const bool ok = state_load() && state_get(key, out, n);
+    d_unlock();
+    return ok || nvs_string(key, out, n);
+}
+
+int32_t NFDefaultsInt(const char *key, int32_t def)
+{
+    char b[16];
+    if (!NFDefaultsString(key, b, sizeof(b))) {
+        return def;
+    }
+    char *end = NULL;
+    const long v = strtol(b, &end, 10);
+    return end && end != b ? (int32_t) v : def;
+}
+
+void NFDefaultsSetString(const char *key, const char *v)
+{
+    d_lock();
+    const bool done = state_set(key, v ? v : "");
+    d_unlock();
+    if (done) {
+        return;
+    }
+    nvs_handle_t h;
+    if (defaults_open(&h)) {
+        char cur[96];
+        size_t cl = sizeof(cur);
+        /* uguale: niente scrittura nella flash (ferma la cache di tutti e due i core, la UI salta) */
+        if (nvs_get_str(h, key, cur, &cl) != ESP_OK || strcmp(cur, v)) {
+            nvs_set_str(h, key, v);
+            nvs_commit(h);
+        }
+        nvs_close(h);
+    }
 }
 
 void NFDefaultsSetInt(const char *key, int32_t v)
 {
+    char b[16];
+    snprintf(b, sizeof(b), "%ld", (long) v);
+    d_lock();
+    const bool done = state_set(key, b);
+    d_unlock();
+    if (done) {
+        return;
+    }
     nvs_handle_t h;
     if (defaults_open(&h)) {
         int32_t cur;
-        /* uguale: niente scrittura nella flash (ferma la cache di tutti e due i core, la UI salta) */
         if (nvs_get_i32(h, key, &cur) != ESP_OK || cur != v) {
             nvs_set_i32(h, key, v);
             nvs_commit(h);
@@ -681,11 +919,58 @@ void NFDefaultsSetInt(const char *key, int32_t v)
     }
 }
 
-bool NFDefaultsString(const char *key, char *out, size_t n)
+/* ---------------------------------------------------------------- Library */
+
+bool NFLibraryAvailable(void)
+{
+    return lib_ready();
+}
+
+bool NFLibraryWrite(const char *name, const void *data, size_t n, NFLibraryProtection p)
+{
+    return lib_write(app_name(), name, data, n, p == NFLibraryEncrypted);
+}
+
+bool NFLibraryAppend(const char *name, const void *data, size_t n)
+{
+    return lib_append(app_name(), name, data, n);
+}
+
+int NFLibraryRead(const char *name, uint32_t offset, void *dst, size_t n)
+{
+    return lib_read(app_name(), name, offset, dst, n);
+}
+
+int32_t NFLibrarySize(const char *name)
+{
+    return lib_size(app_name(), name);
+}
+
+bool NFLibraryRemove(const char *name)
+{
+    return lib_remove(app_name(), name);
+}
+
+/* ---------------------------------------------------------------- portachiavi */
+
+/* i segreti dell'app nella flash: uno spazio NVS suo ("nk" e l'hash del nome), mai sulla scheda */
+static bool keychain_open(nvs_handle_t *h)
+{
+    const char *name = app_name();
+    uint32_t x = 2166136261u;
+    for (const char *s = name; *s; s++) {
+        x = (x ^ (uint8_t) *s) * 16777619u;
+    }
+    char ns[12];
+    snprintf(ns, sizeof(ns), "nk%08lx", (unsigned long) x);
+    return nvs_open(ns, NVS_READWRITE, h) == ESP_OK;
+}
+
+bool NFKeychainGet(const char *key, char *out, size_t n)
 {
     nvs_handle_t h;
     bool ok = false;
-    if (defaults_open(&h)) {
+    if (n && keychain_open(&h)) {
         size_t len = n;
         ok = nvs_get_str(h, key, out, &len) == ESP_OK;
         nvs_close(h);
@@ -693,18 +978,36 @@ bool NFDefaultsString(const char *key, char *out, size_t n)
     return ok;
 }
 
-void NFDefaultsSetString(const char *key, const char *v)
+bool NFKeychainSet(const char *key, const char *v)
 {
     nvs_handle_t h;
-    if (defaults_open(&h)) {
-        char cur[96];
-        size_t cl = sizeof(cur);
-        if (nvs_get_str(h, key, cur, &cl) != ESP_OK || strcmp(cur, v)) {
-            nvs_set_str(h, key, v);
-            nvs_commit(h);
-        }
-        nvs_close(h);
+    if (!keychain_open(&h)) {
+        return false;
     }
+    bool ok;
+    if (!v || !v[0]) {
+        const esp_err_t e = nvs_erase_key(h, key);
+        ok = e == ESP_OK || e == ESP_ERR_NVS_NOT_FOUND;
+    } else {
+        size_t cl = 0;
+        /* uguale: niente scrittura (la flash ferma la UI) */
+        const esp_err_t g = nvs_get_str(h, key, NULL, &cl);
+        ok = false;
+        if (g == ESP_OK && cl == strlen(v) + 1) {
+            char *c = malloc(cl);
+            if (c) {
+                size_t l2 = cl;
+                ok = nvs_get_str(h, key, c, &l2) == ESP_OK && !strcmp(c, v);
+                free(c);
+            }
+        }
+        if (!ok) {
+            ok = nvs_set_str(h, key, v) == ESP_OK;
+        }
+    }
+    ok = nvs_commit(h) == ESP_OK && ok;
+    nvs_close(h);
+    return ok;
 }
 
 /* ---------------------------------------------------------------- varie */

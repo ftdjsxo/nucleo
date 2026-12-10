@@ -72,7 +72,7 @@ typedef struct {
     float played_until;
     /* copertina mostrata: quella che arriva, quella che se ne va, e la dissolvenza fra le due */
     const uint16_t *cov_cur, *cov_prev;
-    const uint16_t *cov_cur_lo, *cov_prev_lo;
+    const uint16_t *cov_cur_b[SPOT_COVER_BANDS], *cov_prev_b[SPOT_COVER_BANDS];
     bool cover_hidden;
     uint32_t cov_ver;
     float cov_t;
@@ -194,7 +194,7 @@ static void bars(float x, float y, float s, uint16_t c, float a, float t, bool l
 
 typedef struct {
     const uint16_t *px;
-    const uint16_t *px_lo;          /* ESP32: le righe della meta' bassa (NULL: tutta in px) */
+    const uint16_t *band[SPOT_COVER_BANDS];     /* ESP32: le fasce di SPOT_COVER_BAND_ROWS righe */
     int x, y;
     int a;                          /* opacita' 0..32: sotto c'e' gia' quello che e' stato disegnato */
 } blit_t;
@@ -238,13 +238,12 @@ static void HOT_IRAM cover_raster(void *ctx, uint16_t *buf, int stride, int bx0,
     }
 #else
     /* ESP32: la copertina puo' stare nella IRAM, che si legge solo a parole da 32 bit (due pixel), e sta
-       in due meta' (righe 0..63 in px, 64..127 in px_lo) */
-    const int split = b->px_lo ? SPOT_COVER / 2 : SPOT_COVER;
+       in fasce di SPOT_COVER_BAND_ROWS righe */
     for (int y = ry0; cx0 < cx1 && y < ry1; y++) {
         uint16_t *d = buf + (y - by0) * stride + (cx0 - bx0);
         const int ly = y - b->y;
-        const volatile uint32_t *w = (const volatile uint32_t *) (ly < split ? b->px : b->px_lo);
-        const int row = (ly < split ? ly : ly - split) * SPOT_COVER;
+        const volatile uint32_t *w = (const volatile uint32_t *) b->band[ly / SPOT_COVER_BAND_ROWS];
+        const int row = (ly % SPOT_COVER_BAND_ROWS) * SPOT_COVER;
         for (int x = cx0 - b->x; x < cx1 - b->x; x++, d++) {
             const uint32_t v = w[(row + x) >> 1];
             const uint16_t px = (uint16_t) ((x & 1) ? v >> 16 : v);
@@ -336,12 +335,14 @@ static void draw_player(float ox, float oy)
     const blit_t *layers[2] = { NULL, NULL };
     if (S.cov_prev) {
         const int a = S.cov_cur ? 32 : (int) lroundf((1 - ease) * 32);
-        s_cover_blit[0] = (blit_t) { .px = S.cov_prev, .px_lo = S.cov_prev_lo, .x = covx, .y = covy, .a = a };
+        s_cover_blit[0] = (blit_t) { .px = S.cov_prev, .x = covx, .y = covy, .a = a };
+        memcpy(s_cover_blit[0].band, S.cov_prev_b, sizeof(S.cov_prev_b));
         layers[0] = a > 0 ? &s_cover_blit[0] : NULL;
     }
     if (S.cov_cur) {
         const int a = (int) lroundf(ease * 32);
-        s_cover_blit[1] = (blit_t) { .px = S.cov_cur, .px_lo = S.cov_cur_lo, .x = covx, .y = covy, .a = a };
+        s_cover_blit[1] = (blit_t) { .px = S.cov_cur, .x = covx, .y = covy, .a = a };
+        memcpy(s_cover_blit[1].band, S.cov_cur_b, sizeof(S.cov_cur_b));
         layers[1] = a > 0 ? &s_cover_blit[1] : NULL;
     }
     for (int k = 0; k < 2; k++) {
@@ -648,7 +649,8 @@ static void spot_app_open(void)
     spring_init(&S.idle_btn_s, 1, 0.3f, 0.7f);
     scroller_init(&S.list, 0, 0);
     S.cov_cur = S.cov_prev = NULL;
-    S.cov_cur_lo = S.cov_prev_lo = NULL;
+    memset(S.cov_cur_b, 0, sizeof(S.cov_cur_b));
+    memset(S.cov_prev_b, 0, sizeof(S.cov_prev_b));
     S.cov_ver = 0;
     S.cov_t = 1;
     S.vol_set = -1;
@@ -686,7 +688,8 @@ static void spot_frame(float now, float dt)
     if (lib > 0.999f) {
         if (S.cov_cur || S.cov_prev) {
             S.cov_cur = S.cov_prev = NULL;
-            S.cov_cur_lo = S.cov_prev_lo = NULL;
+            memset(S.cov_cur_b, 0, sizeof(S.cov_cur_b));
+            memset(S.cov_prev_b, 0, sizeof(S.cov_prev_b));
         }
         S.cover_hidden = true;
         spot_cover_visible(false);
@@ -704,9 +707,9 @@ static void spot_frame(float now, float dt)
         S.cov_ver = S.st.cover_ver;
         if (S.st.cover != S.cov_cur) {
             S.cov_prev = S.cov_cur;
-            S.cov_prev_lo = S.cov_cur_lo;
+            memcpy(S.cov_prev_b, S.cov_cur_b, sizeof(S.cov_cur_b));
             S.cov_cur = S.st.cover;
-            S.cov_cur_lo = S.st.cover_lo;
+            memcpy(S.cov_cur_b, S.st.cover_band, sizeof(S.cov_cur_b));
             S.cov_t = 0;
         }
     }
@@ -715,7 +718,7 @@ static void spot_frame(float now, float dt)
     if (S.cov_t >= 1) {
         S.cov_t = 1;
         S.cov_prev = NULL;
-        S.cov_prev_lo = NULL;
+        memset(S.cov_prev_b, 0, sizeof(S.cov_prev_b));
     }
     if (S.optimistic >= 0 && (now > S.optimistic_until || (S.st.playing == (S.optimistic == 1)))) {
         S.optimistic = -1;
@@ -804,6 +807,14 @@ void spotapp_test_list(bool on)
         open_list();
     } else {
         spring_to(&S.lib, 0);
+    }
+}
+
+/* la lista lanciata con un colpo di dito (vel in px/s, positiva verso il basso) */
+void spotapp_test_scroll(float vel)
+{
+    if (SUI) {
+        S.list.vel = vel;
     }
 }
 #endif

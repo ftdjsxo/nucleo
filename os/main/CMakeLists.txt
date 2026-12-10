@@ -3,7 +3,7 @@
 # - ESP32 (WROOM-32) + ILI9341: driver SPI di ESP-IDF, codice scalare, versione leggera (niente
 #   PSRAM: niente Video, Photos, Spotify, Sync). -D NUCLEO_LITE=1 da' la versione leggera anche
 #   sull'S3, per provarla nell'emulatore (con -D NUCLEO_GLASS_240=1 -D NUCLEO_NO_PIE=1).
-set(srcs "main.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
+set(srcs "main.c" "library.c" "gfx.c" "motion.c" "board.c" "ui.c" "font_sans.c" "app3d.c" "water.c" "piano.c" "photo.c" "photo_240.c"
          "autopilot.c" "vsync.c" "runloop.c" "kernel.c" "audio.c" "storage.c" "media.c" "music.c" "files.c" "lock.c"
          "clock.c" "picker.c" "dtpage.c" "swap.c" "nf.c" "nui.c" "nui_image.c" "nm_movie.c" "par.c" "kbd.c" "sdktest.c" "lcdsdtest.c")
 if(IDF_TARGET STREQUAL "esp32")

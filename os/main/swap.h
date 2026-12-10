@@ -46,7 +46,8 @@ bool swap_detach(void);                 /* prima di espellerla: niente parcheggi
 void swap_reopen(void);                 /* espulsione annullata: si torna a parcheggiare */
 void swap_lost(void);                   /* tolta senza espellerla: i blocchi parcheggiati sono persi */
 
-/* standby (main.c): nessun trasferimento mentre l'ESP32 dorme; dallo stesso task on e off */
+/* il lucchetto dei trasferimenti della scheda (swap e /Library, library.c): lo standby (main.c) lo tiene
+   mentre l'ESP32 dorme, perche' nessun trasferimento parta; dallo stesso task on e off */
 void swap_hold(bool on);
 /* totali dall'avvio: byte e microsecondi in uscita e in entrata */
 void swap_stats(uint32_t *out_bytes, uint32_t *out_us, uint32_t *in_bytes, uint32_t *in_us);

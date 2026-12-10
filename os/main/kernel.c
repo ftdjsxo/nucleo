@@ -134,7 +134,8 @@ static void tick_job(void *data)
     const int64_t now = esp_timer_get_time();
     lock();
     for (kservice_t *s = s_list; s; s = s->next) {
-        if (s->running && s->users == 0 && now - s->idle_since > (int64_t) s->linger_ms * 1000) {
+        if (s->running && s->users == 0 && !(s->wanted && s->wanted()) &&
+            now - s->idle_since > (int64_t) s->linger_ms * 1000) {
             const unsigned before = free_kb();
             s->stop();
             s->running = false;
@@ -151,7 +152,7 @@ static void k_pressure(size_t need)
     (void) need;
     lock();
     for (kservice_t *s = s_list; s; s = s->next) {
-        if (s->running && s->users == 0) {
+        if (s->running && s->users == 0 && !(s->wanted && s->wanted())) {
             const unsigned before = free_kb();
             s->stop();
             s->running = false;

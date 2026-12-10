@@ -50,7 +50,9 @@ static struct {
     QueueHandle_t q;
     portMUX_TYPE lock;
     wifi_info_t info;
-    int users;                      /* del task di rete: quante richieste d'uso aperte */
+    int users;                      /* del task di rete: 1 se la radio e' presa per chi la vuole */
+    int wants;                      /* le richieste d'uso aperte (wifi_use), contate subito sotto lock */
+    int64_t retry_us;               /* radio non partita (RAM): il prossimo tentativo */
     bool base_ready;
     bool want;                      /* c'e' una rete da raggiungere */
     volatile bool standby;          /* radio ferma per lo standby: le disconnessioni non si riprovano */
@@ -533,6 +535,7 @@ static void radio_scan(void)
    piccoli) piu' un margine per i primi pacchetti; .ram qui sotto e' il picco con traffico pieno */
 #define RADIO_ROOM  (24 * 1024)
 
+static bool radio_wanted(void);
 static kservice_t s_radio = {
     .name = "wifi",
     .ram = 40 * 1024,
@@ -543,6 +546,7 @@ static kservice_t s_radio = {
 #endif
     .start = radio_start,
     .stop = radio_stop,
+    .wanted = radio_wanted,
 };
 
 void wifi_standby(bool sleep)
@@ -581,30 +585,48 @@ static void load_saved(void)
     N.want = ssid[0] != 0;
 }
 
-static void use(bool on)
+static bool radio_wanted(void)
 {
-    if (on) {
-        if (N.users++ == 0) {
-            if (!k_running(&s_radio)) {
-                /* la radio vuole ~26 KB: quello che non lavora (app in background, cache, servizi
-                   inattivi) va nello swap prima; resta in RAM solo cio' che e' attivo */
-                nk_make_room(RADIO_ROOM);
-            }
-            if (!k_acquire(&s_radio)) {
-                N.users = 0;
-                media_status_t ms;
-                media_status(&ms);
-                publish(WIFI_FAILED, ms.state == MEDIA_PLAYING ? "MUSIC IS USING THE MEMORY" : "NOT ENOUGH MEMORY");
-                return;
-            }
-#if CONFIG_NUCLEO_NET_EMULATOR
-            load_saved();
-            if (N.want) {
-                radio_connect();
-            }
-#endif
+    portENTER_CRITICAL(&N.lock);
+    const bool w = N.wants > 0;
+    portEXIT_CRITICAL(&N.lock);
+    return w;
+}
+
+/*
+ * Dal task di rete: la radio presa o resa secondo le richieste aperte. Le richieste si contano in wifi_use
+ * (sotto lock, subito), qui si riconcilia: un messaggio in piu' o in meno nella coda non sbilancia niente,
+ * e il task lo rifa' da solo ogni 3 s. Una radio che non parte per la RAM si riprova dopo 5 s.
+ */
+static void use_sync(void)
+{
+    const bool want = radio_wanted();
+    if (want && N.users == 0) {
+        if (esp_timer_get_time() < N.retry_us) {
+            return;
         }
-    } else if (N.users > 0 && --N.users == 0) {
+        if (!k_running(&s_radio)) {
+            /* la radio vuole ~26 KB: quello che non lavora (app in background, cache, servizi
+               inattivi) va nello swap prima; resta in RAM solo cio' che e' attivo */
+            nk_make_room(RADIO_ROOM);
+        }
+        if (!k_acquire(&s_radio)) {
+            N.retry_us = esp_timer_get_time() + 5000000LL;
+            media_status_t ms;
+            media_status(&ms);
+            publish(WIFI_FAILED, ms.state == MEDIA_PLAYING ? "MUSIC IS USING THE MEMORY" : "NOT ENOUGH MEMORY");
+            return;
+        }
+        N.users = 1;
+        N.retry_us = 0;
+#if CONFIG_NUCLEO_NET_EMULATOR
+        load_saved();
+        if (N.want) {
+            radio_connect();
+        }
+#endif
+    } else if (!want && N.users > 0) {
+        N.users = 0;
         k_release(&s_radio);        /* il kernel spegne la radio fra un minuto, se nessuno la riprende */
     }
 }
@@ -640,9 +662,10 @@ static void net_task(void *arg)
             if (N.info.state == WIFI_CONNECTED) {
                 update_rssi();
             }
+            use_sync();                 /* richieste e radio d'accordo anche se un messaggio e' mancato */
             bool quit = false;
             portENTER_CRITICAL(&s_net_lock);
-            if (!k_running(&s_radio) && uxQueueMessagesWaiting(N.q) == 0) {
+            if (!k_running(&s_radio) && !radio_wanted() && uxQueueMessagesWaiting(N.q) == 0) {
                 s_net_on = false;
                 quit = true;
             }
@@ -654,7 +677,7 @@ static void net_task(void *arg)
         }
         switch (o.op) {
         case OP_USE:
-            use(o.on);
+            use_sync();
             break;
         case OP_SCAN:
             if (k_running(&s_radio)) {
@@ -697,7 +720,16 @@ static void net_task(void *arg)
 
 static void post(const op_t *o)
 {
-    if (N.q && xQueueSend(N.q, o, 0) == pdTRUE) {
+    if (!N.q) {
+        return;
+    }
+    /* coda piena: un attimo di attesa; una richiesta d'uso persa la recupera comunque use_sync */
+    const bool sent = xQueueSend(N.q, o, pdMS_TO_TICKS(o->op == OP_USE ? 0 : 50)) == pdTRUE;
+    if (!sent && o->op != OP_USE) {
+        ESP_LOGW(TAG, "rete: richiesta %d persa (coda piena)", o->op);
+    }
+    /* il task deve esserci anche se il messaggio non e' entrato: e' lui che riconcilia */
+    {
         bool start = false;
         portENTER_CRITICAL(&s_net_lock);
         if (!s_net_on) {
@@ -713,7 +745,14 @@ static void post(const op_t *o)
 
 void wifi_use(bool on)
 {
-    const op_t o = { .op = OP_USE, .on = on };
+    portENTER_CRITICAL(&N.lock);
+    if (on) {
+        N.wants++;
+    } else if (N.wants > 0) {
+        N.wants--;
+    }
+    portEXIT_CRITICAL(&N.lock);
+    const op_t o = { .op = OP_USE };
     post(&o);
 }
 

@@ -75,14 +75,16 @@ static void unlock(void)
 
 /*
  * Il file con le funzioni di FatFs, non con open/read: nel profilo Rete la scheda e' montata senza lo
- * strato POSIX (storage.c). Il FIL (~560 byte) vive solo durante il trasferimento.
+ * strato POSIX (storage.c). Il FIL (~560 byte) vive solo durante il trasferimento. Sempre azzerato:
+ * se il file non c'e', f_open rende il buffer del FIL (buffer dinamici) anche se non l'ha mai preso, e
+ * con un FIL da malloc libererebbe un indirizzo a caso.
  */
 static char s_path[16];
 
 static FIL *file_open(BYTE mode)
 {
     snprintf(s_path, sizeof(s_path), "%s%s", storage_drive(), SWAP_NAME);
-    FIL *f = malloc(sizeof(FIL));
+    FIL *f = calloc(1, sizeof(FIL));
     if (f && f_open(f, s_path, mode) != FR_OK) {
         free(f);
         f = NULL;

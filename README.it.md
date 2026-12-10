@@ -449,6 +449,16 @@ riavvio a caldo: meno di un secondo, lo schermo resta acceso e l'app aperta rito
 - **Restano fuori:** Video, Photos e Sync, che vogliono la PSRAM. Non ci sta nemmeno una tastiera Bluetooth:
   il solo Bluetooth Classic sfora la RAM statica di 22 KB.
 
+**/Library sulla microSD.** Ogni app ha la sua cartella `/Library/<App>/`: il suo `<App>.state` (le
+preferenze, come le user defaults di iOS: righe `chiave=valore`) e i file che le servono per funzionare
+(cache, documenti). Cifrato o in chiaro lo sceglie l'app, file per file: cifrato vuol dire AES-128 con una
+chiave del dispositivo tenuta nella flash, quindi resta valido dopo il riavvio ma tolta la scheda non si
+legge altrove. I segreti (token, password, chiavi) non vanno sulla scheda: restano nella flash
+(`NFKeychain`). Senza scheda le preferenze stanno nella flash come prima. API dell'SDK: `NFLibrary*`,
+`NFDefaults*`, `NFKeychain*` in `NucleoFoundation.h`. Spotify ci tiene le copertine: ogni immagine si
+scarica a pezzi in `/Library/Spotify/Caches` (uno scaricamento interrotto riprende da dove era), si
+decodifica da li' e resta pronta sulla scheda, cifrata; in RAM c'e' solo quello che si vede.
+
 ### Caricarlo, passo per passo
 
 1. **Strumenti (macOS):** ESP-IDF v5.5 in `~/esp/esp-idf` (o `$IDF_PATH`), poi `tools/setup.sh` per il resto.

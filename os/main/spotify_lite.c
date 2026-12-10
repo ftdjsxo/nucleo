@@ -23,6 +23,7 @@
 #include "esp_http_server.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
+#include "esp_rom_crc.h"
 #include "esp_timer.h"
 #include "runloop.h"
 #include "net.h"
@@ -30,6 +31,7 @@
 #include "wifi.h"
 #include "sjson.h"
 #include "swap.h"
+#include "library.h"
 #include "nk.h"
 #include "spotify.h"
 #include "esp32/rom/tjpgd.h"
@@ -93,33 +95,35 @@ typedef struct {
     spot_device_t dev[SPOT_DEVICES];
     int ndev;
     spot_device_t cur;
-    int cover_tries;
-    char cover_tried[160];              /* l'ultima copertina tentata: i tentativi si contano per lei */
     char img_url[160], img_pending[160];
     int img_best, img_w, img_idx;
-    char cover_url[160];                /* la copertina mostrata */
+    char cover_src[160];                /* la copertina del brano (dall'ultima lettura riuscita dello stato) */
 } spot_mem_t;
 static spot_mem_t *M;
 
 /*
- * Miniature delle playlist (solo con lo swap): come le celle di una tabella, in RAM ci sono solo quelle
- * delle righe sullo schermo (e le due dopo), al piu' THUMB_RAM, nella IRAM accanto alla copertina se
- * c'e' posto. Quelle che escono vanno nello swap e tornano da li' senza riscaricarle. Le scarica il task
- * di Spotify nei tempi morti fra una chiamata e l'altra; la memoria di una miniatura la libera solo la UI
+ * Miniature delle playlist (solo con la microSD): come le celle di una tabella, in RAM ci sono solo quelle
+ * delle righe sullo schermo (e le due dopo), al piu' THUMB_RAM, nella IRAM se c'e' posto. Ognuna passa
+ * dalla scheda (img_prepare): scaricata la prima volta, poi pronta nella cache; quando la sua riga esce
+ * dallo schermo la RAM si rende e basta, e torna da li' senza rete. Le carica il task di Spotify nei
+ * tempi morti fra una chiamata e l'altra; la memoria di una miniatura la libera solo la UI
  * (spot_want_thumbs), quando la sua riga non si disegna: il raster non legge mai memoria resa.
  */
-#define TKEY        81                  /* 'i' + 20 byte (i.scdn.co/image/<id>), 'm' + 80 (mosaico 2x2), 'u' + indirizzo */
+#define TKEY        81                  /* 'i' + 20 byte (i.scdn.co/image/<id>), 'm' + 80 (mosaico 2x2), 'u' + indirizzo,
+                                           'h' + hash (indirizzo lungo, per intero in lurl) */
 #define THUMB_RAM   8
 #define THUMB_BYTES (SPOT_THUMB * SPOT_THUMB * 2)
-enum { T_NONE, T_RAM, T_PARKED, T_FAILED, T_STALE, T_STALE2 };     /* STALE2: gia' non si disegna, si rende */
+enum { T_NONE, T_RAM, T_FAILED, T_STALE, T_STALE2 };     /* STALE2: gia' non si disegna, si rende */
 typedef struct {
     uint8_t key[SPOT_PLAYLISTS][TKEY];
     uint16_t key_w[SPOT_PLAYLISTS];     /* larghezza dell'immagine scelta */
     uint32_t key_hash[SPOT_PLAYLISTS];
-    uint32_t px_hash[SPOT_PLAYLISTS];   /* la chiave di quello che c'e' in px / nello swap */
+    uint32_t px_hash[SPOT_PLAYLISTS];   /* la chiave di quello che c'e' in px */
     uint32_t *px[SPOT_PLAYLISTS];
-    swap_id_t sid[SPOT_PLAYLISTS];
+    char *lurl[SPOT_PLAYLISTS];         /* gli indirizzi che non entrano nella chiave (chiave 'h') */
     volatile uint8_t st[SPOT_PLAYLISTS];
+    uint8_t fails[SPOT_PLAYLISTS];
+    int64_t again_us[SPOT_PLAYLISTS];   /* T_FAILED: quando si riprova (INT64_MAX: l'immagine non c'e') */
     volatile int want_lo, want_hi;
     int64_t retry_us;
     /* lettura delle playlist: l'immagine in esame */
@@ -127,28 +131,31 @@ typedef struct {
     char purl[200];
 } thumbs_t;
 static thumbs_t *T;
-static uint32_t *s_cover;                       /* SPOT_COVER x SPOT_COVER RGB565, ordine del pannello: */
-static uint32_t *s_cover_lo;                    /* meta' alta e meta' bassa, 16 KB ciascuna, dove c'e' posto */
-/* la copertina si vede (spot_cover_visible); con la lista davanti va nello swap o si rende */
+/* la copertina: SPOT_COVER x SPOT_COVER RGB565 (ordine del pannello) in fasce da 8 KB, dove c'e' posto */
+#define BAND_ROWS   SPOT_COVER_BAND_ROWS
+#define BAND_BYTES  (SPOT_COVER * BAND_ROWS * 2)
+static uint32_t *s_band[SPOT_COVER_BANDS];
+static uint32_t s_band_hash;                    /* l'immagine intera nelle fasce (0: nessuna) */
+/* la copertina si vede (spot_cover_visible); con la lista davanti la sua RAM si rende */
 static volatile bool s_cover_want = true;
-static swap_id_t s_cover_sid[2] = { -1, -1 };
-static bool s_cover_parked;
-static void cover_drop_parked(void);
-static void cover_policy(void);
+static uint32_t s_cover_dead;                   /* l'immagine non c'e' (404, formato): non si riprova */
+static uint32_t s_cover_fail_hash;
+static int s_cover_fails;
+static int64_t s_cover_retry_us;
+static uint32_t s_jpg_hash[2];                  /* il JPEG gia' intero sulla scheda: copertina, miniatura */
+static void cover_step(void);
 #define P (M->p)
 #define s_json (M->json)
 #define s_next (M->next)
 #define s_dev (M->dev)
 #define s_ndev (M->ndev)
 #define s_cur (M->cur)
-#define s_cover_tries (M->cover_tries)
-#define s_cover_tried (M->cover_tried)
 #define s_img_url (M->img_url)
 #define s_img_pending (M->img_pending)
 #define s_img_best (M->img_best)
 #define s_img_w (M->img_w)
 #define s_img_idx (M->img_idx)
-#define s_cover_url (M->cover_url)
+#define s_cover_src (M->cover_src)
 
 static bool mem_ready(void)
 {
@@ -173,18 +180,18 @@ static void mem_release(void *data)
         if (P.q) {
             vQueueDelete(P.q);
         }
-        heap_caps_free(s_cover);
-        heap_caps_free(s_cover_lo);
-        s_cover = NULL;
-        s_cover_lo = NULL;
-        cover_drop_parked();
+        for (int b = 0; b < SPOT_COVER_BANDS; b++) {
+            heap_caps_free(s_band[b]);
+            s_band[b] = NULL;
+        }
+        s_band_hash = 0;
         s_cover_want = true;
+        s_cover_dead = s_cover_fail_hash = 0;
+        s_jpg_hash[0] = s_jpg_hash[1] = 0;
         if (T) {
             for (int i = 0; i < SPOT_PLAYLISTS; i++) {
                 heap_caps_free(T->px[i]);
-                if (T->sid[i] >= 0) {
-                    swap_drop(T->sid[i]);
-                }
+                free(T->lurl[i]);
             }
             heap_caps_free(T);
             T = NULL;
@@ -260,7 +267,12 @@ static int request(esp_http_client_handle_t *hc, const char *url, esp_http_clien
             sjson_init(parse, parse->cb, parse->ctx);
         }
         if (esp_http_client_perform(c) == ESP_OK) {
-            return esp_http_client_get_status_code(c);
+            /* perform dice ok anche con il corpo a meta' (la connessione caduta, la RAM della radio): una
+               risposta incompleta e' un errore, se no una lista di 27 playlist ne pubblica 3 */
+            if (esp_http_client_is_complete_data_received(c)) {
+                return esp_http_client_get_status_code(c);
+            }
+            ESP_LOGW(TAG, "risposta interrotta a meta' (HTTP %d)", esp_http_client_get_status_code(c));
         }
         esp_http_client_cleanup(c);
         *hc = NULL;
@@ -495,8 +507,6 @@ static void poll_devices(void)
 
 /* ---------------------------------------------------------------- riproduzione */
 
-static bool load_cover(const char *url);
-
 /* copertina: l'immagine piu' piccola che sia almeno grande quanto quella sullo schermo */
 
 static void image_candidate(void)
@@ -593,6 +603,7 @@ static void poll_player(void)
         P.st.title[0] = P.st.artist[0] = P.st.device[0] = 0;
         P.st.error[0] = 0;
         portEXIT_CRITICAL(&P.lock);
+        s_cover_src[0] = 0;         /* niente copertina (cover_step) */
         return;
     }
     if (code != 200) {
@@ -611,83 +622,116 @@ static void poll_player(void)
     memcpy(n->dev, P.st.dev, sizeof(n->dev));
     n->ndev = P.st.ndev;
     n->cover = P.st.cover;
-    n->cover_lo = P.st.cover_lo;
+    memcpy(n->cover_band, P.st.cover_band, sizeof(n->cover_band));
     n->cover_ver = P.st.cover_ver;
     P.st = *n;
     portEXIT_CRITICAL(&P.lock);
-    if (strcmp(s_img_url, s_cover_url) && s_cover_want) {
-        snprintf(s_cover_url, sizeof(s_cover_url), "%s", s_img_url);
-        if (strcmp(s_img_url, s_cover_tried)) {
-            snprintf(s_cover_tried, sizeof(s_cover_tried), "%s", s_img_url);
-            s_cover_tries = 0;
-        }
-        if (s_img_url[0]) {
-            /* il buffer e' uno: prima la vecchia copertina sfuma (spotapp.c, 0,25 s), poi si riscrive */
-            if (P.st.cover) {
-                portENTER_CRITICAL(&P.lock);
-                P.st.cover = NULL;
-                P.st.cover_ver++;
-                portEXIT_CRITICAL(&P.lock);
-                vTaskDelay(pdMS_TO_TICKS(320));
-            }
-            /* un download interrotto (la rete, la RAM in quel momento): si riprova al giro dopo, due volte */
-            if (!load_cover(s_img_url) && ++s_cover_tries < 3) {
-                s_cover_url[0] = 0;
-            }
-        } else {
-            portENTER_CRITICAL(&P.lock);
-            P.st.cover = NULL;
-            P.st.cover_ver++;
-            portEXIT_CRITICAL(&P.lock);
-        }
-    }
+    /* la copertina la segue cover_step; una lettura fallita (sopra) non la cambia */
+    snprintf(s_cover_src, sizeof(s_cover_src), "%s", s_img_url);
 }
 
-/* ---------------------------------------------------------------- copertina */
+/* ---------------------------------------------------------------- immagini */
 
 /*
- * La copertina sta nella IRAM: nel profilo Rete ne restano 39 KB liberi che nessuno usa, mentre
- * la RAM dati e' tutta di radio e TLS. La IRAM si legge e si scrive solo a parole da 32 bit:
- * due pixel per parola (spotapp.c li legge cosi'). Il JPEG arriva in HTTP semplice (il server
- * delle immagini lo serve: niente seconda sessione TLS) e va dritto nel TJpgDec della ROM, che lo
- * chiede a pezzi e lo riduce gia' in decodifica: in RAM dati restano solo i suoi 3 KB di lavoro.
+ * Copertina e miniature. Il JPEG arriva in HTTP semplice (il server delle immagini lo serve: niente
+ * seconda sessione TLS) e va nel TJpgDec della ROM, che lo chiede a pezzi e lo riduce gia' in
+ * decodifica (3 KB di lavoro). L'immagine finita e' RGB565 gia' della misura dello schermo, nella IRAM
+ * se c'e' posto: la IRAM si legge e si scrive solo a parole da 32 bit, due pixel per parola (spotapp.c
+ * le legge cosi').
+ *
+ * Con la microSD ogni immagine passa da /Library/Spotify/Caches (library.h, file cifrati: dicono cosa si
+ * ascolta). Il JPEG si scarica a pezzi in un file (download): se la connessione cade si riprende da dove
+ * era rimasto, con Range, e intanto nessuna RAM grande e' occupata. Poi si decodifica leggendolo da li', e
+ * il risultato resta nella cache, anche dopo il riavvio: quando l'immagine torna sullo schermo si rilegge
+ * in pochi millisecondi, senza rete e senza decoder. Cosi' la RAM tiene solo quello che si vede, e lo
+ * rende appena esce. Senza scheda si decodifica mentre arriva dalla rete (niente miniature).
  */
 
+enum { IMG_OK, IMG_RETRY, IMG_GONE };
+#define LIB_APP     "Spotify"           /* /Library/Spotify: Caches/ (cifrati: dicono cosa si ascolta) */   /* riuscita; da riprovare (rete, RAM); l'immagine non c'e' (4xx, formato) */
+
+#define RA_BYTES    1024                /* lettura anticipata dal file del JPEG */
+#define DL_PIECE    2048                /* scaricamento: un pezzo sulla scheda ogni 2 KB */
+#define DL_MAX      (200 * 1024)
+
 typedef struct {
-    esp_http_client_handle_t h;
-    int out_w, out_h;                           /* immagine dopo la riduzione del decoder */
-    int ox, oy, side;                           /* il quadrato centrale che diventa la copertina */
-    uint32_t *dst;                              /* dove va (la copertina o una miniatura), a parole */
-    uint32_t *dst_lo;                           /* le righe da split in giu' (la copertina in due pezzi) */
-    int dside, split;                           /* il lato; la prima riga di dst_lo */
+    esp_http_client_handle_t h;         /* il JPEG dalla rete... */
+    const char *file;                   /* ...o dal suo file sulla scheda */
+    uint32_t fpos;
+    uint8_t *ra;
+    int ra_n, ra_i;
+    bool short_read;                    /* i dati sono finiti prima del JPEG */
+    int out_w, out_h;                   /* immagine dopo la riduzione del decoder */
+    int ox, oy, side;                   /* il quadrato centrale che diventa l'immagine */
+    uint8_t head[4];                    /* i primi byte (WebP, PNG: formati che la ROM non legge) */
+    uint32_t nread;
+    uint32_t **band;                    /* dove va, a fasce di `rows` righe, a parole */
+    int rows, dside;                    /* righe per fascia; il lato */
 } jpg_io_t;
+
+static uint32_t fnv(const void *p, size_t n)
+{
+    const uint8_t *b = p;
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < n; i++) {
+        h = (h ^ b[i]) * 16777619u;
+    }
+    return h ? h : 1;
+}
 
 static UINT jpg_in(JDEC *jd, BYTE *buf, UINT n)
 {
     jpg_io_t *io = jd->device;
     UINT got = 0;
     while (got < n) {
+        if (io->file) {
+            if (io->ra_i >= io->ra_n) {
+                const int k = lib_read(LIB_APP, io->file, io->fpos, io->ra, RA_BYTES);
+                if (k <= 0) {
+                    io->short_read = true;
+                    break;
+                }
+                io->fpos += (uint32_t) k;
+                io->ra_n = k;
+                io->ra_i = 0;
+            }
+            const UINT k = n - got < (UINT) (io->ra_n - io->ra_i) ? n - got : (UINT) (io->ra_n - io->ra_i);
+            for (UINT q = 0; q < k && io->nread + q < 4; q++) {
+                io->head[io->nread + q] = io->ra[io->ra_i + q];
+            }
+            io->nread += k;
+            if (buf) {
+                memcpy(buf + got, io->ra + io->ra_i, k);
+            }
+            io->ra_i += (int) k;
+            got += k;
+            continue;
+        }
         static char skip[64];
         char *dst = buf ? (char *) buf + got : skip;
         const int want = buf ? (int) (n - got) : (int) (n - got < sizeof(skip) ? n - got : sizeof(skip));
         const int k = esp_http_client_read(io->h, dst, want);
         if (k <= 0) {
+            io->short_read = true;
             break;
         }
+        for (int q = 0; q < k && io->nread + q < 4; q++) {
+            io->head[io->nread + q] = (uint8_t) dst[q];
+        }
+        io->nread += (uint32_t) k;
         got += (UINT) k;
     }
     return got;
 }
 
-static inline void cover_put(const jpg_io_t *io, int x, int y, uint16_t c)
+static inline void img_put(const jpg_io_t *io, int x, int y, uint16_t c)
 {
-    volatile uint32_t *w = y < io->split ? &io->dst[(y * io->dside + x) >> 1]
-                                         : &io->dst_lo[((y - io->split) * io->dside + x) >> 1];
+    volatile uint32_t *w = &io->band[y / io->rows][((y % io->rows) * io->dside + x) >> 1];
     const uint32_t v = *w;
     *w = (x & 1) ? (v & 0x0000FFFFu) | ((uint32_t) c << 16) : (v & 0xFFFF0000u) | c;
 }
 
-/* un blocco RGB888 del decoder: i pixel della copertina che vi cadono dentro (il piu' vicino) */
+/* un blocco RGB888 del decoder: i pixel dell'immagine che vi cadono dentro (il piu' vicino) */
 static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
 {
     const jpg_io_t *io = jd->device;
@@ -706,85 +750,443 @@ static UINT jpg_out(JDEC *jd, void *bitmap, JRECT *r)
             const int sx = io->ox + tx * sq / s - r->left;
             const uint8_t *p = px + (sy * bw + sx) * 3;
             const uint16_t c = (uint16_t) ((p[0] & 0xF8) << 8 | (p[1] & 0xFC) << 3 | p[2] >> 3);
-            cover_put(io, tx, ty, __builtin_bswap16(c));
+            img_put(io, tx, ty, __builtin_bswap16(c));
         }
     }
     return 1;
 }
 
-/* un JPEG dal server delle immagini, in HTTP semplice, decodificato a pezzi nel quadrato dst (side x side) */
-static bool decode_url(const char *url, uint32_t *dst, uint32_t *dst_lo, int side)
+/* le fasce a zero (a parole, volatile: il compilatore ne farebbe un memset a byte, e la IRAM li rifiuta) */
+static void bands_zero(uint32_t **band, int nb, size_t bytes)
 {
-    /* https -> http: il server delle immagini risponde anche senza TLS */
-    static char u[232];
-    snprintf(u, sizeof(u), "http%s", !strncmp(url, "https", 5) ? url + 5 : url + 4);
-    esp_http_client_config_t c = { .url = u, .timeout_ms = 8000, .buffer_size = 1024, .buffer_size_tx = 512 };
-    jpg_io_t io = { .h = esp_http_client_init(&c), .dst = dst, .dst_lo = dst_lo, .dside = side,
-                    .split = dst_lo ? side / 2 : side };
+    for (int b = 0; b < nb; b++) {
+        volatile uint32_t *w = band[b];
+        for (size_t k = 0; k < bytes / 4; k++) {
+            w[k] = 0;
+        }
+    }
+}
+
+/* il CRC delle fasce, letto a parole (anche dalla IRAM) */
+static uint32_t bands_crc(uint32_t *const *band, int nb, size_t bytes)
+{
+    uint32_t crc = 0;
+    for (int b = 0; b < nb; b++) {
+        const volatile uint32_t *w = band[b];
+        for (size_t k = 0; k < bytes / 4; k++) {
+            const uint32_t v = w[k];
+            crc = esp_rom_crc32_le(crc, (const uint8_t *) &v, 4);
+        }
+    }
+    return crc;
+}
+
+/* il JPEG gia' aperto (rete o file) decodificato nelle fasce dell'io */
+static int decode_jpg(jpg_io_t *io, const char *what)
+{
     void *pool = heap_caps_malloc(3100, MALLOC_CAP_8BIT);
+    if (!pool) {
+        return IMG_RETRY;
+    }
     JDEC jd;
-    bool ok = false;
-    if (io.h && pool && esp_http_client_open(io.h, 0) == ESP_OK && esp_http_client_fetch_headers(io.h) >= 0 &&
-        esp_http_client_get_status_code(io.h) == 200 && jd_prepare(&jd, jpg_in, pool, 3100, &io) == JDR_OK) {
+    JRESULT jr = jd_prepare(&jd, jpg_in, pool, 3100, io);
+    if (jr == JDR_OK) {
         /* la riduzione piu' forte che lascia l'immagine almeno grande quanto il quadrato */
+        const int side = io->dside;
         int k = 0;
         while (k < 3 && (int) (jd.width >> (k + 1)) >= side && (int) (jd.height >> (k + 1)) >= side) {
             k++;
         }
-        io.out_w = (int) jd.width >> k;
-        io.out_h = (int) jd.height >> k;
-        io.side = io.out_w < io.out_h ? io.out_w : io.out_h;
-        io.ox = (io.out_w - io.side) / 2;
-        io.oy = (io.out_h - io.side) / 2;
-        const JRESULT jr = jd_decomp(&jd, jpg_out, (BYTE) k);
-        ok = jr == JDR_OK;
-        ESP_LOGI(TAG, "%s %ux%u, ridotta di %d: %s", side == SPOT_COVER ? "copertina" : "miniatura", jd.width,
-                 jd.height, 1 << k, ok ? "ok" : "errore");
+        io->out_w = (int) jd.width >> k;
+        io->out_h = (int) jd.height >> k;
+        io->side = io->out_w < io->out_h ? io->out_w : io->out_h;
+        io->ox = (io->out_w - io->side) / 2;
+        io->oy = (io->out_h - io->side) / 2;
+        jr = jd_decomp(&jd, jpg_out, (BYTE) k);
+        if (jr == JDR_OK) {
+            ESP_LOGI(TAG, "%s %ux%u, ridotta di %d: ok", what, jd.width, jd.height, 1 << k);
+        } else {
+            ESP_LOGW(TAG, "%s %ux%u: errore %d%s", what, jd.width, jd.height, (int) jr,
+                     io->short_read ? ", dati finiti prima" : "");
+        }
     } else {
-        ESP_LOGW(TAG, "%s non scaricata", side == SPOT_COVER ? "copertina" : "miniatura");
+        const bool webp = !memcmp(io->head, "RIFF", 4), png = !memcmp(io->head, "\x89PNG", 4);
+        ESP_LOGW(TAG, "%s: %s (%d)%s", what, webp ? "e' un WebP, non un JPEG" : png ? "e' un PNG, non un JPEG" : "JPEG non letto",
+                 (int) jr, io->short_read ? ", dati finiti prima" : "");
+    }
+    heap_caps_free(pool);
+    if (jr == JDR_OK) {
+        return IMG_OK;
+    }
+    /* dati a meta' o RAM: si riprova; formato che la ROM non sa leggere (progressivo...): niente da fare */
+    return io->short_read || jr == JDR_INP || jr == JDR_MEM1 || jr == JDR_MEM2 || jr == JDR_INTR ? IMG_RETRY : IMG_GONE;
+}
+
+/* https -> http: il server delle immagini risponde anche senza TLS */
+static const char *plain_http(const char *url)
+{
+    static char u[232];
+    snprintf(u, sizeof(u), "http%s", !strncmp(url, "https", 5) ? url + 5 : url + 4);
+    return u;
+}
+
+static int http_class(int status)
+{
+    /* 4xx (tranne 408 e 429) e i rimandi (a https, che qui non si segue): l'immagine non c'e' */
+    return (status >= 300 && status < 500 && status != 408 && status != 429) ? IMG_GONE : IMG_RETRY;
+}
+
+/* senza scheda: decodificato mentre arriva dalla rete */
+static int decode_url(const char *url, uint32_t **band, int rows, int side, const char *what)
+{
+    esp_http_client_config_t c = { .url = plain_http(url), .timeout_ms = 8000, .buffer_size = 1024, .buffer_size_tx = 512 };
+    jpg_io_t io = { .h = esp_http_client_init(&c), .band = band, .rows = rows, .dside = side };
+    int res = IMG_RETRY, status = 0;
+    if (io.h) {
+        esp_http_client_set_header(io.h, "Accept", "image/jpeg");
+    }
+    if (io.h && esp_http_client_open(io.h, 0) == ESP_OK && esp_http_client_fetch_headers(io.h) >= 0 &&
+        (status = esp_http_client_get_status_code(io.h)) == 200) {
+        res = decode_jpg(&io, what);
+    } else {
+        res = status ? http_class(status) : IMG_RETRY;
+        ESP_LOGW(TAG, "%s non scaricata (HTTP %d)", what, status);
     }
     if (io.h) {
         esp_http_client_close(io.h);
         esp_http_client_cleanup(io.h);
     }
-    heap_caps_free(pool);
-    return ok;
+    return res;
 }
 
-static uint32_t *half_alloc(size_t n)
+/* i file della scheda di un'immagine: il JPEG scaricato e quella pronta (il posto viene dall'hash) */
+static const char *jpg_file(int kind)
+{
+    return kind ? "Caches/thumb.jpg" : "Caches/cover.jpg";
+}
+
+/*
+ * Il JPEG dalla rete nel file `file` della scheda, a pezzi da 2 KB. Se la connessione cade (la rete, la
+ * RAM della radio in quel momento) si riapre chiedendo solo il resto (Range: bytes=N-), anche al tentativo
+ * dopo (s_dl); un server che risponde 200 invece di 206 lo rimanda intero e si riparte da capo. Un comando
+ * dell'utente in coda lo ferma: si continua dopo, da dove era.
+ */
+static struct {
+    uint32_t hash;                      /* l'immagine del pezzo gia' scaricato (lib_size dice quanto) */
+} s_dl[2];
+
+static bool dl_interrupted(void)
+{
+    return !P.open || uxQueueMessagesWaiting(P.q) > 0;
+}
+
+static int download(const char *url, int kind, uint32_t hash, const char *what)
+{
+    const char *file = jpg_file(kind);
+    uint8_t *piece = heap_caps_malloc(DL_PIECE, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    if (!piece) {
+        return IMG_RETRY;
+    }
+    /* il pezzo gia' sulla scheda, se e' di questa immagine */
+    const int32_t was = s_dl[kind].hash == hash ? lib_size(LIB_APP, file) : 0;
+    uint32_t have = was > 0 ? (uint32_t) was : 0;
+    const uint32_t from = have;
+    int res = IMG_RETRY, status = 0, opens = 0;
+    for (int tries = 0; tries < 3 && res == IMG_RETRY && !dl_interrupted(); tries++) {
+        esp_http_client_config_t c = { .url = plain_http(url), .timeout_ms = 5000, .buffer_size = 1024, .buffer_size_tx = 512 };
+        esp_http_client_handle_t h = esp_http_client_init(&c);
+        if (!h) {
+            break;
+        }
+        /* il decoder della ROM legge solo JPEG: alcune immagini il server le darebbe in WebP */
+        esp_http_client_set_header(h, "Accept", "image/jpeg");
+        static char range[32];
+        if (have) {
+            snprintf(range, sizeof(range), "bytes=%u-", (unsigned) have);
+            esp_http_client_set_header(h, "Range", range);
+        }
+        int64_t len = -1;
+        status = 0;
+        if (esp_http_client_open(h, 0) == ESP_OK && (len = esp_http_client_fetch_headers(h)) >= 0) {
+            status = esp_http_client_get_status_code(h);
+            char *ct = NULL;
+            if (esp_http_client_get_header(h, "Content-Type", &ct) == ESP_OK && ct && strstr(ct, "webp")) {
+                ESP_LOGW(TAG, "%s: il server la da' come %s", what, ct);
+            }
+        }
+        opens++;
+        if (status == 200 || status == 206) {
+            if (status == 200) {
+                have = 0;                                       /* tutto da capo */
+            }
+            const int64_t total = len > 0 ? (int64_t) have + len : -1;
+            uint32_t fill = 0;
+            bool sd_ok = true;
+            for (;;) {
+                const int k = esp_http_client_read(h, (char *) piece + fill, (int) (DL_PIECE - fill));
+                if (k <= 0) {
+                    break;
+                }
+                fill += (uint32_t) k;
+                if (fill == DL_PIECE) {
+                    sd_ok = have ? lib_append(LIB_APP, file, piece, fill) : lib_write(LIB_APP, file, piece, fill, true);
+                    if (!sd_ok) {
+                        break;
+                    }
+                    have += fill;
+                    fill = 0;
+                    s_dl[kind].hash = hash;
+                    if (dl_interrupted()) {
+                        break;
+                    }
+                }
+                if (have + fill > DL_MAX) {
+                    break;
+                }
+            }
+            if (sd_ok && fill) {
+                sd_ok = have ? lib_append(LIB_APP, file, piece, fill) : lib_write(LIB_APP, file, piece, fill, true);
+                have += sd_ok ? fill : 0;
+            }
+            s_dl[kind].hash = sd_ok ? hash : 0;
+            const bool done = total > 0 ? (int64_t) have == total : esp_http_client_is_complete_data_received(h);
+            if (!sd_ok) {
+                ESP_LOGW(TAG, "%s: la scheda non scrive", what);
+                tries = 99;
+            } else if (have > DL_MAX) {
+                res = IMG_GONE;
+            } else if (done && have) {
+                res = IMG_OK;
+            }
+        } else if (status == 416 && have) {
+            have = 0;                                           /* il pezzo chiesto non c'e' piu': da capo */
+        } else if (status) {
+            res = http_class(status);
+        } else {
+            vTaskDelay(pdMS_TO_TICKS(300));                     /* niente connessione: un attimo */
+        }
+        esp_http_client_close(h);
+        esp_http_client_cleanup(h);
+    }
+    heap_caps_free(piece);
+    if (res == IMG_OK) {
+        s_dl[kind].hash = 0;
+        ESP_LOGI(TAG, "%s: %u KB sulla scheda%s", what, (unsigned) ((have + 1023) / 1024),
+                 opens > 1 || from ? " (ripresa dopo un'interruzione)" : "");
+    } else if (res == IMG_GONE) {
+        s_dl[kind].hash = 0;
+        ESP_LOGW(TAG, "%s non c'e' (HTTP %d)", what, status);
+    } else if (!dl_interrupted()) {
+        ESP_LOGW(TAG, "%s: scaricamento interrotto (HTTP %d, %u byte sulla scheda)", what, status, (unsigned) have);
+    }
+    return res;
+}
+
+static const char *ready_file(int kind, uint32_t hash, char out[24])
+{
+    /* un posto per hash: la cache non cresce oltre 48 copertine (1,5 MB) e 128 miniature (400 KB) */
+    snprintf(out, 24, kind ? "Caches/t%03u.rgb" : "Caches/c%02u.rgb", (unsigned) (hash % (kind ? 128u : 48u)));
+    return out;
+}
+
+typedef struct {
+    uint32_t hash, crc;
+} img_head_t;
+
+static bool ready_on_sd(int kind, uint32_t hash)
+{
+    char name[24];
+    img_head_t h;
+    return lib_read(LIB_APP, ready_file(kind, hash, name), 0, &h, sizeof(h)) == (int) sizeof(h) && h.hash == hash;
+}
+
+/*
+ * Prima fase, senza RAM grande: con la scheda l'immagine deve esserci pronta, o almeno il suo JPEG
+ * intero (se no si scarica). Senza scheda non c'e' niente da preparare.
+ */
+static int img_prepare(const char *url, uint32_t hash, int kind, const char *what)
+{
+    if (!lib_ready() || s_jpg_hash[kind] == hash || ready_on_sd(kind, hash)) {
+        return IMG_OK;
+    }
+    s_jpg_hash[kind] = 0;
+    const int r = download(url, kind, hash, what);
+    if (r == IMG_OK) {
+        s_jpg_hash[kind] = hash;
+    }
+    return r;
+}
+
+/* Seconda fase: l'immagine nelle fasce (gia' allocate). Dalla scheda se c'e', o dal JPEG, o dalla rete */
+static int img_load(const char *url, uint32_t hash, int kind, uint32_t **band, int nb, int rows, int side,
+                    const char *what)
+{
+    const size_t bb = (size_t) side * rows * 2;
+    if (!lib_ready()) {
+        bands_zero(band, nb, bb);
+        return decode_url(url, band, rows, side, what);
+    }
+    char name[24];
+    ready_file(kind, hash, name);
+    img_head_t h;
+    if (lib_read(LIB_APP, name, 0, &h, sizeof(h)) == (int) sizeof(h) && h.hash == hash) {
+        bool ok = true;
+        for (int b = 0; ok && b < nb; b++) {
+            ok = lib_read(LIB_APP, name, sizeof(h) + (uint32_t) (b * bb), band[b], bb) == (int) bb;
+        }
+        if (ok && bands_crc(band, nb, bb) == h.crc) {
+            if (kind == 0) {
+                ESP_LOGI(TAG, "%s dalla scheda", what);
+            }
+            return IMG_OK;
+        }
+        ESP_LOGW(TAG, "%s rovinata sulla scheda: si rifa'", what);
+        lib_remove(LIB_APP, name);
+    }
+    if (s_jpg_hash[kind] != hash) {
+        return IMG_RETRY;                                       /* il JPEG non c'e' piu': img_prepare */
+    }
+    bands_zero(band, nb, bb);
+    jpg_io_t io = { .file = jpg_file(kind), .band = band, .rows = rows, .dside = side };
+    io.ra = heap_caps_malloc(RA_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
+    const int r = io.ra ? decode_jpg(&io, what) : IMG_RETRY;
+    heap_caps_free(io.ra);
+    if (r == IMG_OK) {
+        /* pronta per la prossima volta; il JPEG non serve piu' */
+        h = (img_head_t) { hash, bands_crc(band, nb, bb) };
+        bool ok = lib_write(LIB_APP, name, &h, sizeof(h), true);
+        for (int b = 0; ok && b < nb; b++) {
+            ok = lib_append(LIB_APP, name, band[b], bb);
+        }
+        if (!ok) {
+            lib_remove(LIB_APP, name);
+        }
+        s_jpg_hash[kind] = 0;
+        lib_remove(LIB_APP, jpg_file(kind));
+    } else if (io.ra && (r == IMG_GONE || io.short_read)) {
+        s_jpg_hash[kind] = 0;                                   /* file a meta' o rovinato: si riscarica */
+    }
+    return r;
+}
+
+/* ---------------------------------------------------------------- copertina */
+
+static uint32_t *band_alloc(size_t n)
 {
     /* la IRAM vera (28 KB) se c'e' posto, letta e scritta a parole; altrimenti la RAM normale */
     uint32_t *p = heap_caps_malloc(n, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
     return p ? p : heap_caps_malloc(n, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
 }
 
-static bool load_cover(const char *url)
+static void cover_publish(bool on)
 {
-    if (!s_cover || !s_cover_lo) {
-        /* 32 KB in due pezzi da 16: interi non stanno nella IRAM (una regione da 28 KB) e nella RAM
-           normale, con la radio e TLS al lavoro, un blocco cosi' non c'e' quasi mai */
-        const size_t hn = SPOT_COVER * SPOT_COVER;          /* meta' copertina, 2 byte a pixel */
-        nk_make_room(hn);
-        if (!s_cover) {
-            s_cover = half_alloc(hn);
-        }
-        if (!s_cover_lo) {
-            s_cover_lo = half_alloc(hn);
-        }
-        if (!s_cover || !s_cover_lo) {
-            ESP_LOGW(TAG, "copertina: niente memoria (IRAM blocco %u, RAM blocco %u)",
-                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT),
-                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
-            return false;
-        }
-    }
-    const bool ok = decode_url(url, s_cover, s_cover_lo, SPOT_COVER);
     portENTER_CRITICAL(&P.lock);
-    P.st.cover = ok ? (const uint16_t *) s_cover : NULL;
-    P.st.cover_lo = ok ? (const uint16_t *) s_cover_lo : NULL;
+    P.st.cover = on ? (const uint16_t *) s_band[0] : NULL;
+    for (int b = 0; b < SPOT_COVER_BANDS; b++) {
+        P.st.cover_band[b] = on ? (const uint16_t *) s_band[b] : NULL;
+    }
     P.st.cover_ver++;
     portEXIT_CRITICAL(&P.lock);
-    return ok;
+}
+
+/* la RAM della copertina torna libera; prima la UI smette di leggerla (wait_ms: la sua dissolvenza) */
+static void cover_free(int wait_ms)
+{
+    if (P.st.cover) {
+        cover_publish(false);
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+    }
+    for (int b = 0; b < SPOT_COVER_BANDS; b++) {
+        heap_caps_free(s_band[b]);
+        s_band[b] = NULL;
+    }
+    s_band_hash = 0;
+}
+
+static void cover_failed(uint32_t want, int r)
+{
+    if (r == IMG_GONE) {
+        s_cover_dead = want;
+        return;
+    }
+    if (want != s_cover_fail_hash) {
+        s_cover_fail_hash = want;
+        s_cover_fails = 0;
+    }
+    /* 1, 2, 4, 8... fino a 20 s: la copertina arriva appena la rete o la RAM lo permettono */
+    const int sh = s_cover_fails < 5 ? s_cover_fails : 5;
+    const int ms = (1000 << sh) < 20000 ? (1000 << sh) : 20000;
+    s_cover_fails++;
+    s_cover_retry_us = esp_timer_get_time() + ms * 1000LL;
+}
+
+/*
+ * In RAM solo quello che si vede. La copertina del brano (s_cover_src) quando il lettore e' davanti:
+ * prima pronta sulla scheda (o scaricata, mentre quella di prima resta sullo schermo), poi le fasce e la
+ * lettura. Con la lista davanti le fasce si rendono: sulla scheda c'e' gia'. Un fallimento non e' mai
+ * definitivo (tranne un'immagine che non c'e'): si riprova con attese crescenti.
+ */
+static void cover_step(void)
+{
+    const bool any = s_band[0] || s_band[1] || s_band[2] || s_band[3];
+    if (!s_cover_want) {
+        if (any) {
+            cover_free(60);                                     /* la UI ha gia' lasciato i puntatori */
+            ESP_LOGI(TAG, "copertina: 32 KB alla RAM (%s)", lib_ready() ? "resta sulla scheda" : "si riscarichera'");
+        }
+        return;
+    }
+    const uint32_t want = s_cover_src[0] ? fnv(s_cover_src, strlen(s_cover_src)) : 0;
+    if (!want) {
+        if (any) {
+            cover_free(320);
+        }
+        return;
+    }
+    if ((want == s_band_hash && P.st.cover) || want == s_cover_dead ||
+        (want == s_cover_fail_hash && esp_timer_get_time() < s_cover_retry_us)) {
+        return;
+    }
+    static char url[160];
+    snprintf(url, sizeof(url), "%s", s_cover_src);
+    int r = img_prepare(url, want, 0, "copertina");
+    if (r != IMG_OK) {
+        cover_failed(want, r);
+        return;
+    }
+    /* la copertina di prima sfuma (0,25 s nella UI) prima che le sue fasce si riscrivano */
+    if (P.st.cover) {
+        cover_publish(false);
+        vTaskDelay(pdMS_TO_TICKS(320));
+    }
+    s_band_hash = 0;
+    bool all = true;
+    for (int b = 0; b < SPOT_COVER_BANDS; b++) {
+        if (!s_band[b]) {
+            nk_make_room(BAND_BYTES);
+            s_band[b] = band_alloc(BAND_BYTES);
+        }
+        all &= s_band[b] != NULL;
+    }
+    if (!all) {
+        if (want != s_cover_fail_hash || !s_cover_fails) {
+            ESP_LOGW(TAG, "copertina: niente RAM per le fasce (libera %u KB, blocco %u, IRAM %u): si riprova",
+                     (unsigned) (heap_caps_get_free_size(MALLOC_CAP_8BIT) / 1024),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_EXEC | MALLOC_CAP_32BIT));
+        }
+        cover_free(0);                                          /* le fasce prese servono ad altri intanto */
+        cover_failed(want, IMG_RETRY);
+        return;
+    }
+    r = img_load(url, want, 0, s_band, SPOT_COVER_BANDS, BAND_ROWS, SPOT_COVER, "copertina");
+    if (r == IMG_OK) {
+        s_band_hash = want;
+        s_cover_fails = 0;
+        cover_publish(true);
+    } else {
+        cover_failed(want, r);
+    }
 }
 
 /* ---------------------------------------------------------------- playlist */
@@ -829,6 +1231,12 @@ static bool key_from_url(const char *url, uint8_t key[TKEY])
     const char *im = strstr(url, "/image/");
     if (im && strlen(im + 7) >= 40 && hex_in(im + 7, key + 1, 20)) {
         key[0] = 'i';
+        /* le copertine delle playlist "0000d72c" il server le da' in WebP, che la ROM non legge: la stessa
+           immagine con "0000da84" e' un JPEG di 300 px */
+        static const uint8_t WEBP[4] = { 0x00, 0x00, 0xd7, 0x2c }, JPEG300[4] = { 0x00, 0x00, 0xda, 0x84 };
+        if (key[1] == 0xab && key[2] == 0x67 && key[3] == 0x70 && key[4] == 0x6c && !memcmp(key + 5, WEBP, 4)) {
+            memcpy(key + 5, JPEG300, 4);
+        }
         return true;
     }
     /* un indirizzo corto d'altro tipo (il simulatore, altri server): com'e' */
@@ -876,7 +1284,10 @@ static void thumb_candidate(void)
     const int w = T->pw > 0 ? T->pw : 640;
     uint8_t k[TKEY] = { 0 };
     if (!key_from_url(T->purl, k)) {
-        return;
+        /* un indirizzo lungo d'altro tipo (playlist generate, "This Is"...): la chiave e' il suo hash */
+        const uint32_t hh = fnv(T->purl, strlen(T->purl));
+        k[0] = 'h';
+        memcpy(k + 1, &hh, sizeof(hh));
     }
     const int eff = k[0] == 'm' ? 60 : w;
     const int cur = T->key[i][0] ? T->key_w[i] : 0;
@@ -884,6 +1295,14 @@ static void thumb_candidate(void)
     if (better) {
         memcpy(T->key[i], k, TKEY);
         T->key_w[i] = (uint16_t) eff;
+        free(T->lurl[i]);
+        T->lurl[i] = NULL;
+        if (k[0] == 'h') {
+            T->lurl[i] = strdup(T->purl);           /* l'indirizzo per intero, fuori dalla chiave */
+            if (!T->lurl[i]) {
+                T->key[i][0] = 0;
+            }
+        }
     }
     T->purl[0] = 0;
 }
@@ -933,12 +1352,12 @@ static void fetch_playlists(void)
 {
     P.pl_loading = true;
     P.pl_retry_us = 0;
-    /* la lista sta entrando: quando e' tutta davanti la copertina se ne va (cover_policy) e la lettura
+    /* la lista sta entrando: quando e' tutta davanti la copertina se ne va (cover_step) e la lettura
        (TLS, ~17 KB contigui per ogni blocco che arriva) trova la RAM */
     for (int i = 0; i < 25 && s_cover_want; i++) {
         vTaskDelay(pdMS_TO_TICKS(40));
     }
-    cover_policy();
+    cover_step();
     nk_make_room(20 * 1024);
     if (!P.user_id[0]) {
         fetch_profile();
@@ -952,17 +1371,16 @@ static void fetch_playlists(void)
     char err[48] = "";
     if (L) {
         memset(L, 0, sizeof(spot_playlist_t) * SPOT_PLAYLISTS);
-        if (!T && swap_ready()) {
+        if (!T && lib_ready()) {
             T = heap_caps_calloc(1, sizeof(thumbs_t), MALLOC_CAP_8BIT);
-            if (T) {
-                for (int i = 0; i < SPOT_PLAYLISTS; i++) {
-                    T->sid[i] = -1;
-                }
-            }
         }
         if (T) {
             memset(T->key, 0, sizeof(T->key));
             memset(T->key_w, 0, sizeof(T->key_w));
+            for (int i = 0; i < SPOT_PLAYLISTS; i++) {
+                free(T->lurl[i]);
+                T->lurl[i] = NULL;
+            }
             T->pi = T->pimg = -1;
         }
         /* prima voce: i brani salvati (il loro contesto e' spotify:user:<id>:collection) */
@@ -992,6 +1410,9 @@ static void fetch_playlists(void)
                         if (T) {
                             memcpy(T->key[m], T->key[i], TKEY);
                             T->key_w[m] = T->key_w[i];
+                            free(T->lurl[m]);
+                            T->lurl[m] = T->lurl[i];
+                            T->lurl[i] = NULL;
                         }
                     }
                     m++;
@@ -999,6 +1420,8 @@ static void fetch_playlists(void)
             }
             for (int i = m; T && i < SPOT_PLAYLISTS; i++) {
                 T->key[i][0] = 0;
+                free(T->lurl[i]);
+                T->lurl[i] = NULL;
             }
             n = m;
         } else if (code == 401 || code == 403) {
@@ -1014,22 +1437,36 @@ static void fetch_playlists(void)
             ESP_LOGW(TAG, "playlist: niente RAM per la lettura (blocco %u KB)",
                      (unsigned) (heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL) / 1024));
         } else {
+            /* rete caduta o risposta a meta': anche qui si riprova da soli */
             snprintf(err, sizeof(err), code ? "COULD NOT READ PLAYLISTS" : "NO INTERNET");
+            if (P.pl_retries++ < 3) {
+                P.pl_retry_us = esp_timer_get_time() + 4 * 1000000LL;
+            }
         }
     }
     ESP_LOGI(TAG, "playlist: %d (HTTP %d)", n, code);
     if (code == 200) {
         P.pl_retries = 0;
     }
-    /* miniature di playlist cambiate: quelle in RAM le rende la UI (T_STALE), quelle nello swap si buttano */
-    for (int i = 0; T && L && (n || !err[0]) && i < SPOT_PLAYLISTS; i++) {
+    /* si pubblica solo una lista letta per intero; se la lettura fallisce resta quella di prima (l'errore si
+       vede solo se una lista non c'era ancora) */
+    const bool publish = L && code == 200;
+    if (T && !publish) {
+        /* le chiavi lette a meta' non sono della lista che resta: niente miniature nuove fino alla prossima
+           lettura riuscita (quelle gia' in RAM restano), e soprattutto nessuna nel posto sbagliato */
+        for (int i = 0; i < SPOT_PLAYLISTS; i++) {
+            T->key[i][0] = 0;
+            free(T->lurl[i]);
+            T->lurl[i] = NULL;
+        }
+    }
+    /* miniature di playlist cambiate: quelle in RAM le rende la UI (T_STALE); quelle fallite si riprovano */
+    for (int i = 0; T && publish && i < SPOT_PLAYLISTS; i++) {
         T->key_hash[i] = T->key[i][0] ? key_hash(T->key[i]) : 0;
+        T->fails[i] = 0;
+        T->again_us[i] = 0;
         if (T->px_hash[i] == T->key_hash[i]) {
             continue;
-        }
-        if (T->sid[i] >= 0) {
-            swap_drop(T->sid[i]);
-            T->sid[i] = -1;
         }
         portENTER_CRITICAL(&P.lock);
         const uint8_t was = T->st[i];
@@ -1038,7 +1475,7 @@ static void fetch_playlists(void)
         portEXIT_CRITICAL(&P.lock);
     }
     portENTER_CRITICAL(&P.lock);
-    if (L && (n || !err[0])) {
+    if (publish) {
         P.pl_n[k] = n;
         P.pl_pub = k;
     }
@@ -1313,76 +1750,7 @@ bool spot_login_url(char *out, int n)
 
 /* app chiusa: via connessioni, server e playlist; la loro RAM serve ad altri */
 static bool thumb_step(void);
-static uint32_t *half_alloc(size_t n);
-
-static void cover_drop_parked(void)
-{
-    for (int k = 0; k < 2; k++) {
-        if (s_cover_sid[k] >= 0) {
-            swap_drop(s_cover_sid[k]);
-            s_cover_sid[k] = -1;
-        }
-    }
-    s_cover_parked = false;
-}
-
-/*
- * In RAM solo quello che si vede. Con la lista davanti (il lettore non si disegna e la UI ha gia' lasciato
- * i puntatori) la copertina va nello swap, o se lo swap non c'e' si rende e si riscarichera'; i suoi 32 KB
- * servono alla lettura delle playlist (TLS) e alle miniature. Con il lettore di nuovo davanti torna.
- */
-static void cover_policy(void)
-{
-    const size_t hn = SPOT_COVER * SPOT_COVER;          /* meta' copertina */
-    if (!s_cover_want && (s_cover || s_cover_lo)) {
-        portENTER_CRITICAL(&P.lock);
-        const bool shown = P.st.cover != NULL;
-        P.st.cover = NULL;
-        P.st.cover_lo = NULL;
-        P.st.cover_ver++;
-        portEXIT_CRITICAL(&P.lock);
-        vTaskDelay(pdMS_TO_TICKS(60));                  /* i frame in corso hanno lo stato senza */
-        cover_drop_parked();
-        if (shown && s_cover && s_cover_lo && swap_ready()) {
-            s_cover_sid[0] = swap_out(s_cover, hn);
-            s_cover_sid[1] = swap_out(s_cover_lo, hn);
-            s_cover_parked = s_cover_sid[0] >= 0 && s_cover_sid[1] >= 0;
-            if (!s_cover_parked) {
-                cover_drop_parked();
-            }
-        }
-        if (!s_cover_parked) {
-            s_cover_url[0] = 0;                         /* si riscarica quando torna il lettore */
-        }
-        heap_caps_free(s_cover);
-        heap_caps_free(s_cover_lo);
-        s_cover = s_cover_lo = NULL;
-        ESP_LOGI(TAG, "copertina %s: 32 KB alla RAM", s_cover_parked ? "nello swap" : "resa, si riscarichera'");
-    } else if (s_cover_want && s_cover_parked) {
-        bool ok = !strcmp(s_img_url, s_cover_url);      /* nel frattempo e' cambiato il brano: si scarica la nuova */
-        if (ok) {
-            nk_make_room(hn);
-            s_cover = half_alloc(hn);
-            s_cover_lo = half_alloc(hn);
-            ok = s_cover && s_cover_lo && swap_in(s_cover_sid[0], s_cover, hn) && swap_in(s_cover_sid[1], s_cover_lo, hn);
-        }
-        cover_drop_parked();
-        if (ok) {
-            portENTER_CRITICAL(&P.lock);
-            P.st.cover = (const uint16_t *) s_cover;
-            P.st.cover_lo = (const uint16_t *) s_cover_lo;
-            P.st.cover_ver++;
-            portEXIT_CRITICAL(&P.lock);
-            ESP_LOGI(TAG, "copertina tornata dallo swap");
-        } else {
-            heap_caps_free(s_cover);
-            heap_caps_free(s_cover_lo);
-            s_cover = s_cover_lo = NULL;
-            s_cover_url[0] = 0;
-        }
-    }
-}
-
+static uint32_t *band_alloc(size_t n);
 static void drop_all(void)
 {
     if (P.api) {
@@ -1407,10 +1775,11 @@ static void drop_all(void)
        chiusura anima ancora la finestra e le sta disegnando */
     portENTER_CRITICAL(&P.lock);
     P.st.cover = NULL;
-    P.st.cover_lo = NULL;
+    memset(P.st.cover_band, 0, sizeof(P.st.cover_band));
     P.st.cover_ver++;
     portEXIT_CRITICAL(&P.lock);
-    s_cover_url[0] = 0;
+    s_band_hash = 0;
+    s_cover_src[0] = 0;
 }
 
 static void spot_task(void *arg)
@@ -1462,7 +1831,7 @@ static void spot_task(void *arg)
             continue;
         }
         web_stop();
-        cover_policy();
+        cover_step();
         if (got) {
             run_cmds(c);
             next_poll = esp_timer_get_time() + 350 * 1000LL;   /* Spotify aggiorna lo stato con un attimo di ritardo */
@@ -1482,9 +1851,10 @@ static void spot_task(void *arg)
         if (P.pl_retry_us && esp_timer_get_time() >= P.pl_retry_us && !s_cover_want) {
             fetch_playlists();
         }
+        cover_step();                   /* un brano nuovo: la sua copertina subito, non al giro dopo */
         /* fino al prossimo giro: le miniature delle righe sullo schermo, una alla volta */
         while (esp_timer_get_time() < next_poll && uxQueueMessagesWaiting(P.q) == 0 && P.open && thumb_step()) {
-            cover_policy();
+            cover_step();
         }
     }
 }
@@ -1493,23 +1863,12 @@ static void spot_task(void *arg)
 static bool thumb_step(void)
 {
     const int pub = P.pl_pub;
-    if (!T || pub < 0 || !swap_ready() || esp_timer_get_time() < T->retry_us) {
+    const int64_t now = esp_timer_get_time();
+    if (!T || pub < 0 || !lib_ready() || now < T->retry_us) {
         return false;
     }
     const int n = P.pl_n[pub];
     const int lo = T->want_lo, hi = T->want_hi < n - 1 ? T->want_hi : n - 1;
-    /* quelle uscite dallo schermo: una copia nello swap (la RAM la rende la UI quando non le disegna) */
-    for (int i = 0; i < n; i++) {
-        if ((i < lo - 1 || i > hi + 1) && T->st[i] == T_RAM && T->sid[i] < 0 && T->px[i]) {
-            const swap_id_t id = swap_out(T->px[i], THUMB_BYTES);
-            if (id < 0) {
-                return false;
-            }
-            T->sid[i] = id;
-            ESP_LOGI(TAG, "miniatura %d nello swap", i);
-            return true;
-        }
-    }
     if (lo < 0 || hi < lo) {
         return false;                   /* nessuna riga sullo schermo: niente da caricare */
     }
@@ -1519,50 +1878,49 @@ static bool thumb_step(void)
     }
     for (int i = lo; i <= hi; i++) {
         const uint8_t st = T->st[i];
-        if ((st != T_NONE && st != T_PARKED) || !T->key[i][0] || in_ram >= THUMB_RAM) {
+        if (!T->key[i][0] || !(st == T_NONE || (st == T_FAILED && now >= T->again_us[i]))) {
             continue;
         }
-        /* nella IRAM se c'e' posto (si legge a parole), altrimenti nella DRAM */
-        uint32_t *px = heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_EXEC | MALLOC_CAP_32BIT);
-        if (!px) {
-            px = heap_caps_malloc(THUMB_BYTES, MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL);
-        }
-        if (!px) {
-            T->retry_us = esp_timer_get_time() + 2000000LL;
+        if (in_ram >= THUMB_RAM) {
             return false;
         }
-        bool ok;
-        if (st == T_PARKED && T->sid[i] >= 0) {
-            ok = swap_in(T->sid[i], px, THUMB_BYTES);      /* dallo swap: niente rete */
-            ESP_LOGI(TAG, "miniatura %d dallo swap: %s", i, ok ? "ok" : "persa");
+        char url[200];
+        if (T->key[i][0] == 'h') {
+            snprintf(url, sizeof(url), "%s", T->lurl[i] ? T->lurl[i] : "");
         } else {
-            char url[200];
             url_from_key(T->key[i], url, sizeof(url));
-            /* a parole, volatile: il compilatore ne farebbe un memset a byte, e la IRAM li rifiuta */
-            volatile uint32_t *vz = px;
-            for (int k = 0; k < THUMB_BYTES / 4; k++) {
-                vz[k] = 0;
-            }
-            ok = decode_url(url, px, NULL, SPOT_THUMB);
-            if (ok) {
-                T->px_hash[i] = T->key_hash[i];
-            }
         }
-        if (!ok) {
-            heap_caps_free(px);
-            if (T->sid[i] >= 0) {
-                swap_drop(T->sid[i]);
-                T->sid[i] = -1;
+        const uint32_t hash = T->key_hash[i];
+        /* prima sulla scheda, senza RAM: pronta dalla volta prima, o il JPEG scaricato */
+        int r = url[0] ? img_prepare(url, hash, 1, "miniatura") : IMG_GONE;
+        uint32_t *px = NULL;
+        if (r == IMG_OK) {
+            /* nella IRAM se c'e' posto (si legge a parole), altrimenti nella DRAM */
+            px = band_alloc(THUMB_BYTES);
+            if (!px) {
+                T->retry_us = now + 1000000LL;
+                return false;
             }
+            r = img_load(url, hash, 1, &px, 1, SPOT_THUMB, SPOT_THUMB, "miniatura");
+        }
+        if (r == IMG_OK) {
             portENTER_CRITICAL(&P.lock);
-            T->st[i] = st == T_PARKED ? T_NONE : T_FAILED;    /* dallo swap perso: si riscarica */
+            T->px[i] = px;
+            T->px_hash[i] = hash;
+            T->st[i] = T_RAM;
             portEXIT_CRITICAL(&P.lock);
+            T->fails[i] = 0;
             return true;
         }
+        heap_caps_free(px);
+        /* 2, 4, 8... fino a 30 s; un'immagine che non c'e' resta il riquadro fino alla prossima lettura */
+        const int sh = T->fails[i] < 4 ? T->fails[i] : 4;
+        T->fails[i] = T->fails[i] < 250 ? T->fails[i] + 1 : 250;
+        T->again_us[i] = r == IMG_GONE ? INT64_MAX : now + (int64_t) ((2000 << sh) < 30000 ? (2000 << sh) : 30000) * 1000;
         portENTER_CRITICAL(&P.lock);
-        T->px[i] = px;
-        T->st[i] = T_RAM;
+        T->st[i] = T_FAILED;
         portEXIT_CRITICAL(&P.lock);
+        ESP_LOGW(TAG, "miniatura %d (%c): %s", i, T->key[i][0], r == IMG_GONE ? "non c'e'" : "si riprova");
         return true;
     }
     return false;
@@ -1681,8 +2039,8 @@ const uint16_t *spot_thumb(int i)
     return T->st[i] == T_RAM ? (const uint16_t *) T->px[i] : NULL;
 }
 
-/* dal thread della UI, dopo aver disegnato le righe lo..hi: la RAM delle miniature fuori da li' (gia'
-   copiate nello swap, o di playlist cambiate) torna libera qui, dove nessun raster le legge piu' */
+/* dal thread della UI, dopo aver disegnato le righe lo..hi: la RAM delle miniature fuori da li' (pronte
+   sulla scheda, o di playlist cambiate) torna libera qui, dove nessun raster le legge piu' */
 void spot_want_thumbs(int lo, int hi)
 {
     if (!M || !T) {
@@ -1695,10 +2053,11 @@ void spot_want_thumbs(int lo, int hi)
         portENTER_CRITICAL(&P.lock);
         if (T->st[i] == T_STALE) {
             T->st[i] = T_STALE2;        /* puo' essere nel frame appena disegnato: si rende al prossimo */
-        } else if (T->st[i] == T_STALE2 || (T->st[i] == T_RAM && T->sid[i] >= 0 && (i < lo - 1 || i > hi + 1))) {
+        } else if (T->st[i] == T_STALE2 || (T->st[i] == T_RAM && (i < lo - 1 || i > hi + 1))) {
+            /* uscita dallo schermo: e' gia' sulla scheda, la RAM torna libera e basta */
             px = T->px[i];
             T->px[i] = NULL;
-            T->st[i] = T->st[i] == T_STALE2 ? T_NONE : T_PARKED;
+            T->st[i] = T_NONE;
         }
         portEXIT_CRITICAL(&P.lock);
         heap_caps_free(px);

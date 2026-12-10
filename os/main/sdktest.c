@@ -80,6 +80,7 @@ __attribute__((unused)) static void make_room_job(void *data)
  * di nuovo il lettore; la RAM a ogni passo.
  */
 extern void spotapp_test_list(bool on);
+extern void spotapp_test_scroll(float vel);
 
 static void step(void *ctx)
 {
@@ -101,17 +102,32 @@ static void step(void *ctx)
         next = 15000;
         break;
     case 2:
+    case 3:
+    case 4:
+    case 5:
+        /* giu' fino in fondo a colpi di dito: tutte le miniature passano dalla rete alla scheda */
         ram("lista");
+        ESP_LOGI(TAG, "Spotify: lista giu'");
+        spotapp_test_scroll(900);
+        next = 7000;
+        break;
+    case 6:
+        ESP_LOGI(TAG, "Spotify: lista su");
+        spotapp_test_scroll(-5000);
+        next = 6000;
+        break;
+    case 7:
+        ram("lista in cima");
         ESP_LOGI(TAG, "Spotify: di nuovo il lettore");
         spotapp_test_list(false);
         next = 8000;
         break;
-    case 3:
+    case 8:
         ram("lettore di nuovo");
         spotapp_test_list(true);
         next = 8000;
         break;
-    case 4:
+    case 9:
         ram("lista di nuovo");
         ui_go_home();
         next = 3000;

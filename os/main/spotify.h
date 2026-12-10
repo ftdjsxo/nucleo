@@ -13,10 +13,14 @@
 
 #if NUCLEO_FULL
 #define SPOT_COVER 136              /* copertina quadrata, lato in pixel */
+#define SPOT_COVER_BANDS 1
 #else
-/* ESP32: 32 KB nella IRAM libera del profilo Rete, a parole da 32 bit (spotify_lite.c) */
+/* ESP32: 32 KB in 4 fasce da 32 righe (8 KB l'una), nella IRAM se c'e' posto, a parole da 32 bit
+   (spotify_lite.c): pezzi piccoli entrano anche nella RAM frammentata */
 #define SPOT_COVER 128
+#define SPOT_COVER_BANDS 4
 #endif
+#define SPOT_COVER_BAND_ROWS (SPOT_COVER / SPOT_COVER_BANDS)
 #define SPOT_DEVICES 8
 #define SPOT_THUMB 40               /* miniatura delle playlist */
 #if NUCLEO_FULL
@@ -67,7 +71,7 @@ typedef struct {
     spot_device_t dev[SPOT_DEVICES];
     /* copertina: SPOT_COVER x SPOT_COVER RGB565 nell'ordine del pannello, NULL se non c'e' */
     const uint16_t *cover;
-    const uint16_t *cover_lo;      /* ESP32: le righe della meta' bassa (la copertina sta in due pezzi da 16 KB) */
+    const uint16_t *cover_band[SPOT_COVER_BANDS];  /* ESP32: le fasce (cover == cover_band[0]) */
     uint32_t cover_ver;
 } spot_state_t;
 

@@ -36,7 +36,7 @@ PLAYLISTS = [
 
 lock = threading.Lock()
 state = {"track": 0, "playing": True, "pos": 42000, "at": time.time(), "device": 0, "covers": [], "thumbs": [],
-         "limit_me": 0, "limit_until": 0.0}
+         "limit_me": 0, "limit_until": 0.0, "flaky": False, "cut": set()}
 
 
 def now_pos():
@@ -81,6 +81,37 @@ class H(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def send_image(self, data):
+        """un JPEG come il server delle immagini: anche a pezzi (Range: bytes=N-, risposta 206). Con --flaky
+        il primo invio intero di ogni immagine si interrompe a meta' (la connessione cade), per provare la ripresa"""
+        rng = self.headers.get("Range", "")
+        start = 0
+        if rng.startswith("bytes=") and rng[6:].rstrip("-").isdigit():
+            start = int(rng[6:].rstrip("-"))
+            if start >= len(data):
+                self.send_response(416)
+                self.send_header("Content-Range", "bytes */%d" % len(data))
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self.send_response(206)
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
+        else:
+            self.send_response(200)
+        self.send_header("Content-Type", "image/jpeg")
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(len(data) - start))
+        self.end_headers()
+        key = self.path
+        if state["flaky"] and start == 0 and key not in state["cut"] and len(data) > 4096:
+            state["cut"].add(key)
+            self.wfile.write(data[:len(data) // 2])
+            self.wfile.flush()
+            self.close_connection = True
+            sys.stderr.write("spotsim: %s interrotta a %d byte\n" % (key, len(data) // 2))
+            return
+        self.wfile.write(data[start:])
+
     def send_429(self, secs):
         body = json.dumps({"error": {"status": 429, "message": "API rate limit exceeded"}}).encode()
         self.send_response(429)
@@ -107,14 +138,14 @@ class H(BaseHTTPRequestHandler):
             if not u.path.endswith("ab67616d0000b273" * 10):
                 return self.send(404, {"error": "truncated URL"})
             with open(state["thumbs"][int(u.path.split("/")[2])], "rb") as f:
-                return self.send(200, raw=f.read(), ctype="image/jpeg")
+                return self.send_image(f.read())
         if u.path.startswith("/img/"):
             covers = state["covers"]
             i = int(u.path.split("/")[-1].split("-")[0]) if covers else 0
             if not covers:
                 return self.send(404, {"error": "no cover"})
             with open(covers[i % len(covers)], "rb") as f:
-                return self.send(200, raw=f.read(), ctype="image/jpeg")
+                return self.send_image(f.read())
         if not self.authed():
             return
         if time.time() < state["limit_until"]:
@@ -212,10 +243,12 @@ def main():
     ap.add_argument("--cover", nargs="*", default=[])
     ap.add_argument("--limit-me", type=int, default=0, help="quante volte /v1/me risponde 429 prima del profilo")
     ap.add_argument("--thumbs", nargs="*", default=[], help="JPEG da servire come copertine delle playlist")
+    ap.add_argument("--flaky", action="store_true", help="il primo invio di ogni immagine si interrompe a meta'")
     a = ap.parse_args()
     state["covers"] = [c for c in a.cover if os.path.isfile(c)]
     state["limit_me"] = a.limit_me
     state["thumbs"] = [t for t in a.thumbs if os.path.isfile(t)]
+    state["flaky"] = a.flaky
     print("spotsim: http://127.0.0.1:%d (dall'emulatore: http://10.0.2.2:%d), refresh token 'sim...'" % (a.port, a.port))
     ThreadingHTTPServer(("127.0.0.1", a.port), H).serve_forever()
 
